@@ -301,11 +301,11 @@ SELECT banner_full FROM v\$version;' | sqlplus -s system/oracle_pw@//localhost:1
     # echo server the test starts. The image is amd64: on an ARM Mac it runs
     # emulated (~25 min for the 517 cases, ~3 GB of memory in sections 12-13).
     IMAGE="$(cat "$ROOT/crates/kernway-ws/tests/support/autobahn-image")"
-    log "Autobahn|Testsuite ($IMAGE)"
+    log "Autobahn Testsuite ($IMAGE)"
     docker pull -q "$IMAGE" >/dev/null
     export KERNWAY_AUTOBAHN_IMAGE="$IMAGE" KERNWAY_AUTOBAHN_REPORTS="$ROOT/target/autobahn"
     C="the testsuite in Docker (one run, removed after)"
-    VERSION="Autobahn|Testsuite $(docker run --rm --entrypoint wstest "$IMAGE" --autobahnversion 2>/dev/null | sed -n 's/^AutobahnTestSuite //p')"
+    VERSION="Autobahn Testsuite $(docker run --rm --entrypoint wstest "$IMAGE" --autobahnversion 2>/dev/null | sed -n 's/^AutobahnTestSuite //p')"
     CRATE=kernway-ws; FEATURES=(); TITLE="WebSocket server"; SKIP=()
     ;;
   *) echo "unknown database: $DB (mysql | oracle | sqlite | redis | postgres | mongodb | mssql | nats | rabbitmq | meilisearch | kafka | mariadb | valkey | s3 | http-client | ssh | security | ws)" >&2; exit 2 ;;

@@ -13,7 +13,7 @@
 # tests drive the server with a hand-rolled client over a real socket, on
 # Linux, macOS and Windows in CI.
 
-Conformance | Autobahn|Testsuite fuzzingclient, all 517 cases (sections 1-13) against a KernwayApp echo server: every case passes | autobahn_fuzzingclient
+Conformance | Autobahn Testsuite fuzzingclient, all 517 cases (sections 1-13) against a KernwayApp echo server: every case passes | autobahn_fuzzingclient
 
 Handshake | Upgrade over kernway-server: 101 with Sec-WebSocket-Accept (RFC 6455 §4.2.2 example key), no body headers | handshake_and_echo, handshake::tests::rfc6455_example_accept_key, handshake::tests::sha1_known_vectors, handshake::tests::base64_round_trip
 Handshake | A browser's upgrade validated; a bad one refused with 400, a wrong version with 426 and Sec-WebSocket-Version: 13 | handshake::tests::validates_a_browser_upgrade, bad_handshakes_are_refused
