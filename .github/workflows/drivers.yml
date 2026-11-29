@@ -76,8 +76,8 @@ jobs:
           cargo test -p kernway-orm-mysql --features mysql --test sqllogictest -- --nocapture 2>&1 | tee slt-mysql.log; test "${PIPESTATUS[0]}" = 0
           cargo test -p kernway-orm-sqlite --test sqllogictest -- --nocapture 2>&1 | tee slt-sqlite.log; test "${PIPESTATUS[0]}" = 0
           ! grep -q "skip:" slt-mysql.log slt-sqlite.log
-          grep -q "^sqllogictest/mysql: TOTAL" slt-mysql.log
-          grep -q "^sqllogictest/sqlite: TOTAL" slt-sqlite.log
+          grep -q "^sqllogictest/mysql: TOTAL.*, 0 timed out," slt-mysql.log
+          grep -q "^sqllogictest/sqlite: TOTAL.*, 0 timed out," slt-sqlite.log
 
       - name: Oracle driver — builds; unit and protocol tests on this OS
         shell: bash
@@ -213,7 +213,7 @@ jobs:
         run: |
           ! grep -q "skip:" pg.log
           grep -q "^test postgres_conforms" pg.log
-          grep -q "^sqllogictest/postgresql: TOTAL" pg.log
+          grep -q "^sqllogictest/postgresql: TOTAL.*, 0 timed out," pg.log
 
       - name: Again on PostgreSQL 14 (Linux)
         if: runner.os == 'Linux'
@@ -557,7 +557,7 @@ jobs:
         run: |
           cargo test -p kernway-orm-mysql --features mysql --test sqllogictest -- --nocapture 2>&1 | tee slt-mariadb.log; test "${PIPESTATUS[0]}" = 0
           ! grep -q "skip:" slt-mariadb.log
-          grep -q "^sqllogictest/mysql: TOTAL" slt-mariadb.log
+          grep -q "^sqllogictest/mysql: TOTAL.*, 0 timed out," slt-mariadb.log
 
   # Valkey (the BSD fork of Redis 7.2) through the Redis client: the same
   # single / TLS / Sentinel / Cluster deployments as the acceptance run, on
@@ -813,7 +813,7 @@ jobs:
         run: |
           ! grep -q "skip:" mssql.log
           grep -q "^test sqlserver_conforms" mssql.log
-          grep -q "^sqllogictest/mssql: TOTAL" mssql.log
+          grep -q "^sqllogictest/mssql: TOTAL.*, 0 timed out," mssql.log
 
   # Oracle Database ships a server image for Linux only (no macOS / Windows
   # runner can host one), so the live suite runs here; the client code it
@@ -858,4 +858,4 @@ jobs:
           grep -q "^test result: FAILED" oracle.log && exit 1
           # Every live test must have run: a skip is a failure here.
           if grep -E "^\s*skip\b" oracle.log; then echo "a live test skipped"; exit 1; fi
-          grep -q "^sqllogictest/oracle: TOTAL" oracle.log
+          grep -q "^sqllogictest/oracle: TOTAL.*, 0 timed out," oracle.log

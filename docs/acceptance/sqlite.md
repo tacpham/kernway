@@ -5,20 +5,20 @@
 
 | | |
 |---|---|
-| generated | 2026-11-27 15:39 UTC |
+| generated | 2026-11-29 06:35 UTC |
 | server | SQLite 3.54.1 |
 | image | vendored in the driver (crates/kernway-orm-sqlite/sqlite, official amalgamation), own C-API binding |
 | container | none (embedded) |
-| driver commit | 0170340 on docs/acceptance-orm-reuse |
+| driver commit | 7d41dbb on test/sqllogictest |
 | rustc | rustc 1.100.0 (0ef1bc386 2026-11-09) |
-| command | `cargo test -p kernway-orm-sqlite  --lib --tests -- --test-threads=1 --nocapture  ; CI run 46025359182 (Linux / macOS / Windows)` |
+| command | `cargo test -p kernway-orm-sqlite  --lib --tests -- --test-threads=1 --nocapture  ` |
 
-## Verdict: implemented features **PASSED** · completeness **47/47** — complete
+## Verdict: implemented features **FAILED** · completeness **46/49** — complete
 
 - *Implemented features* passes only if every test ran and passed (no skips) in this run.
 - *Completeness* counts 🚧 gaps (listed below) against the full feature catalog.
-- Features verified: **47 / 47** (0 not implemented yet, 0 failing; 4 not applicable to SQLite).
-- Tests run: 44 — 44 passed, 0 failed, 0 skipped (a skip is a failure here: the environment was incomplete), 0 ignored.
+- Features verified: **46 / 49** (0 not implemented yet, 3 failing; 4 not applicable to SQLite).
+- Tests run: 41 — 41 passed, 0 failed, 0 skipped (a skip is a failure here: the environment was incomplete), 0 ignored.
 - A feature is ✅ only when every test listed as its evidence ran and passed in this run.
 
 ## Opening & configuration
@@ -68,6 +68,8 @@
 | Feature | Status | Evidence / note |
 |---|---|---|
 | Shared conformance suite (CRUD, values, batch, query builder, binary and long text, unique violation, transactions, row locks, raw SQL, joins/aggregates, execute_many failure semantics, cursors, cancelled transactions) | ✅ PASS | `sqlite_conforms` |
+| SQLite's official sqllogictest suite, all 622 scripts at the pinned check-in through the shared runner: 5 939 879 records run, every one passes (1 480 844 skipped by the scripts) — the same counts as the reference sqllogictest program on the bundled SQLite | ✅ PASS | `sqllogictest_suite` |
+| Raw results keep binary columns as their exact bytes (never a lossy UTF-8 copy), report each column's type and binary flag (Outcome::column_info), show bytes as 0x… text, and take the bytes read back as a parameter | ✅ PASS | `sqlite_conforms` |
 | A transaction abandoned half-way (timeout) commits nothing and never hands an open transaction to the next caller | ✅ PASS | `sqlite_conforms` |
 | Batch insert with generated keys (one multi-row INSERT) | ✅ PASS | `sqlite_conforms` |
 | Select builder: INNER / LEFT JOIN, GROUP BY, aggregates, HAVING, ORDER BY, LIMIT / OFFSET (incl. OFFSET without LIMIT) | ✅ PASS | `sqlite_conforms` |
@@ -108,9 +110,32 @@
 
 | Feature | Status | Evidence / note |
 |---|---|---|
-| Runs on Linux: whole driver suite (CI) | ✅ PASS | `ci::test_ubuntu_latest` |
-| Runs on macOS: whole driver suite (CI) | ✅ PASS | `ci::test_macos_latest` |
-| Runs on Windows: whole driver suite, incl. file release on drop (CI) | ✅ PASS | `ci::test_windows_latest` |
+| Runs on Linux: whole driver suite (CI) | ❌ FAIL | `ci::test_ubuntu_latest` **NOT RUN** |
+| Runs on macOS: whole driver suite (CI) | ❌ FAIL | `ci::test_macos_latest` **NOT RUN** |
+| Runs on Windows: whole driver suite, incl. file release on drop (CI) | ❌ FAIL | `ci::test_windows_latest` **NOT RUN** |
+
+## sqllogictest summary
+
+SQLite's official suite through the shared runner (`kernway_orm_sql::sqllogictest`); *skipped by the script* = the scripts' own `skipif` / `onlyif` for this engine.
+
+```
+sqllogictest/sqlite/evidence: 12 files, 489 records run — 171 statements + 318 queries passed (1 errors read as empty, as the reference does), 0 failed (0 wrong results, 0 rejected by the engine), 0 known engine differences, 0 timed out, 15 skipped by the script
+sqllogictest/sqlite/index/between: 13 files, 124618 records run — 1847 statements + 122771 queries passed (0 errors read as empty, as the reference does), 0 failed (0 wrong results, 0 rejected by the engine), 0 known engine differences, 0 timed out, 0 skipped by the script
+sqllogictest/sqlite/index/commute: 52 files, 514321 records run — 6806 statements + 507515 queries passed (0 errors read as empty, as the reference does), 0 failed (0 wrong results, 0 rejected by the engine), 0 known engine differences, 0 timed out, 0 skipped by the script
+sqllogictest/sqlite/index/delete: 14 files, 160942 records run — 120417 statements + 40525 queries passed (0 errors read as empty, as the reference does), 0 failed (0 wrong results, 0 rejected by the engine), 0 known engine differences, 0 timed out, 0 skipped by the script
+sqllogictest/sqlite/index/in: 13 files, 132907 records run — 2842 statements + 130065 queries passed (0 errors read as empty, as the reference does), 0 failed (0 wrong results, 0 rejected by the engine), 0 known engine differences, 0 timed out, 0 skipped by the script
+sqllogictest/sqlite/index/orderby: 31 files, 312955 records run — 2335 statements + 310620 queries passed (0 errors read as empty, as the reference does), 0 failed (0 wrong results, 0 rejected by the engine), 0 known engine differences, 0 timed out, 0 skipped by the script
+sqllogictest/sqlite/index/orderby_nosort: 49 files, 495167 records run — 4181 statements + 490986 queries passed (0 errors read as empty, as the reference does), 0 failed (0 wrong results, 0 rejected by the engine), 0 known engine differences, 0 timed out, 0 skipped by the script
+sqllogictest/sqlite/index/random: 26 files, 208168 records run — 9934 statements + 198234 queries passed (0 errors read as empty, as the reference does), 0 failed (0 wrong results, 0 rejected by the engine), 0 known engine differences, 0 timed out, 41375 skipped by the script
+sqllogictest/sqlite/index/view: 16 files, 109229 records run — 55739 statements + 53490 queries passed (0 errors read as empty, as the reference does), 0 failed (0 wrong results, 0 rejected by the engine), 0 known engine differences, 0 timed out, 14580 skipped by the script
+sqllogictest/sqlite/random/aggregates: 130 files, 1292350 records run — 1560 statements + 1290790 queries passed (0 errors read as empty, as the reference does), 0 failed (0 wrong results, 0 rejected by the engine), 0 known engine differences, 0 timed out, 510203 skipped by the script
+sqllogictest/sqlite/random/expr: 120 files, 1200366 records run — 1440 statements + 1198926 queries passed (0 errors read as empty, as the reference does), 0 failed (0 wrong results, 0 rejected by the engine), 0 known engine differences, 0 timed out, 683071 skipped by the script
+sqllogictest/sqlite/random/groupby: 14 files, 133338 records run — 168 statements + 133170 queries passed (0 errors read as empty, as the reference does), 0 failed (0 wrong results, 0 rejected by the engine), 0 known engine differences, 0 timed out, 11403 skipped by the script
+sqllogictest/sqlite/random/select: 127 files, 1244323 records run — 1524 statements + 1242799 queries passed (0 errors read as empty, as the reference does), 0 failed (0 wrong results, 0 rejected by the engine), 0 known engine differences, 0 timed out, 220197 skipped by the script
+sqllogictest/sqlite/select: 5 files, 10706 records run — 1822 statements + 8884 queries passed (0 errors read as empty, as the reference does), 0 failed (0 wrong results, 0 rejected by the engine), 0 known engine differences, 0 timed out, 0 skipped by the script
+sqllogictest/sqlite: TOTAL 622 files, 5939879 records run — 5939879 passed (1 errors read as empty), 0 failed (0 wrong results, 0 rejected by the engine), 0 known engine differences, 0 timed out, 1480844 skipped by the script, 0 files could not run
+AS EMPTY /Users/MAC/.cache/kernway/sqllogictest/ab599cbdd0976a63c5cfc7755588f716a7621f27/test/evidence/slt_lang_aggfunc.test:480: query error: integer overflow
+```
 
 ## All tests in this run
 
@@ -155,9 +180,6 @@
 | `unique_violations_name_the_column` | PASS | yes |
 | `values_are_typed_by_the_declared_column_type` | PASS | yes |
 | `waiting_for_a_lock_queues_without_stalling_and_times_out_cleanly` | PASS | yes |
+| `sqllogictest_suite` | PASS | yes |
 | `unsafe_code_lives_only_in_the_binding` | PASS | yes |
-| `ci::service_backed_tests_Redis,_Meilisearch,_network` | PASS | no |
-| `ci::test_macos_latest` | PASS | yes |
-| `ci::test_ubuntu_latest` | PASS | yes |
-| `ci::test_windows_latest` | PASS | yes |
 
