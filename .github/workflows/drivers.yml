@@ -697,9 +697,11 @@ jobs:
         if: runner.os == 'Linux'
         shell: bash
         run: |
+          # cargo test failing fails the step above; here: Autobahn really ran,
+          # every case. (--nocapture interleaves the server's output with the
+          # "test ... ok" line, so the TOTAL line is the evidence.)
           ! grep -q "skip:" ws.log
           grep -q "^autobahn/kernway-ws: TOTAL 517 cases .* 0 failed$" ws.log
-          grep -q "^test autobahn_fuzzingclient ... ok$" ws.log
 
       - name: Autobahn report
         if: always() && runner.os == 'Linux'
