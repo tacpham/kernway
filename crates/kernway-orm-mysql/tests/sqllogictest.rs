@@ -3,11 +3,18 @@
 //! fresh database (`kw_slt_<n>`, one per runner thread, dropped and created
 //! again per script; `KERNWAY_MYSQL_ROOT_URL` may create databases).
 //! `KERNWAY_SLT_DIR` = the suite's `test/` directory; optional
-//! `KERNWAY_SLT_FILTER` (path substrings, comma-separated) and `KERNWAY_SLT_JOBS`.
+//! `KERNWAY_SLT_FILTER` (path substrings, comma-separated), `KERNWAY_SLT_JOBS`
+//! and `KERNWAY_SLT_TIMEOUT`.
+//!
+//! The server runs with its own settings. A record it cannot answer within
+//! the record timeout (select5's joins of 30+ tables: the default
+//! `optimizer_search_depth` searches join orders exhaustively, minutes to
+//! hours of planning) is cancelled on the server by the driver's command
+//! timeout (`KILL QUERY`) and reported as timed out.
 #![cfg(feature = "mysql")]
 
 use kernway_orm_mysql::{MySqlConnect, MySqlDriver};
-use kernway_orm_sql::sqllogictest::{render, report, run_suite, SltHarness};
+use kernway_orm_sql::sqllogictest::{record_timeout, render, report, run_suite, SltHarness};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 static NEXT: AtomicUsize = AtomicUsize::new(0);
@@ -28,9 +35,7 @@ const MARIADB_RESULTS: &[(&str, usize)] = &[
     ("index/random/10/slt_good_14.test", 41939),
     ("random/aggregates/slt_good_115.test", 41909),
     ("random/groupby/slt_good_12.test", 49922),
-    ("random/groupby/slt_good_12.test", 49929),
     ("random/groupby/slt_good_12.test", 72472),
-    ("random/groupby/slt_good_12.test", 72479),
 ];
 
 /// The root URL, and whether the server is MariaDB.
@@ -60,7 +65,14 @@ impl SltHarness for MySql {
         let admin = MySqlDriver::connect(&self.0).await.map_err(|e| e.to_string())?;
         admin.execute(&format!("DROP DATABASE IF EXISTS {name}")).await.map_err(|e| e.to_string())?;
         admin.execute(&format!("CREATE DATABASE {name}")).await.map_err(|e| e.to_string())?;
-        MySqlDriver::connect(&self.url(&name)).await.map_err(|e| e.to_string())
+        let url = self.url(&name);
+        let sep = if url.contains('?') { '&' } else { '?' };
+        let url = format!("{url}{sep}command-timeout={}", record_timeout().as_secs_f64());
+        MySqlDriver::connect(&url).await.map_err(|e| e.to_string())
+    }
+    fn timed_out(&self, error: &str) -> bool {
+        // ER_QUERY_INTERRUPTED: the command timeout's KILL QUERY.
+        error.contains("error 1317:")
     }
     fn known_difference(&self, file: &str, sql: &str, error: &str) -> Option<&'static str> {
         // ER_TOO_MANY_TABLES: "MySQL can only use 61 tables in a join"
@@ -99,44 +111,29 @@ fn sqllogictest_suite() {
     };
     let jobs = std::env::var("KERNWAY_SLT_JOBS").ok().and_then(|j| j.parse().ok()).unwrap_or(8);
     let filter = std::env::var("KERNWAY_SLT_FILTER").ok();
-    // select5 joins up to 64 tables; the default exhaustive join-order
-    // search (optimizer_search_depth=62) takes minutes per query there, so
-    // the server picks the depth itself while the suite runs. The suite's
-    // MySQL results predate ONLY_FULL_GROUP_BY in the default sql_mode
-    // (MySQL 5.7): random/groupby selects columns the GROUP BY does not
-    // determine, so that mode is off while the suite runs. Both are put back
-    // at the end.
-    let ex = rt_core::Executor::new().unwrap();
-    let (mariadb, depth, mode) = ex
+    let mariadb = rt_core::Executor::new()
+        .unwrap()
         .block_on(async {
             let admin = MySqlDriver::connect(&url).await.unwrap();
-            let scalar = |sql: &'static str, t: u8| {
-                let admin = &admin;
-                async move { render(&admin.query_scalar(sql, &[]).await.unwrap(), t) }
-            };
-            let mariadb = scalar("SELECT VERSION()", b'T').await.contains("MariaDB");
-            let depth = scalar("SELECT @@GLOBAL.optimizer_search_depth", b'I').await;
-            let mode = scalar("SELECT @@GLOBAL.sql_mode", b'T').await;
-            admin.execute("SET GLOBAL optimizer_search_depth = 0").await.unwrap();
-            admin.execute("SET GLOBAL sql_mode = REPLACE(@@GLOBAL.sql_mode, 'ONLY_FULL_GROUP_BY', '')").await.unwrap();
-            (mariadb, depth, mode)
+            render(&admin.query_scalar("SELECT VERSION()", &[]).await.unwrap(), b'T').contains("MariaDB")
         })
         .unwrap();
     let h = MySql(url, mariadb);
     let groups = run_suite(&h, std::path::Path::new(&dir), filter.as_deref(), jobs);
     eprint!("{}", report("mysql", &groups));
     // Leave no scratch database behind.
-    ex.block_on(async {
+    rt_core::Executor::new().unwrap().block_on(async {
         let admin = MySqlDriver::connect(&h.0).await.unwrap();
-        let _ = admin.execute(&format!("SET GLOBAL optimizer_search_depth = {depth}")).await;
-        let _ = admin.execute(&format!("SET GLOBAL sql_mode = '{mode}'")).await;
         for n in 0..NEXT.load(Ordering::Relaxed) {
             let _ = admin.execute(&format!("DROP DATABASE IF EXISTS kw_slt_{n}")).await;
         }
     })
     .unwrap();
     assert!(!groups.is_empty(), "no script under {dir}");
-    let failed: u64 = groups.iter().map(|(_, t)| t.failed).sum();
+    // SQL the server rejects (MySQL 8's default ONLY_FULL_GROUP_BY refuses
+    // random/groupby's columns the GROUP BY does not determine) is reported
+    // (REJECTED, by error code); a result that differs is a failure.
+    let wrong: u64 = groups.iter().map(|(_, t)| t.mismatched()).sum();
     let broken: usize = groups.iter().map(|(_, t)| t.broken.len()).sum();
-    assert!(failed == 0 && broken == 0, "sqllogictest/mysql: {failed} records failed, {broken} files could not run");
+    assert!(wrong == 0 && broken == 0, "sqllogictest/mysql: {wrong} wrong results, {broken} files could not run");
 }

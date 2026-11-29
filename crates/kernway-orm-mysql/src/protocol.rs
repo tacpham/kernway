@@ -129,6 +129,13 @@ pub struct MysqlConfig {
     /// `?compress=true`). Worth it for large results over slow links; it
     /// costs CPU on both sides.
     pub compress: bool,
+    /// Cancel a command still running after this long (URL:
+    /// `?command-timeout=<seconds>`, fractions allowed): `KILL QUERY` for
+    /// the session from a second connection, as the official clients'
+    /// query timeouts do; the command then fails with the server's error
+    /// 1317 (query execution was interrupted) and the connection stays
+    /// usable. `None` (the default) waits as long as the server takes.
+    pub command_timeout: Option<std::time::Duration>,
 }
 
 /// TLS policy, with the same names and meaning as the official client's
@@ -211,6 +218,7 @@ impl MysqlConfig {
         let mut get_server_public_key = false;
         let mut socket = None;
         let mut compress = false;
+        let mut command_timeout = None;
         let flag = |v: &str| matches!(v.to_ascii_lowercase().as_str(), "true" | "1" | "yes");
         for pair in options.split('&').filter(|p| !p.is_empty()) {
             let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
@@ -223,6 +231,10 @@ impl MysqlConfig {
                 "get-server-public-key" => get_server_public_key = flag(value),
                 "socket" => socket = Some(std::path::PathBuf::from(value)),
                 "compress" => compress = flag(value),
+                "command-timeout" => {
+                    let secs: f64 = value.parse().ok().filter(|s: &f64| s.is_finite() && *s >= 0.0).ok_or_else(|| conn_err("command-timeout must be seconds"))?;
+                    command_timeout = (secs > 0.0).then(|| std::time::Duration::from_secs_f64(secs));
+                }
                 other => return Err(conn_err(format!("unknown MySQL URL option '{other}'"))),
             }
         }
@@ -257,7 +269,38 @@ impl MysqlConfig {
             get_server_public_key,
             socket,
             compress,
+            command_timeout,
         })
+    }
+}
+
+/// Cancels the command a connection is running, from another connection
+/// (`KILL QUERY <connection id>`): the command fails with error 1317 and
+/// the connection stays usable. A cancel that arrives when nothing runs
+/// does nothing. See [`Conn::cancel_token`].
+#[derive(Debug, Clone)]
+pub struct CancelToken {
+    cfg: std::sync::Arc<MysqlConfig>,
+    id: u32,
+}
+
+impl CancelToken {
+    /// The server's id of the connection (`CONNECTION_ID()`).
+    pub fn connection_id(&self) -> u32 {
+        self.id
+    }
+
+    /// Open a second connection with the same settings and kill the
+    /// command running on the first.
+    pub async fn cancel(&self) -> Result<(), OrmError> {
+        let mut cfg = (*self.cfg).clone();
+        cfg.command_timeout = None;
+        let mut killer = Conn::connect(&cfg).await?;
+        match killer.query(&format!("KILL QUERY {}", self.id)).await {
+            // 1094: unknown thread — the connection is gone already.
+            Err(e) if e.to_string().contains("error 1094:") => Ok(()),
+            r => r.map(|_| ()),
+        }
     }
 }
 
@@ -420,6 +463,40 @@ pub struct Conn {
     pub(crate) next_cursor: u64,
     /// MariaDB extended metadata negotiated: column definitions carry it.
     ext_meta: bool,
+    /// The command timeout and its state for the command in flight.
+    timer: CommandTimer,
+}
+
+/// [`MysqlConfig::command_timeout`] for one connection: the deadline of the
+/// command in flight, and the way to cancel it.
+struct CommandTimer {
+    timeout: Option<std::time::Duration>,
+    deadline: Option<std::time::Instant>,
+    /// `KILL QUERY` sent for the command in flight.
+    killed: bool,
+    cancel: CancelToken,
+}
+
+impl CommandTimer {
+    /// Read at least `n` bytes; past the deadline, cancel the command first
+    /// (once) and keep reading: the server answers with error 1317, or with
+    /// the rest of a result it had finished. Checked on every read, not only
+    /// while waiting, so a result that streams without pause is cut too.
+    async fn fill(&mut self, io: &mut BufStream, n: usize) -> Result<(), OrmError> {
+        let read = |e: std::io::Error| conn_err(format!("read: {e}"));
+        if let (Some(d), false) = (self.deadline, self.killed) {
+            let left = d.saturating_duration_since(std::time::Instant::now());
+            if !left.is_zero() {
+                if let Ok(r) = rt_core::timeout(left, io.fill(n)).await {
+                    return r.map_err(read);
+                }
+            }
+            self.killed = true;
+            // Boxed: cancelling connects, and connecting reads through here.
+            Box::pin(self.cancel.cancel()).await?;
+        }
+        io.fill(n).await.map_err(read)
+    }
 }
 
 /// Compressed protocol state: decompressed bytes not yet consumed by the
@@ -470,9 +547,25 @@ impl Conn {
         let stream = kernway_wire::offload::connect_tcp(&cfg.host, cfg.port)
             .await
             .map_err(|e| conn_err(format!("connect {}:{} failed: {e}", cfg.host, cfg.port)))?;
-        let mut conn = Self::over(BufStream::new(stream));
+        let mut conn = Self::over(BufStream::new(stream), cfg);
         conn.handshake(cfg).await?;
         Ok(conn)
+    }
+
+    /// A token that cancels this connection's running command from
+    /// elsewhere (another task, a watchdog).
+    pub fn cancel_token(&self) -> CancelToken {
+        self.timer.cancel.clone()
+    }
+
+    /// The server's id of this connection (`CONNECTION_ID()`).
+    pub fn connection_id(&self) -> u32 {
+        self.timer.cancel.id
+    }
+
+    /// Set the command timeout ([`MysqlConfig::command_timeout`]; `None`: none).
+    pub fn set_command_timeout(&mut self, t: Option<std::time::Duration>) {
+        self.timer.timeout = t;
     }
 
     /// Connect over the server's local channel: a Unix-domain socket file on
@@ -486,12 +579,14 @@ impl Conn {
             )));
         }
         let io = open_local(local).await.map_err(|e| conn_err(format!("connect {} failed: {e}", local.display())))?;
-        let mut conn = Self::over(io);
+        let mut conn = Self::over(io, cfg);
         conn.handshake(cfg).await?;
         Ok(conn)
     }
 
-    fn over(io: BufStream) -> Self {
+    fn over(io: BufStream, cfg: &MysqlConfig) -> Self {
+        let cancel = CancelToken { cfg: std::sync::Arc::new(cfg.clone()), id: 0 };
+        let timer = CommandTimer { timeout: cfg.command_timeout, deadline: None, killed: false, cancel };
         Self {
             io,
             seq: 0,
@@ -503,6 +598,7 @@ impl Conn {
             cursors: std::collections::HashMap::new(),
             next_cursor: 1,
             ext_meta: false,
+            timer,
         }
     }
 
@@ -524,6 +620,8 @@ impl Conn {
 
     /// Each command starts a fresh sequence (and compressed sequence).
     fn start_command(&mut self) {
+        self.timer.deadline = self.timer.timeout.map(|t| std::time::Instant::now() + t);
+        self.timer.killed = false;
         self.seq = 0;
         if let Some(z) = &mut self.z {
             z.seq = 0;
@@ -533,7 +631,7 @@ impl Conn {
     /// Make at least `n` unconsumed bytes available in the read buffer.
     async fn fill(&mut self, n: usize) -> Result<(), OrmError> {
         let Some(z) = self.z.as_deref_mut() else {
-            return self.io.fill(n).await.map_err(|e| conn_err(format!("read: {e}")));
+            return self.timer.fill(&mut self.io, n).await;
         };
         if z.avail() >= n {
             return Ok(());
@@ -542,12 +640,12 @@ impl Conn {
         while z.avail() < n {
             // Compressed frame: 3-byte compressed length, sequence id, 3-byte
             // uncompressed length (0 = sent as is), then the payload.
-            self.io.fill(7).await.map_err(|e| conn_err(format!("read: {e}")))?;
+            self.timer.fill(&mut self.io, 7).await?;
             let h = self.io.take(7);
             let clen = (h[0] as usize) | (h[1] as usize) << 8 | (h[2] as usize) << 16;
             let ulen = (h[4] as usize) | (h[5] as usize) << 8 | (h[6] as usize) << 16;
             z.seq = h[3].wrapping_add(1);
-            self.io.fill(clen).await.map_err(|e| conn_err(format!("read: {e}")))?;
+            self.timer.fill(&mut self.io, clen).await?;
             let body = self.io.take(clen);
             if ulen == 0 {
                 z.inb.extend_from_slice(body);
@@ -683,6 +781,7 @@ impl Conn {
     async fn handshake(&mut self, cfg: &MysqlConfig) -> Result<(), OrmError> {
         let greeting = self.read_packet().await?;
         let hello = parse_handshake(&greeting)?;
+        self.timer.cancel.id = hello.connection_id;
 
         // TLS first, if wanted: an SSLRequest (the handshake response's fixed
         // header with CLIENT_SSL), then the TLS handshake on the same socket. The
@@ -1756,6 +1855,8 @@ struct Hello {
     capabilities: u32,
     /// MariaDB's extended capabilities (0 from MySQL).
     mariadb_caps: u32,
+    /// The server's id of the connection (what `KILL` names).
+    connection_id: u32,
 }
 
 /// Parse HandshakeV10.
@@ -1774,7 +1875,8 @@ fn parse_handshake(p: &[u8]) -> Result<Hello, OrmError> {
         .map(|k| i + k)
         .ok_or_else(|| conn_err("bad server version"))?;
     i = vend + 1;
-    i += 4; // connection id
+    let connection_id = p.get(i..i + 4).map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+    i += 4;
     let mut salt = Vec::with_capacity(20);
     salt.extend_from_slice(p.get(i..i + 8).ok_or_else(|| conn_err("short handshake (salt1)"))?);
     i += 8;
@@ -1785,7 +1887,7 @@ fn parse_handshake(p: &[u8]) -> Result<Hello, OrmError> {
         .ok_or_else(|| conn_err("short handshake (capabilities)"))?;
     i += 2;
     if p.len() <= i {
-        return Ok(Hello { salt, plugin: String::new(), capabilities: caps_lower, mariadb_caps: 0 });
+        return Ok(Hello { salt, plugin: String::new(), capabilities: caps_lower, mariadb_caps: 0, connection_id });
     }
     i += 1; // charset
     i += 2; // status flags
@@ -1821,7 +1923,7 @@ fn parse_handshake(p: &[u8]) -> Result<Hello, OrmError> {
     } else {
         String::new()
     };
-    Ok(Hello { salt, plugin, capabilities: caps_lower | caps_upper << 16, mariadb_caps })
+    Ok(Hello { salt, plugin, capabilities: caps_lower | caps_upper << 16, mariadb_caps, connection_id })
 }
 
 /// The handshake response's fixed 32-byte header: capabilities, max packet,
@@ -2477,6 +2579,13 @@ mod tests {
         assert_eq!(d.host, "db.local");
 
         assert!(MysqlConfig::from_url("postgres://x").is_err());
+
+        assert_eq!(d.command_timeout, None);
+        let t = MysqlConfig::from_url("mysql://app@db.local/mydb?command-timeout=2.5").unwrap();
+        assert_eq!(t.command_timeout, Some(std::time::Duration::from_millis(2500)));
+        assert_eq!(MysqlConfig::from_url("mysql://app@db.local/mydb?command_timeout=0").unwrap().command_timeout, None);
+        assert!(MysqlConfig::from_url("mysql://app@db.local/mydb?command-timeout=soon").is_err());
+        assert!(MysqlConfig::from_url("mysql://app@db.local/mydb?command-timeout=-1").is_err());
     }
 
     #[test]

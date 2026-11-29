@@ -7,7 +7,7 @@
 #![cfg(feature = "postgres")]
 
 use kernway_orm_postgres::{PgConnect, PostgresDriver};
-use kernway_orm_sql::sqllogictest::{report, run_suite, SltHarness};
+use kernway_orm_sql::sqllogictest::{record_timeout, report, run_suite, SltHarness};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 static NEXT: AtomicUsize = AtomicUsize::new(0);
@@ -41,7 +41,15 @@ impl SltHarness for Pg {
         let admin = PostgresDriver::connect(&self.0).await.map_err(|e| e.to_string())?;
         admin.execute(&format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)")).await.map_err(|e| e.to_string())?;
         admin.execute(&format!("CREATE DATABASE {name}")).await.map_err(|e| e.to_string())?;
-        PostgresDriver::connect(&self.url(&name)).await.map_err(|e| e.to_string())
+        // The record timeout as the server's statement_timeout: it cancels
+        // the statement itself (SQLSTATE 57014).
+        let url = self.url(&name);
+        let sep = if url.contains('?') { '&' } else { '?' };
+        let url = format!("{url}{sep}options=-c%20statement_timeout%3D{}", record_timeout().as_millis().max(1));
+        PostgresDriver::connect(&url).await.map_err(|e| e.to_string())
+    }
+    fn timed_out(&self, error: &str) -> bool {
+        error.contains("ERROR 57014:")
     }
     fn known_mismatch(&self, file: &str, _line: usize, sql: &str) -> Option<&'static str> {
         // The scripts' engines keep integer arithmetic where PostgreSQL's

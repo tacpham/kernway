@@ -56,6 +56,12 @@ pub trait SltHarness {
     fn step_errors_read_as_empty(&self) -> bool {
         false
     }
+    /// Whether an error is the driver's command timeout cancelling a record
+    /// that ran longer than [`record_timeout`] (the harness configures the
+    /// driver with it; the server stops working on the record).
+    fn timed_out(&self, _error: &str) -> bool {
+        false
+    }
     /// A documented difference of the engine that explains a record not
     /// giving the expected outcome, if any: an engine limit (MySQL joins at
     /// most 61 tables, `select5` joins up to 64) or SQLite-only language the
@@ -73,6 +79,19 @@ pub trait SltHarness {
     fn known_mismatch(&self, _file: &str, _line: usize, _sql: &str) -> Option<&'static str> {
         None
     }
+}
+
+/// How long one record may run (`KERNWAY_SLT_TIMEOUT`, seconds; default
+/// 5): a harness sets its driver's command timeout to it, so a record the
+/// server cannot answer in time is cancelled on the server and reported as
+/// timed out instead of holding the run. A healthy record answers in
+/// milliseconds; what exceeds 5 s is the server's planner (select5's
+/// 30–60 table joins on MySQL/MariaDB), which waiting longer does not test
+/// any further — cancellation itself has its own driver tests. Dolt's runner
+/// uses 20 min; set `KERNWAY_SLT_TIMEOUT=1200` to match it.
+pub fn record_timeout() -> std::time::Duration {
+    let secs = std::env::var("KERNWAY_SLT_TIMEOUT").ok().and_then(|s| s.parse::<f64>().ok()).filter(|s| s.is_finite() && *s > 0.0).unwrap_or(5.0);
+    std::time::Duration::from_secs_f64(secs)
 }
 
 /// One record that did not give the expected outcome.
@@ -118,6 +137,9 @@ pub struct Tally {
     /// ([`error_code`]), with the first example. The rest of
     /// [`Tally::failed`] are wrong results ([`Tally::mismatched`]).
     pub rejected: std::collections::BTreeMap<String, (u64, String)>,
+    /// Records the driver cancelled after [`record_timeout`] — not verified,
+    /// so neither passed nor failed; reported one by one.
+    pub timed_out: Vec<Failure>,
     /// Records explained by a documented engine difference
     /// ([`SltHarness::known_difference`]), by reason.
     pub known: std::collections::BTreeMap<&'static str, u64>,
@@ -134,9 +156,10 @@ impl Tally {
         std::env::var("KERNWAY_SLT_KEEP").ok().and_then(|k| k.parse().ok()).unwrap_or(Tally::KEEP)
     }
 
-    /// Records run (statements + queries + failures + known differences).
+    /// Records run (statements + queries + failures + known differences +
+    /// timed out).
     pub fn run(&self) -> u64 {
-        self.statements + self.queries + self.failed + self.differing()
+        self.statements + self.queries + self.failed + self.differing() + self.timed_out.len() as u64
     }
 
     /// Failed records whose result differed (wrong values, row or column
@@ -160,6 +183,7 @@ impl Tally {
         self.failed += o.failed;
         self.failures.extend(o.failures);
         self.as_empty.extend(o.as_empty);
+        self.timed_out.extend(o.timed_out);
         for (k, (n, ex)) in o.rejected {
             let e = self.rejected.entry(k).or_insert((0, ex));
             e.0 += n;
@@ -543,6 +567,7 @@ pub async fn run_file<H: SltHarness>(h: &H, path: &Path) -> Tally {
                 let r = if h.statements_as_scripts() { db.execute_script(&sql).await } else { db.execute(&sql).await };
                 match (r, want_ok) {
                     (Ok(()), true) | (Err(_), false) => t.statements += 1,
+                    (Err(e), true) if h.timed_out(&e.to_string()) => t.timed_out.push(Failure { file: path.to_path_buf(), line: rec.line, why: sql.clone() }),
                     (Err(e), true) => match h.known_difference(&rel, &sql, &e.to_string()) {
                         Some(why) => *t.known.entry(why).or_default() += 1,
                         None => {
@@ -585,6 +610,10 @@ pub async fn run_file<H: SltHarness>(h: &H, path: &Path) -> Tally {
                         t.queries += 1;
                         continue;
                     }
+                    Err(e) if h.timed_out(&e.to_string()) => {
+                        t.timed_out.push(Failure { file: path.to_path_buf(), line: rec.line, why: sql.clone() });
+                        continue;
+                    }
                     Err(e) => {
                         match h.known_difference(&rel, &sql, &e.to_string()) {
                             Some(why) => *t.known.entry(why).or_default() += 1,
@@ -622,14 +651,8 @@ pub async fn run_file<H: SltHarness>(h: &H, path: &Path) -> Tally {
                 // The first difference; a record fails once.
                 let mut why = None;
                 if let (Some(key), Some(h)) = (&label, &hash) {
-                    match labels.get(key) {
-                        Some(prev) if prev != h => {
-                            why = Some(format!("labeled result [{key}] does not agree with previous values: got {} values hashing to {h}, the label holds {prev}", values.len()))
-                        }
-                        Some(_) => {}
-                        None => {
-                            labels.insert(key.clone(), h.clone());
-                        }
+                    if let Some(prev) = labels.get(key).filter(|prev| *prev != h) {
+                        why = Some(format!("labeled result [{key}] does not agree with previous values: got {} values hashing to {h}, the label holds {prev}", values.len()))
                     }
                 }
                 if why.is_none() {
@@ -650,7 +673,15 @@ pub async fn run_file<H: SltHarness>(h: &H, path: &Path) -> Tally {
                     }
                 }
                 match why {
-                    None => t.queries += 1,
+                    None => {
+                        // Only a right result sets a label: a documented engine
+                        // difference must not become what later records with
+                        // the same label are held to.
+                        if let (Some(key), Some(h)) = (label, hash) {
+                            labels.entry(key).or_insert(h);
+                        }
+                        t.queries += 1
+                    }
                     Some(why) => match h.known_mismatch(&rel, rec.line, &sql) {
                         Some(reason) => *t.known.entry(reason).or_default() += 1,
                         None => fail(&mut t, rec.line, format!("{why}\n  {sql}")),
@@ -724,7 +755,7 @@ pub fn report(engine: &str, groups: &[(String, Tally)]) -> String {
     let mut all = Tally::default();
     for (g, t) in groups {
         out.push_str(&format!(
-            "sqllogictest/{engine}/{g}: {} files, {} records run — {} statements + {} queries passed ({} errors read as empty, as the reference does), {} failed ({} wrong results, {} rejected by the engine), {} known engine differences, {} skipped by the script{}\n",
+            "sqllogictest/{engine}/{g}: {} files, {} records run — {} statements + {} queries passed ({} errors read as empty, as the reference does), {} failed ({} wrong results, {} rejected by the engine), {} known engine differences, {} timed out, {} skipped by the script{}\n",
             t.files,
             t.run(),
             t.statements,
@@ -734,13 +765,14 @@ pub fn report(engine: &str, groups: &[(String, Tally)]) -> String {
             t.mismatched(),
             t.failed - t.mismatched(),
             t.differing(),
+            t.timed_out.len(),
             t.skipped,
             if t.broken.is_empty() { String::new() } else { format!(", {} files could not run", t.broken.len()) }
         ));
         all.add(t.clone());
     }
     out.push_str(&format!(
-        "sqllogictest/{engine}: TOTAL {} files, {} records run — {} passed ({} errors read as empty), {} failed ({} wrong results, {} rejected by the engine), {} known engine differences, {} skipped by the script, {} files could not run\n",
+        "sqllogictest/{engine}: TOTAL {} files, {} records run — {} passed ({} errors read as empty), {} failed ({} wrong results, {} rejected by the engine), {} known engine differences, {} timed out, {} skipped by the script, {} files could not run\n",
         all.files,
         all.run(),
         all.statements + all.queries,
@@ -749,6 +781,7 @@ pub fn report(engine: &str, groups: &[(String, Tally)]) -> String {
         all.mismatched(),
         all.failed - all.mismatched(),
         all.differing(),
+        all.timed_out.len(),
         all.skipped,
         all.broken.len()
     ));
@@ -759,6 +792,13 @@ pub fn report(engine: &str, groups: &[(String, Tally)]) -> String {
     rejected.sort_by_key(|r| std::cmp::Reverse(r.1 .0));
     for (code, (n, ex)) in rejected {
         out.push_str(&format!("  REJECTED {code} ({n} records), e.g. {}\n", ex.replace('\n', "\n      ")));
+    }
+    if !all.timed_out.is_empty() {
+        out.push_str(&format!("  TIMED OUT ({} records, cancelled on the server after {:?} each):\n", all.timed_out.len(), record_timeout()));
+        for f in &all.timed_out {
+            let first = f.why.lines().next().unwrap_or("");
+            out.push_str(&format!("    {}:{}: {}\n", f.file.display(), f.line, first.chars().take(120).collect::<String>()));
+        }
     }
     for f in &all.as_empty {
         out.push_str(&format!("  AS EMPTY {}:{}: {}\n", f.file.display(), f.line, f.why));

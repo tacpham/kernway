@@ -55,7 +55,7 @@ pub use driver::MySqlDriver;
 #[cfg(feature = "mysql")]
 pub use pool::MySqlConnect;
 #[cfg(feature = "mysql")]
-pub use protocol::{BindValue, Cell, Conn, Fetched, MysqlConfig, QueryResult};
+pub use protocol::{BindValue, CancelToken, Cell, Conn, Fetched, MysqlConfig, QueryResult};
 /// The shared SQL types used with this driver: parameters, typed values, results.
 #[cfg(feature = "mysql")]
 pub use kernway_orm_sql::{

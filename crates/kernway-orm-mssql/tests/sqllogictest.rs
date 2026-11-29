@@ -7,7 +7,7 @@
 #![cfg(feature = "mssql")]
 
 use kernway_orm_mssql::{MssqlConnect, MssqlDriver};
-use kernway_orm_sql::sqllogictest::{report, run_suite, SltHarness};
+use kernway_orm_sql::sqllogictest::{record_timeout, report, run_suite, SltHarness};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 static NEXT: AtomicUsize = AtomicUsize::new(0);
@@ -45,7 +45,15 @@ impl SltHarness for Mssql {
         let admin = MssqlDriver::connect(&self.0).await.map_err(|e| e.to_string())?;
         admin.execute(&drop_db(&name)).await.map_err(|e| e.to_string())?;
         admin.execute(&format!("CREATE DATABASE {name}")).await.map_err(|e| e.to_string())?;
-        MssqlDriver::connect(&self.url(&name)).await.map_err(|e| e.to_string())
+        // The record timeout as the driver's commandTimeout (whole seconds):
+        // an ATTENTION cancels the batch on the server.
+        let url = self.url(&name);
+        let sep = if url.contains('?') { '&' } else { '?' };
+        let url = format!("{url}{sep}commandTimeout={}", record_timeout().as_secs().max(1));
+        MssqlDriver::connect(&url).await.map_err(|e| e.to_string())
+    }
+    fn timed_out(&self, error: &str) -> bool {
+        error.contains("cancelled after commandTimeout")
     }
 }
 

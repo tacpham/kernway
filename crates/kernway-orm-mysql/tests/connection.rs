@@ -464,3 +464,87 @@ fn query_results_keep_binary_bytes() {
         c.query("DROP TABLE kw_binary_cells").await.unwrap();
     });
 }
+
+/// `url` with one more option.
+fn with_option(url: &str, opt: &str) -> String {
+    format!("{url}{}{opt}", if url.contains('?') { '&' } else { '?' })
+}
+
+fn first_int(r: QueryResult) -> Option<i64> {
+    match r {
+        QueryResult::Rows { rows, .. } => rows.first().and_then(|r| r[0].as_i64()),
+        QueryResult::Ok { .. } => None,
+    }
+}
+
+/// A join MySQL takes long to run (about a billion rows to count).
+const SLOW: &str = "SELECT COUNT(*) FROM information_schema.columns a, information_schema.columns b, information_schema.columns c";
+
+#[test]
+fn command_timeout_kills_the_query_and_keeps_the_connection() {
+    let Some(url) = url() else { return eprintln!("skip: KERNWAY_MYSQL_URL not set") };
+    run(async move {
+        let mut c = Conn::connect(&MysqlConfig::from_url(&with_option(&url, "command-timeout=1")).unwrap()).await.unwrap();
+        // The server stopped working on it: error 1317, well before the
+        // query could have finished.
+        let started = std::time::Instant::now();
+        let err = c.query(SLOW).await.unwrap_err();
+        assert!(started.elapsed() < std::time::Duration::from_secs(10), "{:?}", started.elapsed());
+        assert!(err.to_string().contains("error 1317"), "{err}");
+        // The same connection answers the next command.
+        assert_eq!(first_int(c.query("SELECT 7").await.unwrap()), Some(7));
+        // A command within the timeout is untouched; SLEEP cut short by KILL
+        // QUERY returns 1 instead of 0 on MySQL, fails with 1317 on MariaDB.
+        assert_eq!(first_int(c.query("SELECT SLEEP(0.2)").await.unwrap()), Some(0));
+        let started = std::time::Instant::now();
+        match c.query("SELECT SLEEP(5)").await {
+            Ok(r) => assert_eq!(first_int(r), Some(1)),
+            Err(e) => assert!(e.to_string().contains("error 1317"), "{e}"),
+        }
+        assert!(started.elapsed() < std::time::Duration::from_secs(4), "{:?}", started.elapsed());
+        // A prepared statement too.
+        let err = c.exec_prepared(SLOW, &[]).await.unwrap_err();
+        assert!(err.to_string().contains("error 1317"), "{err}");
+        assert_eq!(first_int(c.query("SELECT 8").await.unwrap()), Some(8));
+        // No timeout: waits.
+        c.set_command_timeout(None);
+        assert_eq!(first_int(c.query("SELECT SLEEP(1.5)").await.unwrap()), Some(0));
+        // The server shows no query of ours left running.
+        let mut other = Conn::connect(&MysqlConfig::from_url(&url).unwrap()).await.unwrap();
+        let running = format!("SELECT COUNT(*) FROM information_schema.processlist WHERE id = {} AND command = 'Query'", c.connection_id());
+        assert_eq!(first_int(other.query(&running).await.unwrap()), Some(0));
+    });
+}
+
+#[test]
+fn a_cancel_token_stops_the_running_query_from_another_task() {
+    let Some(url) = url() else { return eprintln!("skip: KERNWAY_MYSQL_URL not set") };
+    run(async move {
+        let cfg = MysqlConfig::from_url(&url).unwrap();
+        let mut c = Conn::connect(&cfg).await.unwrap();
+        let token = c.cancel_token();
+        assert_eq!(first_int(c.query("SELECT CONNECTION_ID()").await.unwrap()), Some(i64::from(token.connection_id())));
+        // A cancel while nothing runs does nothing to the next command.
+        token.cancel().await.unwrap();
+        assert_eq!(first_int(c.query("SELECT 5").await.unwrap()), Some(5));
+        let cfg2 = cfg.clone();
+        let id = c.connection_id();
+        rt_core::spawn(async move {
+            // Once the query runs (a cancel before it does nothing).
+            let mut watcher = Conn::connect(&cfg2).await.unwrap();
+            let q = format!("SELECT COUNT(*) FROM information_schema.processlist WHERE id = {id} AND command = 'Query'");
+            for _ in 0..200 {
+                if first_int(watcher.query(&q).await.unwrap()) == Some(1) {
+                    break;
+                }
+                rt_core::sleep(std::time::Duration::from_millis(25)).await;
+            }
+            token.cancel().await.unwrap();
+        });
+        let started = std::time::Instant::now();
+        let err = c.query(SLOW).await.unwrap_err();
+        assert!(started.elapsed() < std::time::Duration::from_secs(10), "{:?}", started.elapsed());
+        assert!(err.to_string().contains("error 1317"), "{err}");
+        assert_eq!(first_int(c.query("SELECT 6").await.unwrap()), Some(6));
+    });
+}

@@ -41,8 +41,11 @@ script. The pinned check-in is fetched once with **fossil** (`brew` / `apt` /
 lists every outcome apart: records passed, skipped by the script
 (`skipif` / `onlyif` for that engine), documented engine differences (with
 the reason), SQL the engine rejects that the scripts do not annotate for it
-(by error code) and wrong results — which must be none. CI runs select1-4
-and `evidence/` on every job.
+(by error code), records timed out and wrong results — which must be none.
+Servers run with their default settings. Each record may run 5 s
+(`KERNWAY_SLT_TIMEOUT`); a record past that is cancelled on the server and
+listed as TIMED OUT with its `file:line` — not passed. CI runs select1-4 and
+`evidence/` on every job.
 
 ## The list of gaps
 

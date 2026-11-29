@@ -17,19 +17,19 @@ hướng dẫn cuối trang.*
 | Refused with a clear error | Asking for it fails at once with an error that names it; nothing hangs or misbehaves. |
 | Built, not verified | The code exists, but the test setup has no server or platform to prove it against. |
 
-**80 gaps** across 13 drivers.
+**81 gaps** across 14 drivers.
 
 | Driver | Features | Gaps |
 |---|---:|---:|
 | [HTTP client](#http-client) | 34 | 7 |
 | [Kafka](#kafka) | 33 | 7 |
-| [MariaDB](#mariadb) | 48 | 1 |
+| [MariaDB](#mariadb) | 49 | 1 |
 | [Meilisearch](#meilisearch) | 14 | 3 |
 | [MongoDB](#mongodb) | 66 | 15 |
-| [SQL Server](#mssql) | 30 | 8 |
-| [MySQL](#mysql) | 47 | — |
+| [SQL Server](#mssql) | 31 | 8 |
+| [MySQL](#mysql) | 48 | — |
 | [NATS / JetStream](#nats) | 43 | 7 |
-| [Oracle](#oracle) | 51 | — |
+| [Oracle](#oracle) | 52 | 1 |
 | [PostgreSQL](#postgres) | 39 | 5 |
 | [RabbitMQ](#rabbitmq) | 38 | 8 |
 | [Redis](#redis) | 37 | — |
@@ -142,6 +142,15 @@ Report: [`docs/acceptance/nats.md`](acceptance/nats.md) · catalog: `acceptance/
 | JetStream | Push consumers, ordered consumers, flow control | Not built | pull consumers only |
 | JetStream | Key-value and object stores | Not built | not implemented |
 | JetStream | Domains / leaf nodes (js_domain option) | Built, not verified | the API prefix is configurable, not verified against a leaf-node setup |
+
+<a id="oracle"></a>
+## Oracle
+
+Report: [`docs/acceptance/oracle.md`](acceptance/oracle.md) · catalog: `acceptance/oracle.features`
+
+| Area | Feature | Status | Why / what happens instead |
+|---|---|---|---|
+| ORM (shared layer) | Cancel / time out a running statement (TNS break and reset, a call timeout) so the server stops working on it | Not built | not implemented; a dropped call leaves the statement running on the server (sqllogictest runs Oracle without a record timeout) |
 
 <a id="postgres"></a>
 ## PostgreSQL
