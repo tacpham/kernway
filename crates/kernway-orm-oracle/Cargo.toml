@@ -26,7 +26,7 @@ md-5  = "0.11"
 
 [dev-dependencies]
 # The shared SQL conformance suite this backend must pass.
-kernway-orm-sql = { workspace = true, features = ["conformance"] }
+kernway-orm-sql = { workspace = true, features = ["conformance", "sqllogictest"] }
 kernway-orm-macro = { workspace = true }
 serde_json = { workspace = true }
 kernway-wire = { workspace = true }

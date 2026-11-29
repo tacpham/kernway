@@ -29,6 +29,21 @@ from `acceptance/<db>.features`.
 - Every test of the run is listed at the end with whether it backs a feature.
 - The script exits non-zero unless everything that ran passed.
 
+## sqllogictest (the SQL drivers)
+
+`sqlite`, `mysql`, `mariadb`, `postgres`, `mssql` and `oracle` also run
+SQLite's official [sqllogictest](https://www.sqlite.org/sqllogictest/) suite —
+all 622 scripts, ~7.4 million records, one shared runner
+(`kernway_orm_sql::sqllogictest`) behind each driver — on a fresh database per
+script. The pinned check-in is fetched once with **fossil** (`brew` / `apt` /
+`choco install fossil`) into `~/.cache/kernway/sqllogictest`
+(`KERNWAY_SLT_CACHE`); a run takes tens of minutes per database. The report
+lists every outcome apart: records passed, skipped by the script
+(`skipif` / `onlyif` for that engine), documented engine differences (with
+the reason), SQL the engine rejects that the scripts do not annotate for it
+(by error code) and wrong results — which must be none. CI runs select1-4
+and `evidence/` on every job.
+
 ## The list of gaps
 
 [`docs/GAPS.md`](../docs/GAPS.md) collects every `GAP:` row of every catalog

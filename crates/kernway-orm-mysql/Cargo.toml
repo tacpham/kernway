@@ -37,7 +37,7 @@ mysql = ["flate2", "sha1", "sha2", "kernway-tls", "kernway-wire", "kernway-orm-s
 
 [dev-dependencies]
 # The shared SQL conformance suite this backend must pass.
-kernway-orm-sql = { workspace = true, features = ["conformance"] }
+kernway-orm-sql = { workspace = true, features = ["conformance", "sqllogictest"] }
 # Checksums for the large-value write tests.
 md-5              = "0.11"
 kernway-orm-macro = { workspace = true }

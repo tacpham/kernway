@@ -23,6 +23,8 @@
 
 #[cfg(feature = "conformance")]
 pub mod conformance;
+#[cfg(feature = "sqllogictest")]
+pub mod sqllogictest;
 mod db;
 pub mod engine;
 mod param;

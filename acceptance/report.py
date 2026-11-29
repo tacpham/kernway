@@ -127,6 +127,23 @@ for a, feature, kind, detail in rows:
     nxt = rows.index((a, feature, kind, detail)) + 1
     if nxt == len(rows) or rows[nxt][0] != a:
         w("")
+# SQLite's sqllogictest suite: the runner's summary (per group, the total,
+# documented engine differences, SQL the engine rejected by error code).
+slt = []
+for raw in open(log_path, encoding="utf-8", errors="replace"):
+    line = raw.rstrip("\n")
+    if re.match(r"^sqllogictest/\S+: ", line) or re.match(r"^  (KNOWN DIFFERENCE|REJECTED|AS EMPTY|BROKEN) ", line):
+        slt.append(line.strip()[:400])
+if slt:
+    w("## sqllogictest summary")
+    w("")
+    w("SQLite's official suite through the shared runner (`kernway_orm_sql::sqllogictest`); "
+      "*skipped by the script* = the scripts' own `skipif` / `onlyif` for this engine.")
+    w("")
+    w("```")
+    w("\n".join(slt))
+    w("```")
+    w("")
 problems = [(n, s) for n, s in all_status.items() if s != "PASS"]
 if problems:
     w("## Tests that did not pass")

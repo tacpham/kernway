@@ -298,6 +298,18 @@ SELECT banner_full FROM v\$version;' | sqlplus -s system/oracle_pw@//localhost:1
   *) echo "unknown database: $DB (mysql | oracle | sqlite | redis | postgres | mongodb | mssql | nats | rabbitmq | meilisearch | kafka | mariadb | valkey | s3 | http-client | ssh | security)" >&2; exit 2 ;;
 esac
 
+# The SQL drivers also run SQLite's official sqllogictest suite, all 622
+# scripts (~7.4 million records; tens of minutes): the pinned check-in is
+# fetched once with fossil into a cache shared by every checkout.
+case "$DB" in
+  sqlite|mysql|mariadb|postgres|mssql|oracle)
+    log "sqllogictest suite (pinned fossil check-in)"
+    "$ROOT/crates/kernway-orm-sql/tests/support/slt-fetch.sh" "${KERNWAY_SLT_CACHE:-$HOME/.cache/kernway/sqllogictest}" > "$WORK/slt.env"
+    set -a; . "$WORK/slt.env"; set +a
+    unset KERNWAY_SLT_FILTER
+    ;;
+esac
+
 CMD="cargo test -p $CRATE ${FEATURES[*]+${FEATURES[*]}} --lib --tests -- --test-threads=1 --nocapture ${EXTRA[*]+${EXTRA[*]}} ${SKIP[*]+${SKIP[*]}}"
 log "running: $CMD"
 ( cd "$ROOT" && cargo test -p "$CRATE" ${FEATURES[@]+"${FEATURES[@]}"} --lib --tests -- --test-threads=1 --nocapture ${EXTRA[@]+"${EXTRA[@]}"} ${SKIP[@]+"${SKIP[@]}"} ) > "$WORK/test.log" 2>&1 || true

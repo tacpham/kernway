@@ -27,7 +27,7 @@ postgres = ["md5", "kernway-tls", "kernway-wire", "kernway-orm-sql", "rt-core", 
 
 [dev-dependencies]
 kernway-orm-macro = { workspace = true }
-kernway-orm-sql   = { workspace = true, features = ["conformance"] }
+kernway-orm-sql   = { workspace = true, features = ["conformance", "sqllogictest"] }
 rt-core           = { workspace = true }
 
 [lints]

@@ -1123,6 +1123,7 @@ dependencies = [
  "kernway-orm-postgres",
  "kernway-orm-sqlite",
  "kernway-wire",
+ "md-5",
  "rt-core",
  "serde",
  "serde_json",

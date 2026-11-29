@@ -14,10 +14,14 @@ serde_json       = { workspace = true }
 # The conformance suite (feature `conformance`): its test entities and executor.
 kernway-orm-macro = { workspace = true, optional = true }
 rt-core           = { workspace = true, optional = true }
+# The sqllogictest runner (feature `sqllogictest`): result hashes are MD5.
+md5               = { package = "md-5", version = "0.11", optional = true }
 
 [features]
 # The shared test suite every SQL backend must pass against a live database.
 conformance = ["kernway-orm-macro", "rt-core"]
+# A runner for SQLite's official sqllogictest suite (src/sqllogictest.rs).
+sqllogictest = ["md5", "rt-core"]
 
 [dev-dependencies]
 kernway-orm-macro = { workspace = true }

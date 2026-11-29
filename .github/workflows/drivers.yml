@@ -29,6 +29,15 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      - uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/slt/slt.fossil
+          key: sqllogictest-fossil-ab599cbdd0976a63c5cfc7755588f716a7621f27
+
+      - name: sqllogictest suite (pinned check-in; select1-4 and evidence/ here, all 622 scripts in acceptance/run.sh)
+        shell: bash
+        run: .github/scripts/slt-ci.sh
+
       # Linux: the official image, its socket directory shared with the runner.
       - name: Start MySQL container (Linux)
         if: runner.os == 'Linux'
@@ -60,6 +69,15 @@ jobs:
         run: >
           cargo test -p kernway-orm-mysql --features mysql --test connection local_socket_ -- --test-threads=1 --nocapture 2>&1
           | tee local.log; ! grep -qi "skip:" local.log; grep -q "3 passed" local.log
+
+      - name: sqllogictest ran on MySQL and SQLite (nothing failed or skipped)
+        shell: bash
+        run: |
+          cargo test -p kernway-orm-mysql --features mysql --test sqllogictest -- --nocapture 2>&1 | tee slt-mysql.log; test "${PIPESTATUS[0]}" = 0
+          cargo test -p kernway-orm-sqlite --test sqllogictest -- --nocapture 2>&1 | tee slt-sqlite.log; test "${PIPESTATUS[0]}" = 0
+          ! grep -q "skip:" slt-mysql.log slt-sqlite.log
+          grep -q "^sqllogictest/mysql: TOTAL" slt-mysql.log
+          grep -q "^sqllogictest/sqlite: TOTAL" slt-sqlite.log
 
       - name: Oracle driver — builds; unit and protocol tests on this OS
         shell: bash
@@ -160,6 +178,15 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      - uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/slt/slt.fossil
+          key: sqllogictest-fossil-ab599cbdd0976a63c5cfc7755588f716a7621f27
+
+      - name: sqllogictest suite (pinned check-in; select1-4 and evidence/ here, all 622 scripts in acceptance/run.sh)
+        shell: bash
+        run: .github/scripts/slt-ci.sh
+
       - name: PostgreSQL 18 (Linux, Docker)
         if: runner.os == 'Linux'
         shell: bash
@@ -186,6 +213,7 @@ jobs:
         run: |
           ! grep -q "skip:" pg.log
           grep -q "^test postgres_conforms" pg.log
+          grep -q "^sqllogictest/postgresql: TOTAL" pg.log
 
       - name: Again on PostgreSQL 14 (Linux)
         if: runner.os == 'Linux'
@@ -498,6 +526,15 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      - uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/slt/slt.fossil
+          key: sqllogictest-fossil-ab599cbdd0976a63c5cfc7755588f716a7621f27
+
+      - name: sqllogictest suite (pinned check-in; select1-4 and evidence/ here, all 622 scripts in acceptance/run.sh)
+        shell: bash
+        run: .github/scripts/slt-ci.sh
+
       - name: MariaDB 11.8 (LTS)
         shell: bash
         run: crates/kernway-orm-mysql/tests/support/mariadb-setup.sh "$RUNNER_TEMP/mariadb" >> "$GITHUB_ENV"
@@ -514,6 +551,13 @@ jobs:
           grep -q "^test mysql_conforms " mariadb.log
           grep -q "^test mariadb_ed25519_logs_in_and_refuses_a_wrong_password ... ok" mariadb.log
           grep -q "^test mariadb_parsec_logs_in_and_refuses_a_wrong_password ... ok" mariadb.log
+
+      - name: sqllogictest ran on MariaDB (nothing failed or skipped)
+        shell: bash
+        run: |
+          cargo test -p kernway-orm-mysql --features mysql --test sqllogictest -- --nocapture 2>&1 | tee slt-mariadb.log; test "${PIPESTATUS[0]}" = 0
+          ! grep -q "skip:" slt-mariadb.log
+          grep -q "^sqllogictest/mysql: TOTAL" slt-mariadb.log
 
   # Valkey (the BSD fork of Redis 7.2) through the Redis client: the same
   # single / TLS / Sentinel / Cluster deployments as the acceptance run, on
@@ -747,6 +791,15 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      - uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/slt/slt.fossil
+          key: sqllogictest-fossil-ab599cbdd0976a63c5cfc7755588f716a7621f27
+
+      - name: sqllogictest suite (pinned check-in; select1-4 and evidence/ here, all 622 scripts in acceptance/run.sh)
+        shell: bash
+        run: .github/scripts/slt-ci.sh
+
       - name: SQL Server 2022
         shell: bash
         run: crates/kernway-orm-mssql/tests/support/mssql-setup.sh "$RUNNER_TEMP/mssql" >> "$GITHUB_ENV"
@@ -760,6 +813,7 @@ jobs:
         run: |
           ! grep -q "skip:" mssql.log
           grep -q "^test sqlserver_conforms" mssql.log
+          grep -q "^sqllogictest/mssql: TOTAL" mssql.log
 
   # Oracle Database ships a server image for Linux only (no macOS / Windows
   # runner can host one), so the live suite runs here; the client code it
@@ -774,6 +828,15 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
 
       - uses: Swatinem/rust-cache@v2
+
+      - uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/slt/slt.fossil
+          key: sqllogictest-fossil-ab599cbdd0976a63c5cfc7755588f716a7621f27
+
+      - name: sqllogictest suite (pinned check-in; select1-4 and evidence/ here, all 622 scripts in acceptance/run.sh)
+        shell: bash
+        run: .github/scripts/slt-ci.sh
 
       - name: Start Oracle Database Free
         shell: bash
@@ -795,3 +858,4 @@ jobs:
           grep -q "^test result: FAILED" oracle.log && exit 1
           # Every live test must have run: a skip is a failure here.
           if grep -E "^\s*skip\b" oracle.log; then echo "a live test skipped"; exit 1; fi
+          grep -q "^sqllogictest/oracle: TOTAL" oracle.log
