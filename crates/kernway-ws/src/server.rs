@@ -51,6 +51,7 @@ use kernway_core::error::StatusCode;
 use kernway_core::request::Request;
 use kernway_core::response::{Response, Upgraded, UpgradedRead, UpgradedWrite};
 
+use crate::deflate::{self, Agreed, DeflateConfig, Deflater, Inflater};
 use crate::frame::{self, close_code, opcode};
 use crate::handshake::{self, HandshakeError};
 use crate::heartbeat::{self, Beat};
@@ -73,6 +74,9 @@ pub struct WsConfig {
     pub protocols: Vec<String>,
     /// Initial read-buffer size per connection (it grows on demand).
     pub read_buffer: usize,
+    /// `permessage-deflate` (RFC 7692) when the client offers it; `None` (the
+    /// default) declines it and every message goes uncompressed.
+    pub deflate: Option<DeflateConfig>,
 }
 
 impl Default for WsConfig {
@@ -85,6 +89,7 @@ impl Default for WsConfig {
             idle_timeout: Duration::from_secs(60),
             protocols: Vec::new(),
             read_buffer: 1024,
+            deflate: None,
         }
     }
 }
@@ -150,7 +155,14 @@ where
     if let Some(p) = &protocol {
         response.headers.insert("sec-websocket-protocol", p);
     }
-    response.upgrade(move |up| Box::pin(run(up, config, protocol, on_open)))
+    let agreed = config
+        .deflate
+        .as_ref()
+        .and_then(|d| deflate::negotiate(req.header("sec-websocket-extensions"), d));
+    if let Some(a) = &agreed {
+        response.headers.insert("sec-websocket-extensions", &a.response);
+    }
+    response.upgrade(move |up| Box::pin(run(up, config, protocol, agreed, on_open)))
 }
 
 /// The first protocol we speak that the client offered.
@@ -161,7 +173,7 @@ fn pick_protocol(offered: Option<&str>, ours: &[String]) -> Option<String> {
 
 /// Drive one upgraded connection: start the writer, join the shard heartbeat,
 /// run the app, then close.
-async fn run<F, Fut>(up: Upgraded, config: WsConfig, protocol: Option<String>, on_open: F)
+async fn run<F, Fut>(up: Upgraded, config: WsConfig, protocol: Option<String>, agreed: Option<Agreed>, on_open: F)
 where
     F: FnOnce(WebSocket) -> Fut,
     Fut: Future<Output = ()>,
@@ -173,7 +185,13 @@ where
         remote_addr,
     } = up;
     let now = heartbeat::coarse_now();
-    let conn = Rc::new(Conn(RefCell::new(Outbox::new(&config, now))));
+    let mut outbox = Outbox::new(&config, now);
+    let mut inflater = None;
+    if let (Some(d), Some(a)) = (&config.deflate, &agreed) {
+        outbox.deflater = Some(Deflater::new(d, a));
+        inflater = Some(Inflater::new(a));
+    }
+    let conn = Rc::new(Conn(RefCell::new(outbox)));
     rt_core::spawn(writer_task(writer, Rc::clone(&conn)));
     let finest = config
         .ping_interval
@@ -202,6 +220,10 @@ where
             max_frame: config.max_frame,
             max_message: config.max_message,
             partial: None,
+            compressed: false,
+            inflater,
+            utf8: Utf8Stream::default(),
+            peek: 0,
             done: false,
         },
         sender: sender.clone(),
@@ -239,6 +261,8 @@ struct Outbox {
     writer: Option<Waker>,
     /// The reader parks here while waiting for bytes, so a teardown can wake it.
     reader: Option<Waker>,
+    /// `permessage-deflate` agreed: compresses `send_text` / `send_binary`.
+    deflater: Option<Deflater>,
 }
 
 enum Chunk {
@@ -271,6 +295,7 @@ impl Outbox {
             next_ping: config.ping_interval.map(|p| now + p),
             writer: None,
             reader: None,
+            deflater: None,
         }
     }
 
@@ -474,7 +499,10 @@ impl WsSender {
             return Err(SendError::Full);
         }
         let mut f = Vec::with_capacity(payload.len() + 10);
-        frame::encode_server_frame(&mut f, op, payload);
+        match o.deflater.as_mut().filter(|d| payload.len() >= d.min_size) {
+            Some(d) => frame::encode_compressed_frame(&mut f, op, &d.compress(payload)),
+            None => frame::encode_server_frame(&mut f, op, payload),
+        }
         o.push_data(Chunk::Data(f))
     }
 
@@ -515,7 +543,51 @@ pub struct WsReader {
     max_message: usize,
     /// A fragmented message being assembled: (opcode, bytes so far).
     partial: Option<(u8, Vec<u8>)>,
+    /// The message being received is compressed (RSV1 on its first frame).
+    compressed: bool,
+    /// `permessage-deflate` agreed: decompresses such messages.
+    inflater: Option<Inflater>,
+    /// UTF-8 of the text message being received, checked as its bytes arrive
+    /// so an invalid one fails fast (§8.1), before its last fragment.
+    utf8: Utf8Stream,
+    /// Payload bytes of the frame still arriving that `utf8` has seen.
+    peek: usize,
     done: bool,
+}
+
+/// Incremental UTF-8 validation over a byte stream split anywhere: each byte
+/// is looked at once; a code point cut by a split waits in `carry`.
+#[derive(Default)]
+struct Utf8Stream {
+    carry: Vec<u8>,
+}
+
+impl Utf8Stream {
+    /// Whether everything pushed so far can still be the start of valid UTF-8.
+    fn push(&mut self, mut bytes: &[u8]) -> bool {
+        while !self.carry.is_empty() {
+            let Some((&b, rest)) = bytes.split_first() else { return true };
+            self.carry.push(b);
+            bytes = rest;
+            match std::str::from_utf8(&self.carry) {
+                Ok(_) => self.carry.clear(),
+                Err(e) if e.error_len().is_some() => return false,
+                Err(_) => {}
+            }
+        }
+        match std::str::from_utf8(bytes) {
+            Ok(_) => true,
+            Err(e) if e.error_len().is_some() => false,
+            Err(e) => {
+                self.carry.extend_from_slice(&bytes[e.valid_up_to()..]);
+                true
+            }
+        }
+    }
+
+    fn reset(&mut self) {
+        self.carry.clear();
+    }
 }
 
 enum Step {
@@ -531,12 +603,13 @@ impl WsReader {
     pub async fn recv(&mut self) -> Option<Message> {
         while !self.done {
             let live = &self.data[self.start..self.end];
-            match frame::parse_client_header(live, self.max_frame) {
+            match frame::parse_client_header_with(live, self.max_frame, self.inflater.is_some()) {
                 Err(e) => self.fail(e.code, e.reason),
                 Ok(Some(h)) if live.len() >= h.frame_len() => {
                     let (s, e) = (self.start + h.payload_start, self.start + h.frame_len());
                     frame::unmask(&mut self.data[s..e], h.mask);
-                    let step = self.on_frame(h.fin, h.opcode, s, e);
+                    let step = self.on_frame(&h, s, e);
+                    self.peek = 0;
                     self.consume(h.frame_len());
                     match step {
                         Step::Message(m) => return Some(m),
@@ -545,7 +618,13 @@ impl WsReader {
                     }
                 }
                 // Header known: make room for the whole frame in one step.
-                Ok(Some(h)) => self.fill(h.frame_len()).await,
+                Ok(Some(h)) => {
+                    if !self.peek_text(&h) {
+                        self.fail(close_code::INVALID_DATA, "invalid utf-8");
+                        continue;
+                    }
+                    self.fill(h.frame_len()).await
+                }
                 Ok(None) => self.fill(14).await, // the largest client header
             }
         }
@@ -606,13 +685,46 @@ impl WsReader {
         }
     }
 
+    /// Whether a frame carries part of an uncompressed text message (a
+    /// compressed one is checked once inflated).
+    fn is_text(&self, h: &frame::Header) -> bool {
+        match h.opcode {
+            opcode::TEXT => self.partial.is_none() && !h.rsv1,
+            opcode::CONTINUATION => !self.compressed && matches!(self.partial, Some((opcode::TEXT, _))),
+            _ => false,
+        }
+    }
+
+    /// A text frame whose payload is still arriving: check the bytes already
+    /// here (unmasked on a copy; the frame is unmasked in place once whole),
+    /// so invalid UTF-8 fails without waiting for the rest of the frame.
+    fn peek_text(&mut self, h: &frame::Header) -> bool {
+        if !self.is_text(h) {
+            return true;
+        }
+        let from = self.start + h.payload_start + self.peek;
+        let to = self.end.min(self.start + h.frame_len());
+        if from >= to {
+            return true;
+        }
+        if h.opcode == opcode::TEXT && self.peek == 0 {
+            self.utf8.reset();
+        }
+        let mut bytes = self.data[from..to].to_vec();
+        let k = self.peek % 4;
+        frame::unmask(&mut bytes, [h.mask[k], h.mask[(k + 1) % 4], h.mask[(k + 2) % 4], h.mask[(k + 3) % 4]]);
+        self.peek += bytes.len();
+        self.utf8.push(&bytes)
+    }
+
     fn fail(&mut self, code: u16, reason: &str) {
         self.conn.0.borrow_mut().push_close(code, reason);
         self.done = true;
     }
 
     /// Handle one unmasked frame whose payload is `data[s..e]`.
-    fn on_frame(&mut self, fin: bool, op: u8, s: usize, e: usize) -> Step {
+    fn on_frame(&mut self, h: &frame::Header, s: usize, e: usize) -> Step {
+        let (fin, op) = (h.fin, h.opcode);
         match op {
             opcode::PING => {
                 let payload = &self.data[s..e];
@@ -638,10 +750,20 @@ impl WsReader {
                     self.fail(close_code::TOO_BIG, "message too big");
                     return Step::End;
                 }
+                self.compressed = h.rsv1;
                 if fin {
                     let payload = self.data[s..e].to_vec(); // the one copy
                     self.finish(op, payload)
                 } else {
+                    if op == opcode::TEXT && !self.compressed {
+                        if self.peek == 0 {
+                            self.utf8.reset();
+                        }
+                        if !self.utf8.push(&self.data[s + self.peek..e]) {
+                            self.fail(close_code::INVALID_DATA, "invalid utf-8");
+                            return Step::End;
+                        }
+                    }
                     self.partial = Some((op, self.data[s..e].to_vec()));
                     Step::Continue
                 }
@@ -652,8 +774,21 @@ impl WsReader {
                     self.fail(close_code::PROTOCOL, "unexpected continuation");
                     return Step::End;
                 };
+                if h.rsv1 {
+                    // RSV1 marks a compressed message on its first frame only (RFC 7692 §6.1).
+                    self.fail(close_code::PROTOCOL, "reserved bits set");
+                    return Step::End;
+                }
                 if acc.len() + (e - s) > self.max_message {
                     self.fail(close_code::TOO_BIG, "message too big");
+                    return Step::End;
+                }
+                if first_op == opcode::TEXT
+                    && !self.compressed
+                    && !fin
+                    && !self.utf8.push(&self.data[s + self.peek..e])
+                {
+                    self.fail(close_code::INVALID_DATA, "invalid utf-8");
                     return Step::End;
                 }
                 acc.extend_from_slice(&self.data[s..e]);
@@ -668,6 +803,17 @@ impl WsReader {
     }
 
     fn finish(&mut self, op: u8, payload: Vec<u8>) -> Step {
+        let payload = match (self.compressed, self.inflater.as_mut()) {
+            (true, Some(inflater)) => match inflater.decompress(&payload, self.max_message) {
+                Ok(p) => p,
+                Err(code) => {
+                    let reason = if code == close_code::TOO_BIG { "message too big" } else { "bad compressed data" };
+                    self.fail(code, reason);
+                    return Step::End;
+                }
+            },
+            _ => payload,
+        };
         if op == opcode::TEXT {
             match String::from_utf8(payload) {
                 Ok(t) => Step::Message(Message::Text(t)),
@@ -724,6 +870,38 @@ impl WebSocket {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every split of a text into two pushes agrees with checking it whole:
+    /// a code point cut in two waits; an invalid byte fails at once.
+    #[test]
+    fn utf8_stream_agrees_with_a_whole_check_at_every_split() {
+        let texts: [&[u8]; 6] = [
+            "κόσμε 𝄞 €".as_bytes(),
+            b"\xce\xba\xe1\xbd\xb9\xcf\x83\xce\xbc\xce\xb5\xed\xa0\x80x", // a surrogate
+            b"\xf4\x90\x80\x80",                                                  // past U+10FFFF
+            b"ab\xc0\xaf",                                                           // overlong
+            b"\xf0\x9f\x98",                                                        // cut short: valid so far
+            b"",
+        ];
+        for t in texts {
+            let whole_prefix_ok = match std::str::from_utf8(t) {
+                Ok(_) => true,
+                Err(e) => e.error_len().is_none(),
+            };
+            for split in 0..=t.len() {
+                let mut u = Utf8Stream::default();
+                let ok = u.push(&t[..split]) && u.push(&t[split..]);
+                assert_eq!(ok, whole_prefix_ok, "{t:?} split at {split}");
+            }
+            // One byte at a time.
+            let mut u = Utf8Stream::default();
+            assert_eq!(t.iter().all(|b| u.push(std::slice::from_ref(b))), whole_prefix_ok, "{t:?} byte by byte");
+        }
+        // The first invalid byte fails before any later byte is seen.
+        let mut u = Utf8Stream::default();
+        assert!(u.push("κό".as_bytes()));
+        assert!(!u.push(b"\xce\xff"));
+    }
 
     #[test]
     fn picks_first_supported_protocol() {

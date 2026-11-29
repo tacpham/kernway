@@ -1317,10 +1317,14 @@ name = "kernway-ws"
 version = "0.1.0"
 dependencies = [
  "criterion",
+ "di-core",
+ "flate2",
  "kernway-core",
  "kernway-http",
+ "kernway-server",
  "rt-core",
  "rt-net",
+ "serde_json",
 ]
 
 [[package]]

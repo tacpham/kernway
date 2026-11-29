@@ -7,11 +7,13 @@
 //! shared broadcast frames, bounded outbox).
 #![forbid(unsafe_code)]
 
+mod deflate;
 pub mod frame;
 pub mod handshake;
 mod heartbeat;
 pub mod server;
 
+pub use deflate::DeflateConfig;
 pub use frame::close_code;
 pub use server::{
     upgrade, Message, PreparedMessage, SendError, WebSocket, WsConfig, WsReader, WsSender,

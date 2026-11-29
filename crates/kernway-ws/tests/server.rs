@@ -8,7 +8,7 @@ use std::time::Duration;
 use kernway_core::layer::BoxFuture;
 use kernway_core::response::{Body, Response, Upgraded, UpgradedRead, UpgradedWrite};
 use kernway_http::{encode_head, encode_response, parse_head, Connection, ParsedHead};
-use kernway_ws::{close_code, upgrade, Message, PreparedMessage, SendError, WsConfig};
+use kernway_ws::{close_code, upgrade, DeflateConfig, Message, PreparedMessage, SendError, WsConfig};
 use rt_net::stream::{TcpReadHalf, TcpWriteHalf};
 
 // ---------------------------------------------------------------- server side
@@ -160,6 +160,12 @@ impl Client {
 
     /// Next server frame: (opcode, payload). Server frames are never masked.
     fn frame(&mut self) -> (u8, Vec<u8>) {
+        let (b0, payload) = self.frame_b0();
+        (b0 & 0x0f, payload)
+    }
+
+    /// Next server frame with its whole first byte (FIN, RSV bits, opcode).
+    fn frame_b0(&mut self) -> (u8, Vec<u8>) {
         loop {
             if self.buf.len() >= 2 {
                 assert_eq!(self.buf[1] & 0x80, 0, "server frame masked");
@@ -172,7 +178,7 @@ impl Client {
                     n => (n as usize, 2),
                 };
                 if len != usize::MAX && self.buf.len() >= hdr + len {
-                    let op = self.buf[0] & 0x0f;
+                    let op = self.buf[0];
                     let payload = self.buf[hdr..hdr + len].to_vec();
                     self.buf.drain(..hdr + len);
                     return (op, payload);
@@ -354,4 +360,127 @@ fn idle_client_is_closed() {
     let (mut c, _) = Client::connect(addr, "");
     let (op, p) = c.data();
     assert_eq!((op, close_code_of(&p)), (0x8, close_code::GOING_AWAY));
+}
+
+// ---------------------------------------------------------------- permessage-deflate (RFC 7692)
+
+/// The client half of permessage-deflate, as a browser does it: raw DEFLATE,
+/// a sync flush per message, its `00 00 ff ff` left off.
+struct ClientDeflate {
+    c: flate2::Compress,
+    d: flate2::Decompress,
+}
+
+impl ClientDeflate {
+    fn new() -> Self {
+        Self {
+            c: flate2::Compress::new(flate2::Compression::default(), false),
+            d: flate2::Decompress::new(false),
+        }
+    }
+
+    fn compress(&mut self, data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(data.len() + 64);
+        self.c.compress_vec(data, &mut out, flate2::FlushCompress::Sync).unwrap();
+        assert!(out.ends_with(&[0, 0, 0xff, 0xff]), "one call flushes a small message");
+        out.truncate(out.len() - 4);
+        out
+    }
+
+    fn decompress(&mut self, wire: &[u8]) -> Vec<u8> {
+        let mut input = wire.to_vec();
+        input.extend_from_slice(&[0, 0, 0xff, 0xff]);
+        let mut out = Vec::with_capacity(1 << 16);
+        self.d.decompress_vec(&input, &mut out, flate2::FlushDecompress::Sync).unwrap();
+        out
+    }
+}
+
+fn deflate_server() -> std::net::SocketAddr {
+    echo_server(WsConfig {
+        deflate: Some(DeflateConfig::default()),
+        ..WsConfig::default()
+    })
+}
+
+const OFFER: &str = "Sec-WebSocket-Extensions: permessage-deflate; client_max_window_bits\r\n";
+
+#[test]
+fn permessage_deflate_is_negotiated_and_both_directions_compress() {
+    let (mut c, head) = Client::connect(deflate_server(), OFFER);
+    assert!(
+        head.lines().any(|l| l.eq_ignore_ascii_case("sec-websocket-extensions: permessage-deflate")),
+        "{head}"
+    );
+    let mut z = ClientDeflate::new();
+
+    // A short message comes back uncompressed (below min_size): RSV1 clear.
+    c.send(0xc1, &z.compress(b"hello"), true);
+    assert_eq!(c.data(), (0x1, b"hello".to_vec()));
+
+    // A long one comes back compressed (RSV1 set) — twice, the second smaller
+    // as both sides keep their window (context takeover).
+    let text = "Xin chào thế giới — permessage-deflate. ".repeat(40);
+    let mut sizes = Vec::new();
+    for _ in 0..2 {
+        let wire = z.compress(text.as_bytes());
+        // Fragmented: RSV1 on the first frame only.
+        let (a, b) = wire.split_at(wire.len() / 2);
+        c.send(0x41, a, true);
+        c.send(0x80, b, true);
+        let (b0, payload) = c.frame_b0();
+        assert_eq!(b0, 0xc1, "FIN + RSV1 + text");
+        sizes.push(payload.len());
+        assert_eq!(z.decompress(&payload), text.as_bytes());
+    }
+    assert!(sizes[1] < sizes[0], "{sizes:?}");
+
+    // An uncompressed message is still fine on a deflate connection.
+    c.send(0x82, &[1, 2, 3], true);
+    assert_eq!(c.data(), (0x2, vec![1, 2, 3]));
+}
+
+#[test]
+fn deflate_is_declined_unless_configured_and_rsv1_is_then_a_protocol_error() {
+    let (mut c, head) = Client::connect(echo_server(WsConfig::default()), OFFER);
+    assert!(!head.to_ascii_lowercase().contains("sec-websocket-extensions"), "{head}");
+    c.send(0xc1, &ClientDeflate::new().compress(b"hello"), true);
+    let (op, p) = c.data();
+    assert_eq!((op, close_code_of(&p)), (0x8, close_code::PROTOCOL));
+}
+
+#[test]
+fn bad_compressed_messages_close_the_connection() {
+    // RSV1 on a continuation frame.
+    let (mut c, _) = Client::connect(deflate_server(), OFFER);
+    let wire = ClientDeflate::new().compress(b"hello hello");
+    c.send(0x41, &wire[..2], true);
+    c.send(0xc0, &wire[2..], true);
+    let (op, p) = c.data();
+    assert_eq!((op, close_code_of(&p)), (0x8, close_code::PROTOCOL));
+
+    // Corrupt DEFLATE data.
+    let (mut c, _) = Client::connect(deflate_server(), OFFER);
+    c.send(0xc2, &[0xff, 0xff, 0xff, 0xff], true);
+    let (op, p) = c.data();
+    assert_eq!((op, close_code_of(&p)), (0x8, close_code::INVALID_DATA));
+
+    // A small message that inflates past max_message.
+    let addr = echo_server(WsConfig {
+        max_message: 1 << 16,
+        deflate: Some(DeflateConfig::default()),
+        ..WsConfig::default()
+    });
+    let (mut c, _) = Client::connect(addr, OFFER);
+    let bomb = ClientDeflate::new().compress(&vec![0u8; 1 << 20]);
+    assert!(bomb.len() < 2000, "{}", bomb.len());
+    c.send(0xc2, &bomb, true);
+    let (op, p) = c.data();
+    assert_eq!((op, close_code_of(&p)), (0x8, close_code::TOO_BIG));
+
+    // Invalid UTF-8 once inflated.
+    let (mut c, _) = Client::connect(deflate_server(), OFFER);
+    c.send(0xc1, &ClientDeflate::new().compress(&[0xff, 0xfe, 0xfd]), true);
+    let (op, p) = c.data();
+    assert_eq!((op, close_code_of(&p)), (0x8, close_code::INVALID_DATA));
 }

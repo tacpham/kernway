@@ -20,13 +20,14 @@
 #   acceptance/run.sh http-client (go-httpbin + Caddy, native; HTTPBIN_DOCKER=1 for Docker)
 #   acceptance/run.sh ssh      (OpenSSH in Docker; SSH_NATIVE=1 for sshd as this user, key logins only)
 #   acceptance/run.sh security (attacks on a live Kernway server; session / ban stores on Redis in Docker)
+#   acceptance/run.sh ws       (WebSocket server: the Autobahn|Testsuite, all 517 cases, in Docker)
 #
 # Containers (created if missing; existing ones and their data are reused):
 #   kernway-mysql   mysql:8.0                  host port 3307, root password "secret"
 #   kernway-oracle  gvenzl/oracle-free:23-slim host ports 1521 / 2484 (TCPS)
 # Oracle TCPS needs a wallet once: crates/kernway-orm-oracle/tests/support/oracle-tcps-setup.sh
 set -euo pipefail
-DB="${1:?usage: $0 mysql|oracle|sqlite|redis|postgres|mongodb|mssql|nats|rabbitmq|meilisearch|kafka|mariadb|valkey|s3|http-client|ssh|security}"
+DB="${1:?usage: $0 mysql|oracle|sqlite|redis|postgres|mongodb|mssql|nats|rabbitmq|meilisearch|kafka|mariadb|valkey|s3|http-client|ssh|security|ws}"
 # CI workflow whose jobs for this commit are the cross-OS evidence.
 WORKFLOW=drivers.yml; IMAGE=""; EXTRA=()
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -295,7 +296,19 @@ SELECT banner_full FROM v\$version;' | sqlplus -s system/oracle_pw@//localhost:1
     # The Redis store tests are #[ignore]d for plain `cargo test`: run them here.
     EXTRA=(--include-ignored)
     ;;
-  *) echo "unknown database: $DB (mysql | oracle | sqlite | redis | postgres | mongodb | mssql | nats | rabbitmq | meilisearch | kafka | mariadb | valkey | s3 | http-client | ssh | security)" >&2; exit 2 ;;
+  ws)
+    # The Autobahn|Testsuite's fuzzingclient (pinned image) against a KernwayApp
+    # echo server the test starts. The image is amd64: on an ARM Mac it runs
+    # emulated (~25 min for the 517 cases, ~3 GB of memory in sections 12-13).
+    IMAGE="$(cat "$ROOT/crates/kernway-ws/tests/support/autobahn-image")"
+    log "Autobahn|Testsuite ($IMAGE)"
+    docker pull -q "$IMAGE" >/dev/null
+    export KERNWAY_AUTOBAHN_IMAGE="$IMAGE" KERNWAY_AUTOBAHN_REPORTS="$ROOT/target/autobahn"
+    C="the testsuite in Docker (one run, removed after)"
+    VERSION="Autobahn|Testsuite $(docker run --rm --entrypoint wstest "$IMAGE" --autobahnversion 2>/dev/null | sed -n 's/^AutobahnTestSuite //p')"
+    CRATE=kernway-ws; FEATURES=(); TITLE="WebSocket server"; SKIP=()
+    ;;
+  *) echo "unknown database: $DB (mysql | oracle | sqlite | redis | postgres | mongodb | mssql | nats | rabbitmq | meilisearch | kafka | mariadb | valkey | s3 | http-client | ssh | security | ws)" >&2; exit 2 ;;
 esac
 
 # The SQL drivers also run SQLite's official sqllogictest suite, all 622

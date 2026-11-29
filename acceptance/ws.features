@@ -1,0 +1,48 @@
+# WebSocket server (kernway-ws) feature catalog for the acceptance report.
+# area | feature | evidence
+# evidence = comma-separated test names (all must pass), or
+#            GAP: <why>  (not implemented / not verified — counted against completeness)
+#            N/A: <why>  (does not apply to a WebSocket server)
+#
+# The Autobahn|Testsuite (crossbario/autobahn-testsuite, pinned by digest) is
+# the reference conformance suite for RFC 6455 and RFC 7692: its fuzzingclient
+# runs all 517 cases — framing, pings, fragmentation, UTF-8, close handshake,
+# limits and performance, permessage-deflate with every parameter — against a
+# real KernwayApp echo server, and every case must pass (OK, NON-STRICT or
+# INFORMATIONAL; nothing UNIMPLEMENTED, no run with fewer cases). The other
+# tests drive the server with a hand-rolled client over a real socket, on
+# Linux, macOS and Windows in CI.
+
+Conformance | Autobahn|Testsuite fuzzingclient, all 517 cases (sections 1-13) against a KernwayApp echo server: every case passes | autobahn_fuzzingclient
+
+Handshake | Upgrade over kernway-server: 101 with Sec-WebSocket-Accept (RFC 6455 §4.2.2 example key), no body headers | handshake_and_echo, handshake::tests::rfc6455_example_accept_key, handshake::tests::sha1_known_vectors, handshake::tests::base64_round_trip
+Handshake | A browser's upgrade validated; a bad one refused with 400, a wrong version with 426 and Sec-WebSocket-Version: 13 | handshake::tests::validates_a_browser_upgrade, bad_handshakes_are_refused
+Handshake | Subprotocols: the first one the server speaks that the client offered | subprotocol_is_negotiated, server::tests::picks_first_supported_protocol
+
+Framing | Client frames parsed in place: masked (unmasked ones refused, 1002), 7/16/64-bit lengths, header known before the payload arrives, RFC example frame | frame::tests::rfc_example_masked_hello, frame::tests::extended_lengths, frame::tests::header_is_known_before_the_payload_arrives, protocol_errors_close_with_the_right_code
+Framing | Protocol violations refused with the right close code: reserved bits, unknown opcodes, fragmented or long control frames, a continuation without a start, a new message inside a fragmented one | frame::tests::rejects_protocol_violations, protocol_errors_close_with_the_right_code, autobahn_fuzzingclient
+Framing | Server frames unmasked, shortest length encoding; unmasking eight bytes at a time equals the byte loop | frame::tests::server_frames_are_unmasked_with_right_lengths, frame::tests::wide_unmask_matches_the_byte_loop
+Framing | Fragmented messages assembled, control frames interleaved | ping_is_answered_and_fragments_are_assembled, autobahn_fuzzingclient
+Framing | Text is valid UTF-8, checked as the bytes arrive: an invalid sequence closes with 1007 at once, even inside a fragment or a frame still arriving (Autobahn 6.4.* strict) | server::tests::utf8_stream_agrees_with_a_whole_check_at_every_split, protocol_errors_close_with_the_right_code, autobahn_fuzzingclient
+Framing | Limits: a frame or message over max_frame / max_message closes with 1009; messages of 16 MiB echoed (Autobahn 9.*) | protocol_errors_close_with_the_right_code, autobahn_fuzzingclient
+
+Control | Pings answered with the same payload; pongs absorbed | ping_is_answered_and_fragments_are_assembled
+Control | Close handshake: the peer's code echoed, invalid close payloads (bad code, bad UTF-8 reason) refused; the server closes when the app returns | close_handshake_echoes_the_code, frame::tests::close_payloads, server_closes_when_the_app_returns
+Control | Heartbeat: one timer per core pings idle connections, closes silent ones (1001), drops a peer that never answers the close | heartbeat::tests::one_sweeper_serves_many_connections_and_stops_when_idle, server::tests::heartbeat_pings_then_closes_idle_then_drops_after_grace, idle_client_is_closed
+
+Sending | A bounded outbox per connection: data frames over send_queue refused (Full), control frames always queued | server::tests::outbox_caps_data_but_not_control_frames, prepared_broadcast_and_backpressure
+Sending | PreparedMessage: a frame encoded once and shared by many connections | prepared_broadcast_and_backpressure
+
+Compression | permessage-deflate (RFC 7692) negotiated when configured: parameters checked (unknown, repeated or malformed ones decline that offer, the next one is tried), server/client_no_context_takeover, server_max_window_bits answered | deflate::tests::negotiation_follows_rfc_7692, permessage_deflate_is_negotiated_and_both_directions_compress, autobahn_fuzzingclient
+Compression | Messages compressed both ways, RSV1 on the first frame only, fragmented compressed messages, context takeover kept or reset per message as agreed | permessage_deflate_is_negotiated_and_both_directions_compress, deflate::tests::messages_survive_a_round_trip_with_and_without_context_takeover, autobahn_fuzzingclient
+Compression | A sync flush split across output buffers is finished before the message is sent (Autobahn 12.2.9 echoed 65 352 of 65 536 bytes before the fix) | deflate::tests::a_flush_split_across_output_buffers_is_finished
+Compression | A server window below 15 bits (server_max_window_bits=9) honoured with stored blocks — no back-reference | deflate::tests::a_smaller_server_window_is_honoured_with_stored_blocks, autobahn_fuzzingclient
+Compression | Bad compressed input closes the connection: corrupt data (1007), a message inflating past max_message (1009, bounded memory), RSV1 on a continuation (1002), RSV1 when not negotiated (1002), invalid UTF-8 once inflated (1007) | bad_compressed_messages_close_the_connection, deflate_is_declined_unless_configured_and_rsv1_is_then_a_protocol_error, deflate::tests::inflation_is_bounded_and_corrupt_data_is_refused
+Compression | Real compression with a server window below 15 bits | GAP: miniz_oxide (flate2's pure-Rust backend) compresses with a 32 KiB window only; such clients — browsers never ask — get stored blocks
+Compression | PreparedMessage broadcasts compressed | GAP: a shared frame cannot use each connection's own compressor; broadcasts go uncompressed (RFC 7692 lets every message choose)
+
+Transport | wss:// (TLS) on the server itself | GAP: kernway-server has no TLS listener yet; terminate TLS at a reverse proxy
+Transport | WebSockets over HTTP/2 (RFC 8441, extended CONNECT) | GAP: kernway-server speaks HTTP/1.1 only
+Transport | A WebSocket client | GAP: kernway-ws is a server; no client yet
+
+Reliability | Linux, macOS and Windows (CI on each: every test; Autobahn on Linux, where the runner has Docker) | ci::ws_ubuntu_latest, ci::ws_macos_latest, ci::ws_windows_latest

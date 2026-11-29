@@ -17,7 +17,7 @@ hướng dẫn cuối trang.*
 | Refused with a clear error | Asking for it fails at once with an error that names it; nothing hangs or misbehaves. |
 | Built, not verified | The code exists, but the test setup has no server or platform to prove it against. |
 
-**81 gaps** across 14 drivers.
+**86 gaps** across 15 drivers.
 
 | Driver | Features | Gaps |
 |---|---:|---:|
@@ -38,6 +38,7 @@ hướng dẫn cuối trang.*
 | [SQLite](#sqlite) | 49 | — |
 | [SSH and SFTP client](#ssh) | 51 | 10 |
 | [Valkey](#valkey) | 37 | 1 |
+| [WebSocket server (kernway-ws)](#ws) | 26 | 5 |
 
 <a id="http-client"></a>
 ## HTTP client
@@ -231,6 +232,19 @@ Report: [`docs/acceptance/valkey.md`](acceptance/valkey.md) · catalog: `accepta
 | Area | Feature | Status | Why / what happens instead |
 |---|---|---|---|
 | Platform & runtime | Live against Valkey on macOS / Windows | Not built | Valkey runs in Docker on Linux only here |
+
+<a id="ws"></a>
+## WebSocket server (kernway-ws)
+
+Report: [`docs/acceptance/ws.md`](acceptance/ws.md) · catalog: `acceptance/ws.features`
+
+| Area | Feature | Status | Why / what happens instead |
+|---|---|---|---|
+| Compression | Real compression with a server window below 15 bits | Not built | miniz_oxide (flate2's pure-Rust backend) compresses with a 32 KiB window only; such clients — browsers never ask — get stored blocks |
+| Compression | PreparedMessage broadcasts compressed | Not built | a shared frame cannot use each connection's own compressor; broadcasts go uncompressed (RFC 7692 lets every message choose) |
+| Transport | wss:// (TLS) on the server itself | Not built | kernway-server has no TLS listener yet; terminate TLS at a reverse proxy |
+| Transport | WebSockets over HTTP/2 (RFC 8441, extended CONNECT) | Not built | kernway-server speaks HTTP/1.1 only |
+| Transport | A WebSocket client | Not built | kernway-ws is a server; no client yet |
 
 ## Requesting a gap
 

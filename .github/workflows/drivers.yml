@@ -663,6 +663,52 @@ jobs:
           grep -q "^test a_keep_alive_the_server_closed_is_not_used_for_the_next_post " http-client.log
           grep -q "^test every_resolved_address_is_tried " http-client.log
 
+  # WebSocket server: the Autobahn|Testsuite (pinned image, Docker) on Linux —
+  # all 517 cases must pass; macOS and Windows runners have no Docker, so there
+  # the server's own end-to-end and unit tests run.
+  ws:
+    name: ws (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Autobahn|Testsuite image
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          image="$(cat crates/kernway-ws/tests/support/autobahn-image)"
+          docker pull -q "$image"
+          echo "KERNWAY_AUTOBAHN_IMAGE=$image" >> "$GITHUB_ENV"
+          echo "KERNWAY_AUTOBAHN_REPORTS=$RUNNER_TEMP/autobahn" >> "$GITHUB_ENV"
+
+      - name: WebSocket server — all tests
+        shell: bash
+        run: cargo test -p kernway-ws -- --test-threads=1 --nocapture 2>&1 | tee ws.log
+
+      - name: Autobahn ran in full
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          ! grep -q "skip:" ws.log
+          grep -q "^autobahn/kernway-ws: TOTAL 517 cases .* 0 failed$" ws.log
+          grep -q "^test autobahn_fuzzingclient ... ok$" ws.log
+
+      - name: Autobahn report
+        if: always() && runner.os == 'Linux'
+        uses: actions/upload-artifact@v4
+        with:
+          name: autobahn-report
+          path: ${{ runner.temp }}/autobahn
+          if-no-files-found: ignore
+
   # SSH: OpenSSH in Docker on Linux (password login too), the system sshd run as
   # the runner user on macOS (key logins only). The Windows runner has no POSIX
   # SSH server: there the client builds and runs its unit and wire tests (loopback

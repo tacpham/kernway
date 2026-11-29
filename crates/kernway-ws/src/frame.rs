@@ -60,6 +60,8 @@ const fn err(code: u16, reason: &'static str) -> FrameError {
 pub struct Header {
     /// Final fragment of a message.
     pub fin: bool,
+    /// RSV1: the message is compressed (`permessage-deflate`, RFC 7692).
+    pub rsv1: bool,
     /// See [`opcode`].
     pub opcode: u8,
     /// Masking key.
@@ -90,16 +92,24 @@ impl Header {
 /// are zero (no extensions negotiated), opcodes are known, control frames are
 /// unfragmented and ≤ 125 bytes, and no frame exceeds `max_frame`.
 pub fn parse_client_header(buf: &[u8], max_frame: usize) -> Result<Option<Header>, FrameError> {
+    parse_client_header_with(buf, max_frame, false)
+}
+
+/// [`parse_client_header`] on a connection that negotiated `permessage-deflate`
+/// when `rsv1` is true: RSV1 is then allowed on data frames (RFC 7692 §6), never
+/// on control frames; RSV2 and RSV3 stay forbidden.
+pub fn parse_client_header_with(buf: &[u8], max_frame: usize, rsv1: bool) -> Result<Option<Header>, FrameError> {
     if buf.len() < 2 {
         return Ok(None);
     }
     let (b0, b1) = (buf[0], buf[1]);
     let fin = b0 & 0x80 != 0;
-    if b0 & 0x70 != 0 {
-        return Err(err(close_code::PROTOCOL, "reserved bits set"));
-    }
     let op = b0 & 0x0f;
     let is_control = op & 0x08 != 0;
+    let has_rsv1 = b0 & 0x40 != 0;
+    if b0 & 0x30 != 0 || (has_rsv1 && (!rsv1 || is_control)) {
+        return Err(err(close_code::PROTOCOL, "reserved bits set"));
+    }
     match op {
         opcode::CONTINUATION
         | opcode::TEXT
@@ -144,6 +154,7 @@ pub fn parse_client_header(buf: &[u8], max_frame: usize) -> Result<Option<Header
     }
     Ok(Some(Header {
         fin,
+        rsv1: has_rsv1,
         opcode: op,
         mask: [buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]],
         payload_start: pos + 4,
@@ -199,7 +210,16 @@ pub fn parse_client_frame(
 
 /// Append one unmasked server frame (FIN set) to `out`.
 pub fn encode_server_frame(out: &mut Vec<u8>, op: u8, payload: &[u8]) {
-    out.push(0x80 | op);
+    encode(out, 0x80 | op, payload);
+}
+
+/// Append one compressed server message (FIN and RSV1 set, RFC 7692 §6) to `out`.
+pub fn encode_compressed_frame(out: &mut Vec<u8>, op: u8, payload: &[u8]) {
+    encode(out, 0xc0 | op, payload);
+}
+
+fn encode(out: &mut Vec<u8>, first: u8, payload: &[u8]) {
+    out.push(first);
     let len = payload.len();
     if len < 126 {
         out.push(len as u8);
