@@ -5,20 +5,20 @@
 
 | | |
 |---|---|
-| generated | 2026-11-27 15:41 UTC |
+| generated | 2026-11-29 09:25 UTC |
 | server | Microsoft SQL Server 2022 (RTM-CU28) (KB5125472) - 16.0.4325.4 (X64) |
 | image | mcr.microsoft.com/mssql/server:2022-latest |
 | container | kernway-mssql |
-| driver commit | 0170340 on docs/acceptance-orm-reuse |
+| driver commit | 2b30a7c on test/sqllogictest |
 | rustc | rustc 1.100.0 (0ef1bc386 2026-11-09) |
-| command | `cargo test -p kernway-orm-mssql --features mssql --lib --tests -- --test-threads=1 --nocapture  ; CI run 46025359144 (Linux / macOS / Windows)` |
+| command | `cargo test -p kernway-orm-mssql --features mssql --lib --tests -- --test-threads=1 --nocapture  ; CI run 46235422826 (Linux / macOS / Windows)` |
 
-## Verdict: implemented features **PASSED** · completeness **21/29** — NOT complete
+## Verdict: implemented features **PASSED** · completeness **23/31** — NOT complete
 
 - *Implemented features* passes only if every test ran and passed (no skips) in this run.
 - *Completeness* counts 🚧 gaps (listed below) against the full feature catalog.
-- Features verified: **21 / 29** (8 not implemented yet, 0 failing; 0 not applicable to SQL Server).
-- Tests run: 46 — 46 passed, 0 failed, 0 skipped (a skip is a failure here: the environment was incomplete), 0 ignored.
+- Features verified: **23 / 31** (8 not implemented yet, 0 failing; 0 not applicable to SQL Server).
+- Tests run: 56 — 56 passed, 0 failed, 0 skipped (a skip is a failure here: the environment was incomplete), 0 ignored.
 - A feature is ✅ only when every test listed as its evidence ran and passed in this run.
 
 ## Connection & security
@@ -60,6 +60,8 @@
 | Feature | Status | Evidence / note |
 |---|---|---|
 | Shared conformance suite (CRUD with IDENTITY keys via SCOPE_IDENTITY, values, batch, query builder with OFFSET / FETCH, binary and long text, unique violation, transactions, row locks via WITH (UPDLOCK, ROWLOCK) without lost updates, raw SQL, joins / aggregates, execute_many failure semantics, server cursors, cancelled transactions) | ✅ PASS | `sqlserver_conforms` |
+| SQLite's official sqllogictest suite, all 622 scripts as engine `mssql` through the shared runner (5 939 520 records): 5 939 519 pass, none wrong; 1 statement SQL Server rejects (a division by zero, error 8134, where SQLite gives NULL) | ✅ PASS | `sqllogictest_suite` |
+| Raw results keep binary columns as their exact bytes (never a lossy UTF-8 copy), report each column's type and binary flag (Outcome::column_info), show bytes as 0x… text, and take the bytes read back as a parameter | ✅ PASS | `sqlserver_conforms` |
 | T-SQL dialect: [quoted] identifiers, @Pn placeholders, IDENTITY, NVARCHAR(450) keys, guarded CREATE TABLE, windows without an ORDER BY | ✅ PASS | `dialect::tests::ddl_and_windows` |
 
 ## SQL Server features
@@ -80,6 +82,29 @@
 | Builds and passes its unit tests on Linux, macOS and Windows | ✅ PASS | `ci::drivers_ubuntu_latest`<br>`ci::drivers_macos_latest`<br>`ci::drivers_windows_latest` |
 | Live tests on macOS / Windows | 🚧 GAP | no SQL Server for macOS; Windows runners have no TCP-enabled instance (live on Linux only, as Oracle) |
 
+## sqllogictest summary
+
+SQLite's official suite through the shared runner (`kernway_orm_sql::sqllogictest`); *skipped by the script* = the scripts' own `skipif` / `onlyif` for this engine.
+
+```
+sqllogictest/mssql/evidence: 12 files, 131 records run — 84 statements + 47 queries passed (0 errors read as empty, as the reference does), 0 failed (0 wrong results, 0 rejected by the engine), 0 known engine differences, 0 timed out, 28 skipped by the script
+sqllogictest/mssql/index/between: 13 files, 124618 records run — 1847 statements + 122771 queries passed (0 errors read as empty, as the reference does), 0 failed (0 wrong results, 0 rejected by the engine), 0 known engine differences, 0 timed out, 0 skipped by the script
+sqllogictest/mssql/index/commute: 52 files, 514321 records run — 6806 statements + 507515 queries passed (0 errors read as empty, as the reference does), 0 failed (0 wrong results, 0 rejected by the engine), 0 known engine differences, 0 timed out, 0 skipped by the script
+sqllogictest/mssql/index/delete: 14 files, 160942 records run — 120417 statements + 40525 queries passed (0 errors read as empty, as the reference does), 0 failed (0 wrong results, 0 rejected by the engine), 0 known engine differences, 0 timed out, 0 skipped by the script
+sqllogictest/mssql/index/in: 13 files, 132907 records run — 2842 statements + 130065 queries passed (0 errors read as empty, as the reference does), 0 failed (0 wrong results, 0 rejected by the engine), 0 known engine differences, 0 timed out, 0 skipped by the script
+sqllogictest/mssql/index/orderby: 31 files, 312955 records run — 2335 statements + 310620 queries passed (0 errors read as empty, as the reference does), 0 failed (0 wrong results, 0 rejected by the engine), 0 known engine differences, 0 timed out, 0 skipped by the script
+sqllogictest/mssql/index/orderby_nosort: 49 files, 495167 records run — 4181 statements + 490986 queries passed (0 errors read as empty, as the reference does), 0 failed (0 wrong results, 0 rejected by the engine), 0 known engine differences, 0 timed out, 0 skipped by the script
+sqllogictest/mssql/index/random: 26 files, 208168 records run — 9934 statements + 198234 queries passed (0 errors read as empty, as the reference does), 0 failed (0 wrong results, 0 rejected by the engine), 0 known engine differences, 0 timed out, 41375 skipped by the script
+sqllogictest/mssql/index/view: 16 files, 109229 records run — 55739 statements + 53490 queries passed (0 errors read as empty, as the reference does), 0 failed (0 wrong results, 0 rejected by the engine), 0 known engine differences, 0 timed out, 14580 skipped by the script
+sqllogictest/mssql/random/aggregates: 130 files, 1292350 records run — 1560 statements + 1290789 queries passed (0 errors read as empty, as the reference does), 1 failed (0 wrong results, 1 rejected by the engine), 0 known engine differences, 0 timed out, 510203 skipped by the script
+sqllogictest/mssql/random/expr: 120 files, 1200366 records run — 1440 statements + 1198926 queries passed (0 errors read as empty, as the reference does), 0 failed (0 wrong results, 0 rejected by the engine), 0 known engine differences, 0 timed out, 683071 skipped by the script
+sqllogictest/mssql/random/groupby: 14 files, 133337 records run — 168 statements + 133169 queries passed (0 errors read as empty, as the reference does), 0 failed (0 wrong results, 0 rejected by the engine), 0 known engine differences, 0 timed out, 11404 skipped by the script
+sqllogictest/mssql/random/select: 127 files, 1244323 records run — 1524 statements + 1242799 queries passed (0 errors read as empty, as the reference does), 0 failed (0 wrong results, 0 rejected by the engine), 0 known engine differences, 0 timed out, 220197 skipped by the script
+sqllogictest/mssql/select: 5 files, 10706 records run — 1822 statements + 8884 queries passed (0 errors read as empty, as the reference does), 0 failed (0 wrong results, 0 rejected by the engine), 0 known engine differences, 0 timed out, 0 skipped by the script
+sqllogictest/mssql: TOTAL 622 files, 5939520 records run — 5939519 passed (0 errors read as empty), 1 failed (0 wrong results, 1 rejected by the engine), 0 known engine differences, 0 timed out, 1480858 skipped by the script, 0 files could not run
+REJECTED error 8134 (1 records), e.g. query error: SQL Server error 8134 (state 1, class 16): Divide by zero error encountered.
+```
+
 ## All tests in this run
 
 | Test | Result | Mapped to a feature |
@@ -99,35 +124,45 @@
 | `transactions_cursors_and_batches` | PASS | yes |
 | `values_of_every_common_type` | PASS | yes |
 | `no_blocking_call_runs_on_the_reactor` | PASS | yes |
-| `ci::mongodb_ubuntu_latest` | PASS | no |
-| `ci::oracle_live_ubuntu_latest` | PASS | no |
-| `ci::mongodb_windows_latest` | PASS | no |
+| `sqllogictest_suite` | PASS | yes |
+| `ci::postgres_ubuntu_latest` | PASS | no |
 | `ci::nats_macos_latest` | PASS | no |
-| `ci::drivers_windows_latest` | PASS | yes |
-| `ci::meilisearch_macos_latest` | PASS | no |
+| `ci::drivers_macos_latest` | PASS | yes |
 | `ci::s3_windows_latest` | PASS | no |
-| `ci::kafka_macos_latest` | PASS | no |
-| `ci::s3_macos_latest` | PASS | no |
+| `ci::drivers_ubuntu_latest` | PASS | yes |
+| `ci::mssql_live_ubuntu_latest` | PASS | no |
+| `ci::mongodb_ubuntu_latest` | PASS | no |
+| `ci::rabbitmq_ubuntu_latest` | PASS | no |
+| `ci::kafka_ubuntu_latest` | PASS | no |
+| `ci::postgres_windows_latest` | PASS | no |
 | `ci::meilisearch_windows_latest` | PASS | no |
 | `ci::nats_windows_latest` | PASS | no |
-| `ci::valkey_ubuntu_latest` | PASS | no |
-| `ci::redis_macos_latest` | PASS | no |
-| `ci::postgres_ubuntu_latest` | PASS | no |
-| `ci::meilisearch_ubuntu_latest` | PASS | no |
-| `ci::rabbitmq_macos_latest` | PASS | no |
-| `ci::nats_ubuntu_latest` | PASS | no |
-| `ci::s3_ubuntu_latest` | PASS | no |
-| `ci::drivers_ubuntu_latest` | PASS | yes |
-| `ci::kafka_windows_latest` | PASS | no |
 | `ci::mongodb_macos_latest` | PASS | no |
-| `ci::rabbitmq_ubuntu_latest` | PASS | no |
+| `ci::nats_ubuntu_latest` | PASS | no |
+| `ci::kafka_windows_latest` | PASS | no |
+| `ci::drivers_windows_latest` | PASS | yes |
+| `ci::ssh_ubuntu_latest` | PASS | no |
 | `ci::redis_ubuntu_latest` | PASS | no |
-| `ci::mssql_live_ubuntu_latest` | PASS | no |
-| `ci::redis_windows_latest` | PASS | no |
-| `ci::mariadb_ubuntu_latest` | PASS | no |
-| `ci::postgres_macos_latest` | PASS | no |
+| `ci::redis_macos_latest` | PASS | no |
 | `ci::rabbitmq_windows_latest` | PASS | no |
-| `ci::drivers_macos_latest` | PASS | yes |
-| `ci::postgres_windows_latest` | PASS | no |
-| `ci::kafka_ubuntu_latest` | PASS | no |
+| `ci::ssh_macos_latest` | PASS | no |
+| `ci::ssh_windows_latest` | PASS | no |
+| `ci::mariadb_ubuntu_latest` | PASS | no |
+| `ci::meilisearch_ubuntu_latest` | PASS | no |
+| `ci::oracle_live_ubuntu_latest` | PASS | no |
+| `ci::meilisearch_macos_latest` | PASS | no |
+| `ci::http_client_macos_latest` | PASS | no |
+| `ci::valkey_ubuntu_latest` | PASS | no |
+| `ci::rabbitmq_macos_latest` | PASS | no |
+| `ci::mongodb_windows_latest` | PASS | no |
+| `ci::kafka_macos_latest` | PASS | no |
+| `ci::security_macos_latest` | PASS | no |
+| `ci::postgres_macos_latest` | PASS | no |
+| `ci::s3_macos_latest` | PASS | no |
+| `ci::s3_ubuntu_latest` | PASS | no |
+| `ci::redis_windows_latest` | PASS | no |
+| `ci::http_client_ubuntu_latest` | PASS | no |
+| `ci::security_ubuntu_latest` | PASS | no |
+| `ci::http_client_windows_latest` | PASS | no |
+| `ci::security_windows_latest` | PASS | no |
 

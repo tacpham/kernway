@@ -5,20 +5,20 @@
 
 | | |
 |---|---|
-| generated | 2026-11-27 15:42 UTC |
+| generated | 2026-11-29 08:52 UTC |
 | server | Oracle AI Database 26ai Free Release 23.26.4.0.0 - Develop, Learn, and Run for Free Version 23.26.4.0.0 |
 | image | gvenzl/oracle-free:23-slim |
 | container | kernway-oracle |
-| driver commit | 0170340 on docs/acceptance-orm-reuse |
+| driver commit | 2b30a7c on test/sqllogictest |
 | rustc | rustc 1.100.0 (0ef1bc386 2026-11-09) |
-| command | `cargo test -p kernway-orm-oracle  --lib --tests -- --test-threads=1 --nocapture  ; CI run 46025359144 (Linux / macOS / Windows)` |
+| command | `cargo test -p kernway-orm-oracle  --lib --tests -- --test-threads=1 --nocapture  ; CI run 46235422826 (Linux / macOS / Windows)` |
 
-## Verdict: implemented features **PASSED** · completeness **49/49** — complete
+## Verdict: implemented features **PASSED** · completeness **51/52** — NOT complete
 
 - *Implemented features* passes only if every test ran and passed (no skips) in this run.
 - *Completeness* counts 🚧 gaps (listed below) against the full feature catalog.
-- Features verified: **49 / 49** (0 not implemented yet, 0 failing; 3 not applicable to Oracle).
-- Tests run: 90 — 90 passed, 0 failed, 0 skipped (a skip is a failure here: the environment was incomplete), 0 ignored.
+- Features verified: **51 / 52** (1 not implemented yet, 0 failing; 3 not applicable to Oracle).
+- Tests run: 100 — 100 passed, 0 failed, 0 skipped (a skip is a failure here: the environment was incomplete), 0 ignored.
 - A feature is ✅ only when every test listed as its evidence ran and passed in this run.
 
 ## Connection & security
@@ -70,7 +70,10 @@
 | Feature | Status | Evidence / note |
 |---|---|---|
 | A transaction abandoned half-way (timeout) commits nothing and never hands an open transaction to the next caller | ✅ PASS | `oracle_conforms` |
+| Cancel / time out a running statement (TNS break and reset, a call timeout) so the server stops working on it | 🚧 GAP | not implemented; a dropped call leaves the statement running on the server (sqllogictest runs Oracle without a record timeout) |
 | Shared conformance suite (CRUD, values, batch, query builder, binary, unique violation, transactions, row locks, raw SQL, joins/aggregates, execute_many failure semantics, server cursors, cancelled transactions) | ✅ PASS | `oracle_conforms` |
+| SQLite's official sqllogictest suite, all 622 scripts as engine `oracle` through the shared runner (5 939 558 records): every result right — 1 478 803 pass, 33 344 are documented Oracle differences (exact NUMBER division; reads after a rejected statement); the other 4.4 million are statements of scripts barely annotated for Oracle that it rejects: the index/ and random/ tables are declared with the type TEXT (ORA-00902, then ORA-00942 for everything on them), AS before a table alias (ORA-03048), stacked unary operators such as `- + 43` (ORA-00936) — listed by ORA code in the report | ✅ PASS | `sqllogictest_suite` |
+| Raw results keep binary columns as their exact bytes (never a lossy UTF-8 copy), report each column's type and binary flag (Outcome::column_info), show bytes as 0x… text, and take the bytes read back as a parameter | ✅ PASS | `oracle_conforms` |
 | Select builder: INNER / LEFT JOIN, WHERE on any joined entity, GROUP BY, COUNT/COUNT DISTINCT/SUM/AVG/MIN/MAX, HAVING, ORDER BY, OFFSET/FETCH, counting groups, entity pairs from a join | ✅ PASS | `oracle_conforms` |
 | Results into any struct / tuple by column name (no entity needed), per-field conversion | ✅ PASS | `oracle_conforms` |
 
@@ -112,6 +115,48 @@
 | Runs on Linux: whole live suite against Oracle Database Free, no test skipped (CI) | ✅ PASS | `ci::oracle_live_ubuntu_latest` |
 | Builds and passes its unit / protocol tests on macOS and Windows (CI; Oracle ships no server for those runners — the sockets are rt-net's, proven live there by the MySQL jobs) | ✅ PASS | `ci::drivers_macos_latest`<br>`ci::drivers_windows_latest` |
 | Fully async on kernway's reactor: DNS and certificate reads on the blocking pool, PBKDF2 login proof there too; no blocking call on a shard — enforced by a source scan | ✅ PASS | `no_blocking_call_runs_on_the_reactor` |
+
+## sqllogictest summary
+
+SQLite's official suite through the shared runner (`kernway_orm_sql::sqllogictest`); *skipped by the script* = the scripts' own `skipif` / `onlyif` for this engine.
+
+```
+sqllogictest/oracle/evidence: 12 files, 168 records run — 98 statements + 48 queries passed (0 errors read as empty, as the reference does), 20 failed (0 wrong results, 20 rejected by the engine), 2 known engine differences, 0 timed out, 24 skipped by the script
+sqllogictest/oracle/index/between: 13 files, 124618 records run — 0 statements + 0 queries passed (0 errors read as empty, as the reference does), 124618 failed (0 wrong results, 124618 rejected by the engine), 0 known engine differences, 0 timed out, 0 skipped by the script
+sqllogictest/oracle/index/commute: 52 files, 514321 records run — 0 statements + 0 queries passed (0 errors read as empty, as the reference does), 514321 failed (0 wrong results, 514321 rejected by the engine), 0 known engine differences, 0 timed out, 0 skipped by the script
+sqllogictest/oracle/index/delete: 14 files, 160942 records run — 0 statements + 0 queries passed (0 errors read as empty, as the reference does), 160942 failed (0 wrong results, 160942 rejected by the engine), 0 known engine differences, 0 timed out, 0 skipped by the script
+sqllogictest/oracle/index/in: 13 files, 132907 records run — 0 statements + 0 queries passed (0 errors read as empty, as the reference does), 132907 failed (0 wrong results, 132907 rejected by the engine), 0 known engine differences, 0 timed out, 0 skipped by the script
+sqllogictest/oracle/index/orderby: 31 files, 312955 records run — 0 statements + 0 queries passed (0 errors read as empty, as the reference does), 312955 failed (0 wrong results, 312955 rejected by the engine), 0 known engine differences, 0 timed out, 0 skipped by the script
+sqllogictest/oracle/index/orderby_nosort: 49 files, 495167 records run — 0 statements + 0 queries passed (0 errors read as empty, as the reference does), 495167 failed (0 wrong results, 495167 rejected by the engine), 0 known engine differences, 0 timed out, 0 skipped by the script
+sqllogictest/oracle/index/random: 26 files, 208168 records run — 0 statements + 0 queries passed (0 errors read as empty, as the reference does), 208168 failed (0 wrong results, 208168 rejected by the engine), 0 known engine differences, 0 timed out, 41375 skipped by the script
+sqllogictest/oracle/index/view: 16 files, 109229 records run — 14580 statements + 0 queries passed (0 errors read as empty, as the reference does), 94649 failed (0 wrong results, 94649 rejected by the engine), 0 known engine differences, 0 timed out, 14580 skipped by the script
+sqllogictest/oracle/random/aggregates: 130 files, 1292350 records run — 1560 statements + 425970 queries passed (0 errors read as empty, as the reference does), 857707 failed (0 wrong results, 857707 rejected by the engine), 7113 known engine differences, 0 timed out, 510203 skipped by the script
+sqllogictest/oracle/random/expr: 120 files, 1200366 records run — 1440 statements + 549483 queries passed (0 errors read as empty, as the reference does), 638386 failed (0 wrong results, 638386 rejected by the engine), 11057 known engine differences, 0 timed out, 683071 skipped by the script
+sqllogictest/oracle/random/groupby: 14 files, 133338 records run — 168 statements + 49440 queries passed (0 errors read as empty, as the reference does), 83439 failed (0 wrong results, 83439 rejected by the engine), 291 known engine differences, 0 timed out, 11403 skipped by the script
+sqllogictest/oracle/random/select: 127 files, 1244323 records run — 1524 statements + 426137 queries passed (0 errors read as empty, as the reference does), 801781 failed (0 wrong results, 801781 rejected by the engine), 14881 known engine differences, 0 timed out, 220197 skipped by the script
+sqllogictest/oracle/select: 5 files, 10706 records run — 1822 statements + 6533 queries passed (0 errors read as empty, as the reference does), 2351 failed (0 wrong results, 2351 rejected by the engine), 0 known engine differences, 0 timed out, 0 skipped by the script
+sqllogictest/oracle: TOTAL 622 files, 5939558 records run — 1478803 passed (0 errors read as empty), 4427411 failed (0 wrong results, 4427411 rejected by the engine), 33344 known engine differences, 0 timed out, 1480853 skipped by the script, 0 files could not run
+KNOWN DIFFERENCE (33342 records): Oracle `/` divides exactly (NUMBER), the scripts expect integer division
+KNOWN DIFFERENCE (2 records): reads after a column assigned twice in one UPDATE, which Oracle rejected
+REJECTED ORA-00942 (1906958 records), e.g. query error: ORA-00942: table or view "KW_SLT_4_1"."TAB0" does not exist
+REJECTED ORA-00936 (1423852 records), e.g. query error: ORA-00936: missing expression
+REJECTED ORA-03048 (1058892 records), e.g. query error: ORA-03048: SQL reserved word 'AS' is not syntactically valid following 'SELECT ALL * FROM tab0 '
+REJECTED ORA-00923 (23329 records), e.g. query error: ORA-00923: FROM keyword not found where expected
+REJECTED ORA-00902 (6580 records), e.g. query error: ORA-00902: invalid datatype
+REJECTED ORA-00907 (6318 records), e.g. query error: ORA-00907: missing right parenthesis
+REJECTED ORA-02000 (643 records), e.g. query error: ORA-02000: missing ON or USING keyword
+REJECTED ORA-00979 (479 records), e.g. query error: ORA-00979: "COR0"."COL0": must appear in the GROUP BY clause or be used in an aggregate function
+REJECTED ORA-00909 (245 records), e.g. query error: ORA-00909: invalid number of arguments
+REJECTED ORA-00932 (44 records), e.g. query error: ORA-00932: expression (NULL) is of data type NUMBER, which is incompatible with expected data type -
+REJECTED ORA-00937 (37 records), e.g. query error: ORA-00937: not a single-group group function
+REJECTED ORA-01476 (11 records), e.g. query error: ORA-01476: divisor is equal to zero
+REJECTED ORA-04071 (6 records), e.g. query error: ORA-04071: missing BEFORE, AFTER or INSTEAD OF keyword
+REJECTED ORA-24344 (6 records), e.g. query error: ORA-24344: TRIGGER T1R5 was created with compilation errors
+REJECTED ORA-04080 (5 records), e.g. query error: ORA-04080: trigger 'T1R1' does not exist
+REJECTED ORA-03049 (3 records), e.g. query error: ORA-03049: SQL keyword 'WHEN' is not syntactically valid following '...NOT + 23 * - CASE - - col2 '
+REJECTED accepted (the script expects an error) (2 records), e.g. succeeded
+REJECTED ORA-00957 (1 records), e.g. query error: ORA-00957: duplicate column name
+```
 
 ## All tests in this run
 
@@ -175,36 +220,46 @@
 | `scripts_run_sql_and_plsql_units_and_stop_at_the_first_error` | PASS | yes |
 | `timestamps_in_named_regions_come_back_as_the_server_computes_them` | PASS | yes |
 | `unsupported_types_are_refused_cleanly` | PASS | no |
+| `sqllogictest_suite` | PASS | yes |
 | `two_phase_commit_prepare_commit_recover_and_rollback` | PASS | yes |
-| `ci::mongodb_ubuntu_latest` | PASS | no |
-| `ci::oracle_live_ubuntu_latest` | PASS | yes |
-| `ci::mongodb_windows_latest` | PASS | no |
+| `ci::postgres_ubuntu_latest` | PASS | no |
 | `ci::nats_macos_latest` | PASS | no |
-| `ci::drivers_windows_latest` | PASS | yes |
-| `ci::meilisearch_macos_latest` | PASS | no |
+| `ci::drivers_macos_latest` | PASS | yes |
 | `ci::s3_windows_latest` | PASS | no |
-| `ci::kafka_macos_latest` | PASS | no |
-| `ci::s3_macos_latest` | PASS | no |
+| `ci::drivers_ubuntu_latest` | PASS | no |
+| `ci::mssql_live_ubuntu_latest` | PASS | no |
+| `ci::mongodb_ubuntu_latest` | PASS | no |
+| `ci::rabbitmq_ubuntu_latest` | PASS | no |
+| `ci::kafka_ubuntu_latest` | PASS | no |
+| `ci::postgres_windows_latest` | PASS | no |
 | `ci::meilisearch_windows_latest` | PASS | no |
 | `ci::nats_windows_latest` | PASS | no |
-| `ci::valkey_ubuntu_latest` | PASS | no |
-| `ci::redis_macos_latest` | PASS | no |
-| `ci::postgres_ubuntu_latest` | PASS | no |
-| `ci::meilisearch_ubuntu_latest` | PASS | no |
-| `ci::rabbitmq_macos_latest` | PASS | no |
-| `ci::nats_ubuntu_latest` | PASS | no |
-| `ci::s3_ubuntu_latest` | PASS | no |
-| `ci::drivers_ubuntu_latest` | PASS | no |
-| `ci::kafka_windows_latest` | PASS | no |
 | `ci::mongodb_macos_latest` | PASS | no |
-| `ci::rabbitmq_ubuntu_latest` | PASS | no |
+| `ci::nats_ubuntu_latest` | PASS | no |
+| `ci::kafka_windows_latest` | PASS | no |
+| `ci::drivers_windows_latest` | PASS | yes |
+| `ci::ssh_ubuntu_latest` | PASS | no |
 | `ci::redis_ubuntu_latest` | PASS | no |
-| `ci::mssql_live_ubuntu_latest` | PASS | no |
-| `ci::redis_windows_latest` | PASS | no |
-| `ci::mariadb_ubuntu_latest` | PASS | no |
-| `ci::postgres_macos_latest` | PASS | no |
+| `ci::redis_macos_latest` | PASS | no |
 | `ci::rabbitmq_windows_latest` | PASS | no |
-| `ci::drivers_macos_latest` | PASS | yes |
-| `ci::postgres_windows_latest` | PASS | no |
-| `ci::kafka_ubuntu_latest` | PASS | no |
+| `ci::ssh_macos_latest` | PASS | no |
+| `ci::ssh_windows_latest` | PASS | no |
+| `ci::mariadb_ubuntu_latest` | PASS | no |
+| `ci::meilisearch_ubuntu_latest` | PASS | no |
+| `ci::oracle_live_ubuntu_latest` | PASS | yes |
+| `ci::meilisearch_macos_latest` | PASS | no |
+| `ci::http_client_macos_latest` | PASS | no |
+| `ci::valkey_ubuntu_latest` | PASS | no |
+| `ci::rabbitmq_macos_latest` | PASS | no |
+| `ci::mongodb_windows_latest` | PASS | no |
+| `ci::kafka_macos_latest` | PASS | no |
+| `ci::security_macos_latest` | PASS | no |
+| `ci::postgres_macos_latest` | PASS | no |
+| `ci::s3_macos_latest` | PASS | no |
+| `ci::s3_ubuntu_latest` | PASS | no |
+| `ci::redis_windows_latest` | PASS | no |
+| `ci::http_client_ubuntu_latest` | PASS | no |
+| `ci::security_ubuntu_latest` | PASS | no |
+| `ci::http_client_windows_latest` | PASS | no |
+| `ci::security_windows_latest` | PASS | no |
 

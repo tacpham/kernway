@@ -321,6 +321,13 @@ if [ "$DB" = sqlite ]; then
   VERSION="SQLite $(sed -n 's/.*SQLite engine: //p' "$WORK/test.log" | sed -n 1p)"
 fi
 
+# MySQL keeps a binary log of every change for 30 days by default; one
+# sqllogictest run leaves 1-2 GB of it in the container. Nothing replicates
+# from this test server: drop the logs the run wrote (settings unchanged).
+if [ "$DB" = mysql ]; then
+  docker exec "$C" mysql -uroot -p"$RPW" -e "FLUSH BINARY LOGS; PURGE BINARY LOGS BEFORE NOW()" 2>/dev/null || true
+fi
+
 # Tests that must run next to the server (its Unix socket): build a static
 # Linux test binary in a Rust container (cached volumes), copy it into the
 # database container and run it there. Their results join the same log; if

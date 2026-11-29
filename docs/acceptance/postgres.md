@@ -5,20 +5,20 @@
 
 | | |
 |---|---|
-| generated | 2026-11-27 22:47 UTC |
+| generated | 2026-11-29 08:25 UTC |
 | server | postgres (PostgreSQL) 18.7 |
 | image | postgres:18-alpine |
 | container | kernway-postgres |
-| driver commit | fd0aa33 on docs/acceptance-after-gaps |
+| driver commit | 2b30a7c on test/sqllogictest |
 | rustc | rustc 1.100.0 (0ef1bc386 2026-11-09) |
-| command | `cargo test -p kernway-orm-postgres --features postgres --lib --tests -- --test-threads=1 --nocapture  --skip unix_domain_socket; unix_domain_socket inside kernway-postgres; CI run 46078100294 (Linux / macOS / Windows)` |
+| command | `cargo test -p kernway-orm-postgres --features postgres --lib --tests -- --test-threads=1 --nocapture  --skip unix_domain_socket; unix_domain_socket inside kernway-postgres; CI run 46235422826 (Linux / macOS / Windows)` |
 
-## Verdict: implemented features **PASSED** · completeness **32/37** — NOT complete
+## Verdict: implemented features **PASSED** · completeness **34/39** — NOT complete
 
 - *Implemented features* passes only if every test ran and passed (no skips) in this run.
 - *Completeness* counts 🚧 gaps (listed below) against the full feature catalog.
-- Features verified: **32 / 37** (5 not implemented yet, 0 failing; 1 not applicable to PostgreSQL).
-- Tests run: 58 — 58 passed, 0 failed, 0 skipped (a skip is a failure here: the environment was incomplete), 0 ignored.
+- Features verified: **34 / 39** (5 not implemented yet, 0 failing; 1 not applicable to PostgreSQL).
+- Tests run: 68 — 68 passed, 0 failed, 0 skipped (a skip is a failure here: the environment was incomplete), 0 ignored.
 - A feature is ✅ only when every test listed as its evidence ran and passed in this run.
 
 ## Connection & security
@@ -68,6 +68,8 @@
 | Feature | Status | Evidence / note |
 |---|---|---|
 | Shared conformance suite (CRUD with identity keys via INSERT … RETURNING, values, batch, query builder, binary, unique violation, transactions, row locks, raw SQL, joins / aggregates, execute_many failure semantics, server cursors, cancelled transactions) | ✅ PASS | `postgres_conforms` |
+| SQLite's official sqllogictest suite, all 622 scripts as engine `postgresql` through the shared runner (5 675 180 records): every result right — 165 differ by PostgreSQL's typing (avg(integer) is numeric, NULLIF takes the common type) and are documented; 11 430 statements of scripts not annotated for PostgreSQL are rejected by it (operators on bit / text columns, DROP VIEW with dependent views, …; listed by SQLSTATE in the report) | ✅ PASS | `sqllogictest_suite` |
+| Raw results keep binary columns as their exact bytes (never a lossy UTF-8 copy), report each column's type and binary flag (Outcome::column_info), show bytes as 0x… text, and take the bytes read back as a parameter | ✅ PASS | `postgres_conforms` |
 | Transactions, row locks (FOR UPDATE) without lost updates, a cancelled transaction never reaches the pool | ✅ PASS | `postgres_conforms` |
 | Manual transactions on a plain connection; a failed transaction refuses statements and cannot commit (Transaction error, rolled back) | ✅ PASS | `notices_errors_scripts_and_transactions` |
 
@@ -88,6 +90,38 @@
 | Fully async on kernway's reactor: DNS and certificate reads on the blocking pool, no blocking call on a shard (source scan) | ✅ PASS | `no_blocking_call_runs_on_the_reactor`<br>`host_names_resolve_off_the_reactor` |
 | Linux, macOS and Windows (CI on each, against a real server) | ✅ PASS | `ci::postgres_ubuntu_latest`<br>`ci::postgres_macos_latest`<br>`ci::postgres_windows_latest` |
 | PostgreSQL 14 (oldest supported) as well as 18 | ✅ PASS | `ci::postgres_ubuntu_latest` |
+
+## sqllogictest summary
+
+SQLite's official suite through the shared runner (`kernway_orm_sql::sqllogictest`); *skipped by the script* = the scripts' own `skipif` / `onlyif` for this engine.
+
+```
+sqllogictest/postgresql/evidence: 12 files, 324 records run — 124 statements + 151 queries passed (0 errors read as empty, as the reference does), 43 failed (0 wrong results, 43 rejected by the engine), 6 known engine differences, 0 timed out, 104 skipped by the script
+sqllogictest/postgresql/index/between: 13 files, 124618 records run — 1847 statements + 122771 queries passed (0 errors read as empty, as the reference does), 0 failed (0 wrong results, 0 rejected by the engine), 0 known engine differences, 0 timed out, 0 skipped by the script
+sqllogictest/postgresql/index/commute: 52 files, 514321 records run — 6806 statements + 507515 queries passed (0 errors read as empty, as the reference does), 0 failed (0 wrong results, 0 rejected by the engine), 0 known engine differences, 0 timed out, 0 skipped by the script
+sqllogictest/postgresql/index/delete: 14 files, 160942 records run — 120417 statements + 40525 queries passed (0 errors read as empty, as the reference does), 0 failed (0 wrong results, 0 rejected by the engine), 0 known engine differences, 0 timed out, 0 skipped by the script
+sqllogictest/postgresql/index/in: 13 files, 132907 records run — 2842 statements + 130065 queries passed (0 errors read as empty, as the reference does), 0 failed (0 wrong results, 0 rejected by the engine), 0 known engine differences, 0 timed out, 0 skipped by the script
+sqllogictest/postgresql/index/orderby: 31 files, 312955 records run — 2335 statements + 310620 queries passed (0 errors read as empty, as the reference does), 0 failed (0 wrong results, 0 rejected by the engine), 0 known engine differences, 0 timed out, 0 skipped by the script
+sqllogictest/postgresql/index/orderby_nosort: 49 files, 495167 records run — 4181 statements + 490986 queries passed (0 errors read as empty, as the reference does), 0 failed (0 wrong results, 0 rejected by the engine), 0 known engine differences, 0 timed out, 0 skipped by the script
+sqllogictest/postgresql/index/random: 26 files, 198383 records run — 9934 statements + 182024 queries passed (0 errors read as empty, as the reference does), 6425 failed (0 wrong results, 6425 rejected by the engine), 0 known engine differences, 0 timed out, 51160 skipped by the script
+sqllogictest/postgresql/index/view: 16 files, 109229 records run — 50879 statements + 53490 queries passed (0 errors read as empty, as the reference does), 4860 failed (0 wrong results, 4860 rejected by the engine), 0 known engine differences, 0 timed out, 14580 skipped by the script
+sqllogictest/postgresql/random/aggregates: 130 files, 1174484 records run — 1560 statements + 1172924 queries passed (0 errors read as empty, as the reference does), 0 failed (0 wrong results, 0 rejected by the engine), 0 known engine differences, 0 timed out, 628069 skipped by the script
+sqllogictest/postgresql/random/expr: 120 files, 1200366 records run — 1440 statements + 1198665 queries passed (0 errors read as empty, as the reference does), 102 failed (0 wrong results, 102 rejected by the engine), 159 known engine differences, 0 timed out, 683071 skipped by the script
+sqllogictest/postgresql/random/groupby: 14 files, 118925 records run — 168 statements + 118757 queries passed (0 errors read as empty, as the reference does), 0 failed (0 wrong results, 0 rejected by the engine), 0 known engine differences, 0 timed out, 25816 skipped by the script
+sqllogictest/postgresql/random/select: 127 files, 1121853 records run — 1524 statements + 1120329 queries passed (0 errors read as empty, as the reference does), 0 failed (0 wrong results, 0 rejected by the engine), 0 known engine differences, 0 timed out, 342667 skipped by the script
+sqllogictest/postgresql/select: 5 files, 10706 records run — 1822 statements + 8884 queries passed (0 errors read as empty, as the reference does), 0 failed (0 wrong results, 0 rejected by the engine), 0 known engine differences, 0 timed out, 0 skipped by the script
+sqllogictest/postgresql: TOTAL 622 files, 5675180 records run — 5663585 passed (0 errors read as empty), 11430 failed (0 wrong results, 11430 rejected by the engine), 165 known engine differences, 0 timed out, 1745467 skipped by the script, 0 files could not run
+KNOWN DIFFERENCE (19 records): NULLIF takes its arguments' common type in PostgreSQL (real): a division after it is exact
+KNOWN DIFFERENCE (140 records): avg(integer) is numeric in PostgreSQL: a division after it is exact
+KNOWN DIFFERENCE (6 records): reads after a SQLite-only REPLACE / repeated SET column PostgreSQL rejected
+REJECTED SQLSTATE 42883 (6422 records), e.g. query error: ERROR 42883: operator does not exist: bit = integer (hint: No operator matches the given name and argument types. You might need to add explicit type casts.) (at character 18)
+REJECTED SQLSTATE 2BP01 (4860 records), e.g. query error: ERROR 2BP01: cannot drop view view_1_tab0_153 because other objects depend on it (detail: view view_3_tab0_153 depends on view view_1_tab0_153) (hint: Use DROP ... CASCADE to drop the dependent objects too.)
+REJECTED SQLSTATE 22012 (78 records), e.g. query error: ERROR 22012: division by zero
+REJECTED SQLSTATE 42601 (37 records), e.g. query error: ERROR 42601: syntax error at or near "UPDATE" (at character 21)
+REJECTED SQLSTATE 22003 (29 records), e.g. query error: ERROR 22003: integer out of range
+REJECTED SQLSTATE 22P02 (2 records), e.g. query error: ERROR 22P02: invalid input syntax for type integer: "hello" (at character 8)
+REJECTED accepted (the script expects an error) (2 records), e.g. succeeded
+```
 
 ## All tests in this run
 
@@ -119,36 +153,46 @@
 | `statement_cache_is_bounded_and_survives_schema_changes` | PASS | yes |
 | `tls_modes_check_what_they_promise` | PASS | yes |
 | `values_of_every_common_type` | PASS | yes |
+| `sqllogictest_suite` | PASS | yes |
 | `unix_domain_socket` | PASS | yes |
+| `ci::postgres_ubuntu_latest` | PASS | yes |
+| `ci::nats_macos_latest` | PASS | no |
+| `ci::drivers_macos_latest` | PASS | no |
+| `ci::s3_windows_latest` | PASS | no |
+| `ci::drivers_ubuntu_latest` | PASS | no |
+| `ci::mssql_live_ubuntu_latest` | PASS | no |
+| `ci::mongodb_ubuntu_latest` | PASS | no |
+| `ci::rabbitmq_ubuntu_latest` | PASS | no |
+| `ci::kafka_ubuntu_latest` | PASS | no |
 | `ci::postgres_windows_latest` | PASS | yes |
 | `ci::meilisearch_windows_latest` | PASS | no |
-| `ci::drivers_macos_latest` | PASS | no |
-| `ci::kafka_windows_latest` | PASS | no |
-| `ci::kafka_macos_latest` | PASS | no |
-| `ci::meilisearch_ubuntu_latest` | PASS | no |
-| `ci::kafka_ubuntu_latest` | PASS | no |
-| `ci::postgres_ubuntu_latest` | PASS | yes |
-| `ci::drivers_ubuntu_latest` | PASS | no |
-| `ci::mongodb_windows_latest` | PASS | no |
-| `ci::meilisearch_macos_latest` | PASS | no |
-| `ci::postgres_macos_latest` | PASS | yes |
-| `ci::drivers_windows_latest` | PASS | no |
-| `ci::mssql_live_ubuntu_latest` | PASS | no |
 | `ci::nats_windows_latest` | PASS | no |
-| `ci::nats_ubuntu_latest` | PASS | no |
-| `ci::mariadb_ubuntu_latest` | PASS | no |
-| `ci::nats_macos_latest` | PASS | no |
-| `ci::s3_macos_latest` | PASS | no |
-| `ci::s3_ubuntu_latest` | PASS | no |
-| `ci::oracle_live_ubuntu_latest` | PASS | no |
-| `ci::valkey_ubuntu_latest` | PASS | no |
-| `ci::rabbitmq_ubuntu_latest` | PASS | no |
-| `ci::rabbitmq_windows_latest` | PASS | no |
-| `ci::s3_windows_latest` | PASS | no |
-| `ci::redis_windows_latest` | PASS | no |
-| `ci::rabbitmq_macos_latest` | PASS | no |
-| `ci::mongodb_ubuntu_latest` | PASS | no |
 | `ci::mongodb_macos_latest` | PASS | no |
+| `ci::nats_ubuntu_latest` | PASS | no |
+| `ci::kafka_windows_latest` | PASS | no |
+| `ci::drivers_windows_latest` | PASS | no |
+| `ci::ssh_ubuntu_latest` | PASS | no |
 | `ci::redis_ubuntu_latest` | PASS | no |
 | `ci::redis_macos_latest` | PASS | no |
+| `ci::rabbitmq_windows_latest` | PASS | no |
+| `ci::ssh_macos_latest` | PASS | no |
+| `ci::ssh_windows_latest` | PASS | no |
+| `ci::mariadb_ubuntu_latest` | PASS | no |
+| `ci::meilisearch_ubuntu_latest` | PASS | no |
+| `ci::oracle_live_ubuntu_latest` | PASS | no |
+| `ci::meilisearch_macos_latest` | PASS | no |
+| `ci::http_client_macos_latest` | PASS | no |
+| `ci::valkey_ubuntu_latest` | PASS | no |
+| `ci::rabbitmq_macos_latest` | PASS | no |
+| `ci::mongodb_windows_latest` | PASS | no |
+| `ci::kafka_macos_latest` | PASS | no |
+| `ci::security_macos_latest` | PASS | no |
+| `ci::postgres_macos_latest` | PASS | yes |
+| `ci::s3_macos_latest` | PASS | no |
+| `ci::s3_ubuntu_latest` | PASS | no |
+| `ci::redis_windows_latest` | PASS | no |
+| `ci::http_client_ubuntu_latest` | PASS | no |
+| `ci::security_ubuntu_latest` | PASS | no |
+| `ci::http_client_windows_latest` | PASS | no |
+| `ci::security_windows_latest` | PASS | no |
 

@@ -5,20 +5,20 @@
 
 | | |
 |---|---|
-| generated | 2026-11-27 15:40 UTC |
+| generated | 2026-11-29 07:56 UTC |
 | server | MySQL 8.0.46 |
 | image | mysql:8.0 |
 | container | kernway-mysql |
-| driver commit | 0170340 on docs/acceptance-orm-reuse |
+| driver commit | 2b30a7c on test/sqllogictest |
 | rustc | rustc 1.100.0 (0ef1bc386 2026-11-09) |
-| command | `cargo test -p kernway-orm-mysql --features mysql --lib --tests -- --test-threads=1 --nocapture  --skip local_socket_; local_socket_* inside kernway-mysql; CI run 46025359144 (Linux / macOS / Windows)` |
+| command | `cargo test -p kernway-orm-mysql --features mysql --lib --tests -- --test-threads=1 --nocapture  --skip local_socket_ --skip mariadb_; local_socket_* inside kernway-mysql; CI run 46235422826 (Linux / macOS / Windows)` |
 
-## Verdict: implemented features **PASSED** · completeness **44/44** — complete
+## Verdict: implemented features **PASSED** · completeness **48/48** — complete
 
 - *Implemented features* passes only if every test ran and passed (no skips) in this run.
 - *Completeness* counts 🚧 gaps (listed below) against the full feature catalog.
-- Features verified: **44 / 44** (0 not implemented yet, 0 failing; 2 not applicable to MySQL).
-- Tests run: 88 — 88 passed, 0 failed, 0 skipped (a skip is a failure here: the environment was incomplete), 0 ignored.
+- Features verified: **48 / 48** (0 not implemented yet, 0 failing; 2 not applicable to MySQL).
+- Tests run: 103 — 103 passed, 0 failed, 0 skipped (a skip is a failure here: the environment was incomplete), 0 ignored.
 - A feature is ✅ only when every test listed as its evidence ran and passed in this run.
 
 ## Connection & security
@@ -48,6 +48,7 @@
 | Multi-result responses read to the end; errors never desync the connection | ✅ PASS | `call_returns_every_result_set_then_the_call_status`<br>`an_error_inside_a_procedure_leaves_the_connection_usable`<br>`a_row_that_fails_to_decode_does_not_desync_the_connection` |
 | Injection safety: values always bound, stacked statements refused | ✅ PASS | `prepared_binds_special_values`<br>`scripts_run_several_statements_but_ordinary_calls_never_stack`<br>`protocol::tests::escape_blocks_injection` |
 | Server-side cursors (COM_STMT_FETCH): batches on demand, other statements in between, closed with the transaction | ✅ PASS | `server_side_cursor_fetches_on_demand_and_leaves_the_connection_usable`<br>`mysql_conforms` |
+| Command timeout and cancel of a running statement (`command-timeout=` / `Conn::cancel_token`): KILL QUERY from a second connection, the statement stops on the server (error 1317), plain and prepared, a cancel while idle harmless, the connection usable after | ✅ PASS | `command_timeout_kills_the_query_and_keeps_the_connection`<br>`a_cancel_token_stops_the_running_query_from_another_task` |
 
 ## Types
 
@@ -63,6 +64,9 @@
 |---|---|---|
 | A transaction abandoned half-way (timeout) commits nothing and never hands an open transaction to the next caller (without the fix MySQL silently committed it) | ✅ PASS | `mysql_conforms` |
 | Shared conformance suite (CRUD, values, batch, query builder, binary, unique violation, transactions, row locks, raw SQL, joins/aggregates, execute_many failure semantics, server cursors, cancelled transactions) | ✅ PASS | `mysql_conforms` |
+| SQLite's official sqllogictest suite, all 622 scripts as engine `mysql` through the shared runner, on the server's default settings (5 932 888 records): every result that came back is right — 5 931 600 pass; 62 are documented MySQL differences the scripts do not annotate (36 joins of more than 61 tables, ER_TOO_MANY_TABLES; 26 SQLite-only trigger / DROP INDEX / view-update statements in evidence/); 889 GROUP BY queries the default ONLY_FULL_GROUP_BY mode rejects (error 1055); 337 select5 joins of 30–60 tables the server cannot plan within the 5 s record timeout (cancelled with KILL QUERY, listed file:line — not passed) | ✅ PASS | `sqllogictest_suite` |
+| Raw results keep binary columns as their exact bytes (never a lossy UTF-8 copy), report each column's type and binary flag (Outcome::column_info), show bytes as 0x… text, and take the bytes read back as a parameter | ✅ PASS | `mysql_conforms` |
+| Text-level API (Conn::query / exec_prepared): typed values with BLOB / BINARY / BIT bytes intact, column types, write-back, over the text and binary protocols | ✅ PASS | `query_results_keep_binary_bytes` |
 | CRUD repository; DDL from entities; row -> entity decoding | ✅ PASS | `crud_roundtrip`<br>`mysql_conforms`<br>`value::tests::create_table_is_mysql_flavoured`<br>`value::tests::row_roundtrips_into_entity` |
 | Batch insert with generated keys | ✅ PASS | `batch_insert_select_delete` |
 | Transactions: commit, rollback on error | ✅ PASS | `transaction_commit_with_row_lock`<br>`transaction_rolls_back_on_error` |
@@ -107,11 +111,41 @@
 | Runs on Windows: whole driver suite against MySQL 8.0.40 for Windows, incl. the named pipe (CI) | ✅ PASS | `ci::drivers_windows_latest` |
 | Fully async on kernway's reactor: no blocking call on a shard (DNS, files, sockets, sleeps only on the blocking pool; large zlib frames too) — enforced by a source scan | ✅ PASS | `no_blocking_call_runs_on_the_reactor`<br>`host_names_resolve_without_blocking_and_ip_literals_skip_dns` |
 
+## sqllogictest summary
+
+SQLite's official suite through the shared runner (`kernway_orm_sql::sqllogictest`); *skipped by the script* = the scripts' own `skipif` / `onlyif` for this engine.
+
+```
+sqllogictest/mysql/evidence: 12 files, 306 records run — 125 statements + 155 queries passed (0 errors read as empty, as the reference does), 0 failed (0 wrong results, 0 rejected by the engine), 26 known engine differences, 0 timed out, 119 skipped by the script
+sqllogictest/mysql/index/between: 13 files, 124618 records run — 1847 statements + 122771 queries passed (0 errors read as empty, as the reference does), 0 failed (0 wrong results, 0 rejected by the engine), 0 known engine differences, 0 timed out, 0 skipped by the script
+sqllogictest/mysql/index/commute: 52 files, 514321 records run — 6806 statements + 507515 queries passed (0 errors read as empty, as the reference does), 0 failed (0 wrong results, 0 rejected by the engine), 0 known engine differences, 0 timed out, 0 skipped by the script
+sqllogictest/mysql/index/delete: 14 files, 160942 records run — 120417 statements + 40525 queries passed (0 errors read as empty, as the reference does), 0 failed (0 wrong results, 0 rejected by the engine), 0 known engine differences, 0 timed out, 0 skipped by the script
+sqllogictest/mysql/index/in: 13 files, 132907 records run — 2842 statements + 130065 queries passed (0 errors read as empty, as the reference does), 0 failed (0 wrong results, 0 rejected by the engine), 0 known engine differences, 0 timed out, 0 skipped by the script
+sqllogictest/mysql/index/orderby: 31 files, 312955 records run — 2335 statements + 310620 queries passed (0 errors read as empty, as the reference does), 0 failed (0 wrong results, 0 rejected by the engine), 0 known engine differences, 0 timed out, 0 skipped by the script
+sqllogictest/mysql/index/orderby_nosort: 49 files, 495167 records run — 4181 statements + 490986 queries passed (0 errors read as empty, as the reference does), 0 failed (0 wrong results, 0 rejected by the engine), 0 known engine differences, 0 timed out, 0 skipped by the script
+sqllogictest/mysql/index/random: 26 files, 208168 records run — 9934 statements + 198234 queries passed (0 errors read as empty, as the reference does), 0 failed (0 wrong results, 0 rejected by the engine), 0 known engine differences, 0 timed out, 41375 skipped by the script
+sqllogictest/mysql/index/view: 16 files, 109229 records run — 55739 statements + 53490 queries passed (0 errors read as empty, as the reference does), 0 failed (0 wrong results, 0 rejected by the engine), 0 known engine differences, 0 timed out, 14580 skipped by the script
+sqllogictest/mysql/random/aggregates: 130 files, 1292350 records run — 1560 statements + 1290790 queries passed (0 errors read as empty, as the reference does), 0 failed (0 wrong results, 0 rejected by the engine), 0 known engine differences, 0 timed out, 510203 skipped by the script
+sqllogictest/mysql/random/expr: 120 files, 1200366 records run — 1440 statements + 1198926 queries passed (0 errors read as empty, as the reference does), 0 failed (0 wrong results, 0 rejected by the engine), 0 known engine differences, 0 timed out, 683071 skipped by the script
+sqllogictest/mysql/random/groupby: 14 files, 133338 records run — 168 statements + 132281 queries passed (0 errors read as empty, as the reference does), 889 failed (0 wrong results, 889 rejected by the engine), 0 known engine differences, 0 timed out, 11403 skipped by the script
+sqllogictest/mysql/random/select: 127 files, 1237515 records run — 1524 statements + 1235991 queries passed (0 errors read as empty, as the reference does), 0 failed (0 wrong results, 0 rejected by the engine), 0 known engine differences, 0 timed out, 227005 skipped by the script
+sqllogictest/mysql/select: 5 files, 10706 records run — 1822 statements + 8511 queries passed (0 errors read as empty, as the reference does), 0 failed (0 wrong results, 0 rejected by the engine), 36 known engine differences, 337 timed out, 0 skipped by the script
+sqllogictest/mysql: TOTAL 622 files, 5932888 records run — 5931600 passed (0 errors read as empty), 889 failed (0 wrong results, 889 rejected by the engine), 62 known engine differences, 337 timed out, 1487756 skipped by the script, 0 files could not run
+KNOWN DIFFERENCE (1 records): DROP INDEX without ON <table> (MySQL needs the table)
+KNOWN DIFFERENCE (2 records): MySQL views are updatable (the script annotates the same for mssql)
+KNOWN DIFFERENCE (23 records): SQLite trigger syntax (no FOR EACH ROW, a BEGIN … END body); the scripts annotate mssql only
+KNOWN DIFFERENCE (36 records): a join of more than 61 tables (ER_TOO_MANY_TABLES 1116)
+REJECTED MySQL 1055 (889 records), e.g. query error: MySQL error 1055: Expression #1 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'kw_slt_6.cor0.col1' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+```
+
 ## All tests in this run
 
 | Test | Result | Mapped to a feature |
 |---|---|---|
 | `backend::tests::delimiter_scripts_split_like_the_mysql_client` | PASS | yes |
+| `ed25519::tests::pbkdf2_hmac_sha512_vectors` | PASS | no |
+| `ed25519::tests::rfc8032_test_vectors` | PASS | no |
+| `ed25519::tests::scalars_reduce_mod_l` | PASS | no |
 | `protocol::tests::a_cached_statement_runs_in_one_round_trip_and_survives_a_server_reset` | PASS | yes |
 | `protocol::tests::a_full_statement_cache_evicts_and_closes_the_oldest` | PASS | yes |
 | `protocol::tests::a_large_packet_grows_the_read_buffer_then_it_shrinks_back` | PASS | yes |
@@ -121,7 +155,6 @@
 | `protocol::tests::escape_blocks_injection` | PASS | yes |
 | `protocol::tests::lenenc_int_widths` | PASS | yes |
 | `protocol::tests::lenenc_str_reads_payload` | PASS | yes |
-| `protocol::tests::mariadb_extended_metadata_marks_json_columns` | PASS | no |
 | `protocol::tests::native_scramble_shape` | PASS | yes |
 | `protocol::tests::ok_and_err_packets` | PASS | yes |
 | `protocol::tests::sha256_scramble_matches_the_reference_construction` | PASS | yes |
@@ -138,10 +171,13 @@
 | `caching_sha2_full_auth_without_tls_uses_the_servers_rsa_key` | PASS | yes |
 | `mutual_tls_presents_the_client_certificate` | PASS | yes |
 | `mysql_conforms` | PASS | yes |
+| `a_cancel_token_stops_the_running_query_from_another_task` | PASS | yes |
+| `command_timeout_kills_the_query_and_keeps_the_connection` | PASS | yes |
 | `compressed_protocol_is_negotiated_and_carries_every_kind_of_traffic` | PASS | yes |
 | `compression_shrinks_what_crosses_the_wire` | PASS | yes |
 | `execute_many_is_pipelined_into_a_few_round_trips` | PASS | yes |
 | `host_names_resolve_without_blocking_and_ip_literals_skip_dns` | PASS | yes |
+| `query_results_keep_binary_bytes` | PASS | yes |
 | `server_side_cursor_fetches_on_demand_and_leaves_the_connection_usable` | PASS | yes |
 | `batch_insert_select_delete` | PASS | yes |
 | `concurrent_for_update_no_lost_update` | PASS | yes |
@@ -165,38 +201,48 @@
 | `load_data_local_infile_sends_only_the_given_bytes` | PASS | yes |
 | `raw_sql_inside_a_transaction_commits_or_rolls_back_with_it` | PASS | yes |
 | `scripts_run_several_statements_but_ordinary_calls_never_stack` | PASS | yes |
+| `sqllogictest_suite` | PASS | yes |
 | `local_socket_carries_a_caching_sha2_full_authentication` | PASS | yes |
 | `local_socket_connects_over_the_servers_local_channel` | PASS | yes |
 | `local_socket_refuses_an_ssl_mode_that_requires_tls` | PASS | yes |
-| `ci::mongodb_ubuntu_latest` | PASS | no |
-| `ci::oracle_live_ubuntu_latest` | PASS | no |
-| `ci::mongodb_windows_latest` | PASS | no |
+| `ci::postgres_ubuntu_latest` | PASS | no |
 | `ci::nats_macos_latest` | PASS | no |
-| `ci::drivers_windows_latest` | PASS | yes |
-| `ci::meilisearch_macos_latest` | PASS | no |
+| `ci::drivers_macos_latest` | PASS | yes |
 | `ci::s3_windows_latest` | PASS | no |
-| `ci::kafka_macos_latest` | PASS | no |
-| `ci::s3_macos_latest` | PASS | no |
+| `ci::drivers_ubuntu_latest` | PASS | yes |
+| `ci::mssql_live_ubuntu_latest` | PASS | no |
+| `ci::mongodb_ubuntu_latest` | PASS | no |
+| `ci::rabbitmq_ubuntu_latest` | PASS | no |
+| `ci::kafka_ubuntu_latest` | PASS | no |
+| `ci::postgres_windows_latest` | PASS | no |
 | `ci::meilisearch_windows_latest` | PASS | no |
 | `ci::nats_windows_latest` | PASS | no |
-| `ci::valkey_ubuntu_latest` | PASS | no |
-| `ci::redis_macos_latest` | PASS | no |
-| `ci::postgres_ubuntu_latest` | PASS | no |
-| `ci::meilisearch_ubuntu_latest` | PASS | no |
-| `ci::rabbitmq_macos_latest` | PASS | no |
-| `ci::nats_ubuntu_latest` | PASS | no |
-| `ci::s3_ubuntu_latest` | PASS | no |
-| `ci::drivers_ubuntu_latest` | PASS | yes |
-| `ci::kafka_windows_latest` | PASS | no |
 | `ci::mongodb_macos_latest` | PASS | no |
-| `ci::rabbitmq_ubuntu_latest` | PASS | no |
+| `ci::nats_ubuntu_latest` | PASS | no |
+| `ci::kafka_windows_latest` | PASS | no |
+| `ci::drivers_windows_latest` | PASS | yes |
+| `ci::ssh_ubuntu_latest` | PASS | no |
 | `ci::redis_ubuntu_latest` | PASS | no |
-| `ci::mssql_live_ubuntu_latest` | PASS | no |
-| `ci::redis_windows_latest` | PASS | no |
-| `ci::mariadb_ubuntu_latest` | PASS | no |
-| `ci::postgres_macos_latest` | PASS | no |
+| `ci::redis_macos_latest` | PASS | no |
 | `ci::rabbitmq_windows_latest` | PASS | no |
-| `ci::drivers_macos_latest` | PASS | yes |
-| `ci::postgres_windows_latest` | PASS | no |
-| `ci::kafka_ubuntu_latest` | PASS | no |
+| `ci::ssh_macos_latest` | PASS | no |
+| `ci::ssh_windows_latest` | PASS | no |
+| `ci::mariadb_ubuntu_latest` | PASS | no |
+| `ci::meilisearch_ubuntu_latest` | PASS | no |
+| `ci::oracle_live_ubuntu_latest` | PASS | no |
+| `ci::meilisearch_macos_latest` | PASS | no |
+| `ci::http_client_macos_latest` | PASS | no |
+| `ci::valkey_ubuntu_latest` | PASS | no |
+| `ci::rabbitmq_macos_latest` | PASS | no |
+| `ci::mongodb_windows_latest` | PASS | no |
+| `ci::kafka_macos_latest` | PASS | no |
+| `ci::security_macos_latest` | PASS | no |
+| `ci::postgres_macos_latest` | PASS | no |
+| `ci::s3_macos_latest` | PASS | no |
+| `ci::s3_ubuntu_latest` | PASS | no |
+| `ci::redis_windows_latest` | PASS | no |
+| `ci::http_client_ubuntu_latest` | PASS | no |
+| `ci::security_ubuntu_latest` | PASS | no |
+| `ci::http_client_windows_latest` | PASS | no |
+| `ci::security_windows_latest` | PASS | no |
 

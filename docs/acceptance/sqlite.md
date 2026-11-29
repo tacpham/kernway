@@ -5,20 +5,20 @@
 
 | | |
 |---|---|
-| generated | 2026-11-29 06:35 UTC |
+| generated | 2026-11-29 07:16 UTC |
 | server | SQLite 3.54.1 |
 | image | vendored in the driver (crates/kernway-orm-sqlite/sqlite, official amalgamation), own C-API binding |
 | container | none (embedded) |
-| driver commit | 7d41dbb on test/sqllogictest |
+| driver commit | 2b30a7c on test/sqllogictest |
 | rustc | rustc 1.100.0 (0ef1bc386 2026-11-09) |
-| command | `cargo test -p kernway-orm-sqlite  --lib --tests -- --test-threads=1 --nocapture  ` |
+| command | `cargo test -p kernway-orm-sqlite  --lib --tests -- --test-threads=1 --nocapture  ; CI run 46235422866 (Linux / macOS / Windows)` |
 
-## Verdict: implemented features **FAILED** · completeness **46/49** — complete
+## Verdict: implemented features **PASSED** · completeness **49/49** — complete
 
 - *Implemented features* passes only if every test ran and passed (no skips) in this run.
 - *Completeness* counts 🚧 gaps (listed below) against the full feature catalog.
-- Features verified: **46 / 49** (0 not implemented yet, 3 failing; 4 not applicable to SQLite).
-- Tests run: 41 — 41 passed, 0 failed, 0 skipped (a skip is a failure here: the environment was incomplete), 0 ignored.
+- Features verified: **49 / 49** (0 not implemented yet, 0 failing; 4 not applicable to SQLite).
+- Tests run: 45 — 45 passed, 0 failed, 0 skipped (a skip is a failure here: the environment was incomplete), 0 ignored.
 - A feature is ✅ only when every test listed as its evidence ran and passed in this run.
 
 ## Opening & configuration
@@ -110,9 +110,9 @@
 
 | Feature | Status | Evidence / note |
 |---|---|---|
-| Runs on Linux: whole driver suite (CI) | ❌ FAIL | `ci::test_ubuntu_latest` **NOT RUN** |
-| Runs on macOS: whole driver suite (CI) | ❌ FAIL | `ci::test_macos_latest` **NOT RUN** |
-| Runs on Windows: whole driver suite, incl. file release on drop (CI) | ❌ FAIL | `ci::test_windows_latest` **NOT RUN** |
+| Runs on Linux: whole driver suite (CI) | ✅ PASS | `ci::test_ubuntu_latest` |
+| Runs on macOS: whole driver suite (CI) | ✅ PASS | `ci::test_macos_latest` |
+| Runs on Windows: whole driver suite, incl. file release on drop (CI) | ✅ PASS | `ci::test_windows_latest` |
 
 ## sqllogictest summary
 
@@ -182,4 +182,8 @@ AS EMPTY /Users/MAC/.cache/kernway/sqllogictest/ab599cbdd0976a63c5cfc7755588f716
 | `waiting_for_a_lock_queues_without_stalling_and_times_out_cleanly` | PASS | yes |
 | `sqllogictest_suite` | PASS | yes |
 | `unsafe_code_lives_only_in_the_binding` | PASS | yes |
+| `ci::test_windows_latest` | PASS | yes |
+| `ci::test_ubuntu_latest` | PASS | yes |
+| `ci::service_backed_tests_Redis,_Meilisearch,_network` | PASS | no |
+| `ci::test_macos_latest` | PASS | yes |
 
