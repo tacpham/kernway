@@ -5,20 +5,20 @@
 
 | | |
 |---|---|
-| generated | 2026-11-30 07:21 UTC |
+| generated | 2026-11-30 08:00 UTC |
 | server | MongoDB 8.0.38 |
 | image | mongo:8.0 |
 | container | kernway-mongo |
-| driver commit | 83ccf59 on feat/mongodb-stable-api |
+| driver commit | 1837658 on feat/mongodb-seedlist |
 | rustc | rustc 1.100.0 (0ef1bc386 2026-11-09) |
-| command | `cargo test -p kernway-orm-mongodb  --lib --tests -- --test-threads=1 --nocapture  --skip unix_domain_socket; unix_domain_socket inside kernway-mongo; CI run 46367700156 (Linux / macOS / Windows)` |
+| command | `cargo test -p kernway-orm-mongodb  --lib --tests -- --test-threads=1 --nocapture  --skip unix_domain_socket; unix_domain_socket inside kernway-mongo` |
 
-## Verdict: implemented features **PASSED** · completeness **52/66** — NOT complete
+## Verdict: implemented features **FAILED** · completeness **53/70** — NOT complete
 
 - *Implemented features* passes only if every test ran and passed (no skips) in this run.
 - *Completeness* counts 🚧 gaps (listed below) against the full feature catalog.
-- Features verified: **52 / 66** (14 not implemented yet, 0 failing; 1 not applicable to MongoDB).
-- Tests run: 169 — 169 passed, 0 failed, 0 skipped (a skip is a failure here: the environment was incomplete), 0 ignored.
+- Features verified: **53 / 70** (15 not implemented yet, 2 failing; 1 not applicable to MongoDB).
+- Tests run: 130 — 130 passed, 0 failed, 0 skipped (a skip is a failure here: the environment was incomplete), 0 ignored.
 - A feature is ✅ only when every test listed as its evidence ran and passed in this run.
 
 ## BSON
@@ -55,7 +55,7 @@
 | mapReduce | 🚧 GAP | easy — deprecated command, not wrapped |
 | URI options without an implementation: proxyHost / proxyPort / proxyUsername / proxyPassword (SOCKS5) | 🚧 GAP | warned about and ignored — no SOCKS5 connector yet (easy: kernway-ssh already speaks SOCKS5) |
 | URI options without an implementation: minPoolSize, maxIdleTimeMS, maxConnecting, waitQueueTimeoutMS | 🚧 GAP | warned about and ignored — the pool has only maxPoolSize |
-| URI options without an implementation: serverMonitoringMode (streaming hello: moderate), srvAllowedHostsSuffix (easy), authMechanismProperties (only for the unimplemented mechanisms) | 🚧 GAP | warned about and ignored |
+| URI options without an implementation: serverMonitoringMode (streaming hello: moderate), authMechanismProperties (only for the unimplemented mechanisms) | 🚧 GAP | warned about and ignored |
 | URI options that do not apply: serverSelectionTryOnce | ➖ N/A | only for single-threaded drivers; this one is asynchronous |
 
 ## Connection & security
@@ -66,8 +66,32 @@
 | SCRAM-SHA-256 (speculative, in hello) and SCRAM-SHA-1, negotiated by saslSupportedMechs; wrong passwords and mechanisms refused | ✅ PASS | `scram_mechanisms_and_wrong_passwords` |
 | TLS: full certificate check, wrong name refused, tlsAllowInvalidHostnames, tlsInsecure, missing CA file, plaintext against a TLS server fails fast | ✅ PASS | `tls_certificates_and_x509` |
 | X.509 client-certificate authentication (speculative) | ✅ PASS | `tls_certificates_and_x509` |
-| Unix-domain socket (inside the MongoDB container, and on Linux / macOS CI) | ✅ PASS | `unix_domain_socket`<br>`ci::mongodb_ubuntu_latest`<br>`ci::mongodb_macos_latest` |
-| mongodb+srv://: SRV seed list and TXT options from a self-written DNS client (over TCP), srvMaxHosts, targets outside the domain refused | ✅ PASS | `srv_connection_strings`<br>`dns::tests::parses_srv_and_txt` |
+| Unix-domain socket (inside the MongoDB container, and on Linux / macOS CI) | ❌ FAIL | `unix_domain_socket`<br>`ci::mongodb_ubuntu_latest` **NOT RUN**<br>`ci::mongodb_macos_latest` **NOT RUN** |
+| mongodb+srv:// (Initial DNS Seedlist Discovery): SRV seed list and TXT options through the shared kernway-dns resolver; names of any length, the domain rules for 1–2 part names, normalized targets (trailing dot, Punycode A-labels, case), srvMaxHosts (Fisher–Yates), TXT strings concatenated, TXT options overridden by the URI and re-checked | ✅ PASS | `srv_connection_strings`<br>`dns::tests::punycode_matches_rfc_3492`<br>`dns::tests::default_domain_rules` |
+
+## Specifications
+
+| Feature | Status | Evidence / note |
+|---|---|---|
+| The official Initial DNS Seedlist Discovery tests (66 files: replica-set, sharded, load-balanced) against MongoDB's public test records — errors, seeds, options and parsed options | ✅ PASS | `initial_dns_seedlist_discovery` |
+| Initial DNS Seedlist Discovery prose tests 1–6: short SRV names, targets outside the domain, identical names, missing separator, srvHostValidator accepting / rejecting | ✅ PASS | `seedlist_discovery_prose_tests`<br>`dns::tests::default_domain_rules` |
+
+## Connection & security
+
+| Feature | Status | Evidence / note |
+|---|---|---|
+| srvAllowedHostsSuffix (normalized and validated: empty, top-level domain, special-use single labels) and srvHostValidator (a callback, the whole verdict); not both; SRV-only | ✅ PASS | `dns::tests::allowed_hosts_suffix_is_normalized_and_validated`<br>`seedlist_discovery_prose_tests`<br>`initial_dns_seedlist_discovery` |
+
+## Specifications
+
+| Feature | Status | Evidence / note |
+|---|---|---|
+| The Initial DNS Seedlist Discovery tests' hosts / ping part (a TLS deployment on localhost:27017–27019) and the optional Public Suffix List check | 🚧 GAP | the test deployment runs on other ports; the PSL check (a MAY) is not done — the suite's PSL cases are single labels, refused by the mandatory rule |
+
+## Connection & security
+
+| Feature | Status | Evidence / note |
+|---|---|---|
 | Connect and server-selection timeouts bounded, errors naming each server and why | ✅ PASS | `timeouts_and_selection_errors_are_bounded` |
 | PLAIN (LDAP) | 🚧 GAP | implemented, but only MongoDB Enterprise speaks it — not verified against a server |
 | GSSAPI / Kerberos, MONGODB-AWS, MONGODB-OIDC | 🚧 GAP | refused with a clear error — AWS (SigV4 signing, credential chain) and OIDC (callbacks, token cache) are moderate; GSSAPI is hard (a self-written Kerberos); each also needs a real AWS / IdP / KDC to test against |
@@ -131,7 +155,7 @@
 | Feature | Status | Evidence / note |
 |---|---|---|
 | Fully async on kernway's reactor: DNS, files and the Windows resolver lookup on the blocking pool; no blocking call on a shard (source scan) | ✅ PASS | `no_blocking_call_runs_on_the_reactor`<br>`host_names_resolve_off_the_reactor` |
-| Linux, macOS and Windows (CI on each, against real servers) | ✅ PASS | `ci::mongodb_ubuntu_latest`<br>`ci::mongodb_macos_latest`<br>`ci::mongodb_windows_latest` |
+| Linux, macOS and Windows (CI on each, against real servers) | ❌ FAIL | `ci::mongodb_ubuntu_latest` **NOT RUN**<br>`ci::mongodb_macos_latest` **NOT RUN**<br>`ci::mongodb_windows_latest` **NOT RUN** |
 
 ## All tests in this run
 
@@ -143,7 +167,9 @@
 | `bson::tests::hostile_input_is_an_error` | PASS | yes |
 | `bson::tests::key_order_is_kept_through_json_and_serde` | PASS | yes |
 | `bson::tests::serde_bridge` | PASS | yes |
-| `dns::tests::parses_srv_and_txt` | PASS | yes |
+| `dns::tests::allowed_hosts_suffix_is_normalized_and_validated` | PASS | yes |
+| `dns::tests::default_domain_rules` | PASS | yes |
+| `dns::tests::punycode_matches_rfc_3492` | PASS | yes |
 | `error::tests::replies_and_labels` | PASS | yes |
 | `options::tests::bad_connection_strings_say_why` | PASS | yes |
 | `options::tests::connection_strings` | PASS | yes |
@@ -158,6 +184,7 @@
 | `host_names_resolve_off_the_reactor` | PASS | yes |
 | `scram_mechanisms_and_wrong_passwords` | PASS | yes |
 | `scram_sha256_passwords_are_saslprepped` | PASS | yes |
+| `seedlist_discovery_prose_tests` | PASS | yes |
 | `srv_connection_strings` | PASS | yes |
 | `timeouts_and_selection_errors_are_bounded` | PASS | yes |
 | `tls_certificates_and_x509` | PASS | yes |
@@ -219,6 +246,7 @@
 | `sdam_rs` | PASS | yes |
 | `sdam_sharded` | PASS | yes |
 | `sdam_single` | PASS | yes |
+| `initial_dns_seedlist_discovery` | PASS | yes |
 | `max_staleness` | PASS | yes |
 | `server_selection_in_window` | PASS | yes |
 | `server_selection_logic` | PASS | yes |
@@ -263,47 +291,4 @@
 | `uo_srv` | PASS | yes |
 | `uo_tls` | PASS | yes |
 | `unix_domain_socket` | PASS | yes |
-| `ci::mongodb_ubuntu_latest` | PASS | yes |
-| `ci::rabbitmq_ubuntu_latest` | PASS | no |
-| `ci::redis_macos_latest` | PASS | no |
-| `ci::drivers_ubuntu_latest` | PASS | no |
-| `ci::mongodb_windows_latest` | PASS | yes |
-| `ci::drivers_windows_latest` | PASS | no |
-| `ci::meilisearch_macos_latest` | PASS | no |
-| `ci::postgres_windows_latest` | PASS | no |
-| `ci::rabbitmq_macos_latest` | PASS | no |
-| `ci::security_ubuntu_latest` | PASS | no |
-| `ci::meilisearch_ubuntu_latest` | PASS | no |
-| `ci::drivers_macos_latest` | PASS | no |
-| `ci::redis_ubuntu_latest` | PASS | no |
-| `ci::postgres_macos_latest` | PASS | no |
-| `ci::rabbitmq_windows_latest` | PASS | no |
-| `ci::postgres_ubuntu_latest` | PASS | no |
-| `ci::s3_ubuntu_latest` | PASS | no |
-| `ci::s3_windows_latest` | PASS | no |
-| `ci::redis_windows_latest` | PASS | no |
-| `ci::nats_ubuntu_latest` | PASS | no |
-| `ci::meilisearch_windows_latest` | PASS | no |
-| `ci::nats_windows_latest` | PASS | no |
-| `ci::ws_macos_latest` | PASS | no |
-| `ci::ws_ubuntu_latest` | PASS | no |
-| `ci::nats_macos_latest` | PASS | no |
-| `ci::ws_windows_latest` | PASS | no |
-| `ci::oracle_live_ubuntu_latest` | PASS | no |
-| `ci::mssql_live_ubuntu_latest` | PASS | no |
-| `ci::s3_macos_latest` | PASS | no |
-| `ci::mongodb_macos_latest` | PASS | yes |
-| `ci::valkey_ubuntu_latest` | PASS | no |
-| `ci::kafka_windows_latest` | PASS | no |
-| `ci::kafka_ubuntu_latest` | PASS | no |
-| `ci::security_windows_latest` | PASS | no |
-| `ci::mariadb_ubuntu_latest` | PASS | no |
-| `ci::security_macos_latest` | PASS | no |
-| `ci::http_client_macos_latest` | PASS | no |
-| `ci::kafka_macos_latest` | PASS | no |
-| `ci::ssh_windows_latest` | PASS | no |
-| `ci::ssh_ubuntu_latest` | PASS | no |
-| `ci::http_client_windows_latest` | PASS | no |
-| `ci::http_client_ubuntu_latest` | PASS | no |
-| `ci::ssh_macos_latest` | PASS | no |
 

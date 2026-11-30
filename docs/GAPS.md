@@ -17,7 +17,7 @@ hướng dẫn cuối trang.*
 | Refused with a clear error | Asking for it fails at once with an error that names it; nothing hangs or misbehaves. |
 | Built, not verified | The code exists, but the test setup has no server or platform to prove it against. |
 
-**89 gaps** across 15 drivers.
+**90 gaps** across 15 drivers.
 
 | Driver | Features | Gaps |
 |---|---:|---:|
@@ -25,7 +25,7 @@ hướng dẫn cuối trang.*
 | [Kafka](#kafka) | 33 | 7 |
 | [MariaDB](#mariadb) | 49 | 1 |
 | [Meilisearch](#meilisearch) | 14 | 3 |
-| [MongoDB](#mongodb) | 66 | 14 |
+| [MongoDB](#mongodb) | 70 | 15 |
 | [SQL Server](#mssql) | 31 | 8 |
 | [MySQL](#mysql) | 48 | — |
 | [NATS / JetStream](#nats) | 43 | 7 |
@@ -103,7 +103,8 @@ Report: [`docs/acceptance/mongodb.md`](acceptance/mongodb.md) · catalog: `accep
 | Specifications | mapReduce | Not built | easy — deprecated command, not wrapped |
 | Specifications | URI options without an implementation: proxyHost / proxyPort / proxyUsername / proxyPassword (SOCKS5) | Not built | warned about and ignored — no SOCKS5 connector yet (easy: kernway-ssh already speaks SOCKS5) |
 | Specifications | URI options without an implementation: minPoolSize, maxIdleTimeMS, maxConnecting, waitQueueTimeoutMS | Not built | warned about and ignored — the pool has only maxPoolSize |
-| Specifications | URI options without an implementation: serverMonitoringMode (streaming hello: moderate), srvAllowedHostsSuffix (easy), authMechanismProperties (only for the unimplemented mechanisms) | Not built | warned about and ignored |
+| Specifications | URI options without an implementation: serverMonitoringMode (streaming hello: moderate), authMechanismProperties (only for the unimplemented mechanisms) | Not built | warned about and ignored |
+| Specifications | The Initial DNS Seedlist Discovery tests' hosts / ping part (a TLS deployment on localhost:27017–27019) and the optional Public Suffix List check | Not built | the test deployment runs on other ports; the PSL check (a MAY) is not done — the suite's PSL cases are single labels, refused by the mandatory rule |
 | Connection & security | PLAIN (LDAP) | Built, not verified | implemented, but only MongoDB Enterprise speaks it — not verified against a server |
 | Connection & security | GSSAPI / Kerberos, MONGODB-AWS, MONGODB-OIDC | Refused with a clear error | refused with a clear error — AWS (SigV4 signing, credential chain) and OIDC (callbacks, token cache) are moderate; GSSAPI is hard (a self-written Kerberos); each also needs a real AWS / IdP / KDC to test against |
 | Connection & security | Encrypted client keys (tlsCertificateKeyFilePassword), OCSP and revocation checks (tlsDisableOCSPEndpointCheck, tlsDisableCertificateRevocationCheck) | Not built | the options are warned about and ignored (an encrypted key then fails to load); OCSP is not checked — moderate: PKCS#8 PBES2 decryption needs AES-CBC decryption, not written yet; OCSP is optional in the spec |
