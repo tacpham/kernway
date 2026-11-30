@@ -705,6 +705,13 @@ jobs:
           ! grep -q "skip:" ws.log
           grep -q "^autobahn/kernway-ws: TOTAL 517 cases .* 0 failed$" ws.log
 
+      - name: Memory evidence on failure
+        if: failure() && runner.os == 'Linux'
+        shell: bash
+        run: |
+          free -m
+          sudo dmesg | grep -iE "out of memory|killed process|oom" | tail -20 || true
+
       - name: Autobahn report
         if: always() && runner.os == 'Linux'
         uses: actions/upload-artifact@v4

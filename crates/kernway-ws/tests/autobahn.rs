@@ -90,29 +90,49 @@ fn autobahn_fuzzingclient() {
 
     // `KERNWAY_AUTOBAHN_CASES`: comma-separated case ids or patterns (`12.2.*`) to run only those.
     let only = std::env::var("KERNWAY_AUTOBAHN_CASES").ok();
-    let cases: Vec<String> = only.as_deref().map_or(vec!["*".into()], |c| c.split(',').map(str::to_string).collect());
-    let spec = serde_json::json!({
-        "outdir": "/reports",
-        "servers": [{"agent": "kernway-ws", "url": format!("ws://{host}:{port}/echo")}],
-        "cases": cases,
-        "exclude-cases": [],
-        "exclude-agent-cases": {},
-    });
-    std::fs::write(reports.join("fuzzingclient.json"), spec.to_string()).unwrap();
-    let mut docker = Command::new("docker");
-    docker.args(["run", "--rm", "-v"]).arg(format!("{}:/reports", reports.display()));
-    if linux {
-        docker.args(["--network", "host"]);
+    // The full suite runs as three wstest processes — sections 1–11, 12 and 13
+    // — each case exactly as in one run: wstest (pypy) keeps every case's
+    // traffic until the end, and one process for all 517 cases reached the
+    // runner's memory limit on CI (OOM-killed, exit 137) while the server
+    // stayed under 10 MB.
+    let groups: Vec<Vec<String>> = match &only {
+        Some(c) => vec![c.split(',').map(str::to_string).collect()],
+        None => vec![(1..=11).map(|n| format!("{n}.*")).collect(), vec!["12.*".into()], vec!["13.*".into()]],
+    };
+    let mut status = Ok(());
+    let mut cases = serde_json::Map::new();
+    for (n, group) in groups.iter().enumerate() {
+        let dir = reports.join(format!("part{}", n + 1));
+        std::fs::create_dir_all(&dir).unwrap();
+        let spec = serde_json::json!({
+            "outdir": "/reports",
+            "servers": [{"agent": "kernway-ws", "url": format!("ws://{host}:{port}/echo")}],
+            "cases": group,
+            "exclude-cases": [],
+            "exclude-agent-cases": {},
+        });
+        std::fs::write(dir.join("fuzzingclient.json"), spec.to_string()).unwrap();
+        let mut docker = Command::new("docker");
+        docker.args(["run", "--rm", "-v"]).arg(format!("{}:/reports", dir.display()));
+        if linux {
+            docker.args(["--network", "host"]);
+        }
+        docker.args([image.as_str(), "wstest", "-m", "fuzzingclient", "-s", "/reports/fuzzingclient.json"]);
+        let s = docker.status().expect("docker");
+        if !s.success() {
+            status = Err(format!("wstest ({}) exited with {s}", group.join(",")));
+            break;
+        }
+        let index: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("index.json")).expect("index.json")).unwrap();
+        cases.extend(index["kernway-ws"].as_object().expect("the agent's cases").clone());
     }
-    docker.args([image.as_str(), "wstest", "-m", "fuzzingclient", "-s", "/reports/fuzzingclient.json"]);
-    let status = docker.status().expect("docker");
     stop.trigger();
     server.join().unwrap().unwrap();
-    assert!(status.success(), "wstest exited with {status}");
-
-    let index: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(reports.join("index.json")).expect("index.json")).unwrap();
-    let cases = index["kernway-ws"].as_object().expect("the agent's cases");
+    if let Err(e) = status {
+        panic!("{e}");
+    }
+    let cases = &cases;
 
     // Per behavior, and per top-level section, how many cases.
     let mut by_behavior: BTreeMap<String, usize> = BTreeMap::new();
@@ -146,7 +166,9 @@ fn autobahn_fuzzingclient() {
     for f in &failed {
         println!("  FAIL {f}");
     }
-    println!("  report: {}", reports.join("index.html").display());
+    for n in 1..=groups.len() {
+        println!("  report: {}", reports.join(format!("part{n}/index.html")).display());
+    }
     if only.is_none() {
         assert_eq!(cases.len(), CASES, "the suite reported {} of its {CASES} cases", cases.len());
     }
