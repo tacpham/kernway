@@ -35,7 +35,15 @@ pub fn start(table: HashMap<&'static str, Vec<Answer>>) -> u16 {
     rt_core::spawn(async move {
         let mut buf = [0u8; 1500];
         loop {
-            let Ok((n, from)) = sock.recv_from(&mut buf).await else { return };
+            let (n, from) = match sock.recv_from(&mut buf).await {
+                Ok(r) => r,
+                // Windows reports an earlier reply's ICMP "port unreachable" on
+                // the next receive (WSAECONNRESET): the server must keep going.
+                Err(e) => {
+                    eprintln!("fake_dns: recv_from: {e} (kind {:?}, os {:?}) — continuing", e.kind(), e.raw_os_error());
+                    continue;
+                }
+            };
             let q = &buf[..n];
             let mut pos = 12;
             let mut labels = Vec::new();
@@ -88,7 +96,9 @@ pub fn start(table: HashMap<&'static str, Vec<Answer>>) -> u16 {
                 m.extend_from_slice(&(rd.len() as u16).to_be_bytes());
                 m.extend_from_slice(&rd);
             }
-            let _ = sock.send_to(&m, from).await;
+            if let Err(e) = sock.send_to(&m, from).await {
+                eprintln!("fake_dns: send_to {from}: {e}");
+            }
         }
     });
     port
