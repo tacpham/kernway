@@ -50,5 +50,6 @@ pub use events::{CommandContext, CommandEvent};
 pub use gridfs::{GridFsBucket, DEFAULT_CHUNK_SIZE};
 pub use orm::{MongoDriver, MongoTx};
 pub use options::{
-    Address, AuthMechanism, ClientOptions, Compressor, Credential, ReadConcern, ReadMode, ReadPreference, TlsOptions, WriteConcern,
+    Address, AuthMechanism, ClientOptions, Compressor, Credential, ReadConcern, ReadMode, ReadPreference, ServerApi, ServerApiVersion, TlsOptions,
+    WriteConcern,
 };

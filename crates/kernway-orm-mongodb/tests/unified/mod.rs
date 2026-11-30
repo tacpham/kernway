@@ -39,6 +39,8 @@ pub struct Deployment {
     pub topology: &'static str,
     pub version: Vec<u32>,
     pub auth: bool,
+    /// The server's parameters (`getParameter: "*"`), for `serverParameters`.
+    pub parameters: Document,
 }
 
 #[derive(Default)]
@@ -74,6 +76,29 @@ fn cmp_version(a: &[u32], b: &[u32]) -> std::cmp::Ordering {
         }
     }
     std::cmp::Ordering::Equal
+}
+
+/// A server parameter's value as `serverParameters` asks for it: booleans
+/// and numbers compare by value (`true` = 1), anything else exactly.
+fn same_parameter(got: Option<&Bson>, want: &Bson) -> bool {
+    let num = |b: &Bson| match b {
+        Bson::Boolean(x) => Some(f64::from(u8::from(*x))),
+        Bson::Int32(x) => Some(f64::from(*x)),
+        Bson::Int64(x) => Some(*x as f64),
+        Bson::Double(x) => Some(*x),
+        _ => None,
+    };
+    match (got, want) {
+        (None, _) => false,
+        (Some(g), w) => match (num(g), num(w)) {
+            (Some(a), Some(b)) => a == b,
+            _ => g == w,
+        },
+    }
+}
+
+fn show(b: &Bson) -> String {
+    format!("{b:?}")
 }
 
 /// Why `reqs` (any one of them) rule this deployment out, or `None`.
@@ -117,8 +142,12 @@ fn unmet(reqs: Option<&Vec<Bson>>, dep: &Deployment) -> Option<String> {
         if r.contains_key("authMechanism") {
             why.push("authMechanism".into());
         }
-        if r.contains_key("serverParameters") {
-            // Checked against the server below (getParameter).
+        if let Some(want) = r.get_document("serverParameters") {
+            for (k, v) in want.iter() {
+                if !same_parameter(dep.parameters.get(k), v) {
+                    why.push(format!("server parameter {k}={}", show(v)));
+                }
+            }
         }
         if why.is_empty() {
             return None;
@@ -210,7 +239,7 @@ async fn create_entities(list: &[Bson], e: &mut Entities, dep: &Deployment) -> R
             "client" => {
                 for k in spec.keys() {
                     match k {
-                        "id" | "uriOptions" | "useMultipleMongoses" | "observeEvents" | "ignoreCommandMonitoringEvents" | "observeSensitiveCommands" => {}
+                        "id" | "uriOptions" | "useMultipleMongoses" | "observeEvents" | "ignoreCommandMonitoringEvents" | "observeSensitiveCommands" | "serverApi" => {}
                         other => return gap(format!("client entity option {other}")),
                     }
                 }
@@ -232,7 +261,19 @@ async fn create_entities(list: &[Bson], e: &mut Entities, dep: &Deployment) -> R
                     base
                 };
                 let uri = uri_with(&base, &uri_opts).map_err(fail)?;
-                let client = Client::connect(&uri).await.map_err(|err| fail(format!("client {id}: {err}")))?;
+                let mut options = kernway_orm_mongodb::ClientOptions::parse(&uri).map_err(|err| fail(format!("client {id}: {err}")))?;
+                if let Some(api) = spec.get_document("serverApi") {
+                    let version = kernway_orm_mongodb::ServerApiVersion::parse(api.get_str("version").unwrap_or("")).map_err(|err| fail(format!("client {id}: {err}")))?;
+                    let mut declared = kernway_orm_mongodb::ServerApi::new(version);
+                    if let Some(s) = api.get_bool("strict") {
+                        declared = declared.strict(s);
+                    }
+                    if let Some(d) = api.get_bool("deprecationErrors") {
+                        declared = declared.deprecation_errors(d);
+                    }
+                    options.server_api = Some(declared);
+                }
+                let client = Client::with_options(options).await.map_err(|err| fail(format!("client {id}: {err}")))?;
                 let mut observe = Vec::new();
                 for ev in spec.get_array("observeEvents").into_iter().flatten().filter_map(Bson::as_str) {
                     match ev {
@@ -886,26 +927,28 @@ pub async fn deployments() -> Vec<Deployment> {
     let probe = |uri: String| async move {
         let c = Client::connect(&uri).await.ok()?;
         let info = c.run_command("admin", Document::new().with("buildInfo", 1)).await.ok()?;
+        let parameters = c.run_command("admin", Document::new().with("getParameter", "*")).await.ok()?;
         c.shutdown().await;
-        Some(version(info.get_str("version").unwrap_or("0")))
+        Some((version(info.get_str("version").unwrap_or("0")), parameters))
     };
     if let Ok(uri) = std::env::var("KERNWAY_MONGO_SINGLE_URL") {
-        if let Some(v) = probe(uri.clone()).await {
-            out.push(Deployment { name: "single", uri, single_mongos_uri: None, topology: "single", version: v, auth: false });
+        if let Some((v, parameters)) = probe(uri.clone()).await {
+            out.push(Deployment { name: "single", uri, single_mongos_uri: None, topology: "single", version: v, auth: false, parameters });
         }
     }
     if let Ok(uri) = std::env::var("KERNWAY_MONGO_RS_URL") {
         let base = uri.split('?').next().unwrap_or(&uri).rsplit_once('/').map(|(h, _)| format!("{h}/")).unwrap_or(uri.clone());
         let uri = format!("{base}?replicaSet=rs0");
-        if let Some(v) = probe(uri.clone()).await {
-            out.push(Deployment { name: "replicaset", uri, single_mongos_uri: None, topology: "replicaset", version: v, auth: false });
+        if let Some((v, parameters)) = probe(uri.clone()).await {
+            out.push(Deployment { name: "replicaset", uri, single_mongos_uri: None, topology: "replicaset", version: v, auth: false, parameters });
         }
     }
     if let Ok(uri) = std::env::var("KERNWAY_MONGO_SHARDED_URL") {
         let base = uri.split('?').next().unwrap_or(&uri).rsplit_once('/').map(|(h, _)| format!("{h}/")).unwrap_or(uri.clone());
         let first = base.trim_start_matches("mongodb://").split(',').next().unwrap_or("").trim_end_matches('/');
-        if let Some(v) = probe(base.clone()).await {
+        if let Some((v, parameters)) = probe(base.clone()).await {
             out.push(Deployment {
+                parameters,
                 name: "sharded",
                 single_mongos_uri: Some(format!("mongodb://{first}/")),
                 uri: base,

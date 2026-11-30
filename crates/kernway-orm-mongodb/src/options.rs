@@ -295,6 +295,9 @@ pub struct ClientOptions {
     pub max_adaptive_retries: u32,
     /// `enableOverloadRetargeting`: retry an overloaded command on another server.
     pub overload_retargeting: bool,
+    /// The declared Stable API version (`serverApi`), sent with every
+    /// command. Code only: the Stable API spec forbids a URI option for it.
+    pub server_api: Option<ServerApi>,
     /// What parsing the connection string warned about (an unknown option, a
     /// value of the wrong type, a repeated key…), per the Connection String
     /// and URI Options specs: the option is ignored and parsing goes on. The
@@ -317,6 +320,7 @@ impl Default for ClientOptions {
             load_balanced: false,
             app_name: None,
             read_preference: ReadPreference::primary(),
+            server_api: None,
             read_concern: None,
             write_concern: WriteConcern::default(),
             retry_writes: true,
@@ -447,6 +451,85 @@ impl Warn<'_> {
     }
     fn out_of_range(&mut self, name: &str, n: i64, expected: &str) {
         self.0.push(format!("ignored option '{name}'={n} (expected {expected})"));
+    }
+}
+
+/// A declared Stable API version (the Stable API spec's `ServerApi`):
+/// immutable once the client is built, and inherited by every database,
+/// collection, operation and `run_command` — nothing can override it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerApi {
+    version: ServerApiVersion,
+    strict: Option<bool>,
+    deprecation_errors: Option<bool>,
+}
+
+/// The known Stable API versions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ServerApiVersion {
+    /// `"1"`.
+    V1,
+}
+
+impl ServerApiVersion {
+    /// The version string sent as `apiVersion`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ServerApiVersion::V1 => "1",
+        }
+    }
+
+    /// The version a string names; an unknown one is a client-side error.
+    pub fn parse(s: &str) -> Result<Self> {
+        match s {
+            "1" => Ok(ServerApiVersion::V1),
+            other => Err(Error::config(format!("unknown Stable API version {other:?}"))),
+        }
+    }
+}
+
+impl ServerApi {
+    /// Declare `version`; `strict` and `deprecationErrors` are left to the
+    /// server's defaults (and not sent).
+    pub fn new(version: ServerApiVersion) -> Self {
+        ServerApi { version, strict: None, deprecation_errors: None }
+    }
+
+    /// `apiStrict`: commands outside the API version fail on the server.
+    #[must_use]
+    pub fn strict(mut self, strict: bool) -> Self {
+        self.strict = Some(strict);
+        self
+    }
+
+    /// `apiDeprecationErrors`: deprecated commands fail on the server.
+    #[must_use]
+    pub fn deprecation_errors(mut self, errors: bool) -> Self {
+        self.deprecation_errors = Some(errors);
+        self
+    }
+
+    /// The declared version.
+    pub fn version(&self) -> ServerApiVersion {
+        self.version
+    }
+
+    /// Add `apiVersion` (and `apiStrict` / `apiDeprecationErrors`, when
+    /// they were given — even at their defaults) to a command. A command
+    /// that already carries `apiVersion` is left alone (the spec leaves a
+    /// generic command that sets its own undefined; it is not inspected).
+    pub(crate) fn apply(&self, command: &mut Document) {
+        if command.contains_key("apiVersion") {
+            return;
+        }
+        command.insert("apiVersion", self.version.as_str());
+        if let Some(s) = self.strict {
+            command.insert("apiStrict", s);
+        }
+        if let Some(d) = self.deprecation_errors {
+            command.insert("apiDeprecationErrors", d);
+        }
     }
 }
 

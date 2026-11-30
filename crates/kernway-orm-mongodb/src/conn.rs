@@ -58,6 +58,7 @@ pub(crate) struct ConnectSpec {
     pub connect_timeout: Duration,
     pub socket_timeout: Option<Duration>,
     pub load_balanced: bool,
+    pub server_api: Option<crate::options::ServerApi>,
 }
 
 impl ConnectSpec {
@@ -97,6 +98,7 @@ impl ConnectSpec {
             connect_timeout: o.connect_timeout,
             socket_timeout: o.socket_timeout,
             load_balanced: o.load_balanced,
+            server_api: o.server_api.clone(),
         })
     }
 }
@@ -114,6 +116,9 @@ pub struct Connection {
     pub(crate) generation: u64,
     /// The driver's id for it (command monitoring).
     pub(crate) id: u64,
+    /// The declared Stable API, added to every command (the handshake,
+    /// authentication and monitoring included).
+    server_api: Option<crate::options::ServerApi>,
 }
 
 fn next_connection_id() -> u64 {
@@ -165,6 +170,7 @@ impl Connection {
                 broken: false,
                 generation: 0,
                 id: next_connection_id(),
+                server_api: spec.server_api.clone(),
             };
             c.handshake(spec, authenticate).await?;
             Ok(c)
@@ -360,6 +366,9 @@ impl Connection {
     pub(crate) async fn command_raw_as(&mut self, db: &str, mut command: Document, seqs: &[Sequence<'_>], flags: u32, id: i32) -> Result<Document> {
         if self.broken {
             return Err(Error::network(format!("connection to {} is broken", self.address)));
+        }
+        if let Some(api) = &self.server_api {
+            api.apply(&mut command);
         }
         command.insert("$db", db);
         self.next_request = id;

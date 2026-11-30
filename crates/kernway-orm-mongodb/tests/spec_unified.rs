@@ -136,3 +136,8 @@ fn unified_index_management() {
 fn unified_format_valid_pass() {
     suite("unified-test-format/valid-pass", "unified-test-format/tests/valid-pass");
 }
+
+#[test]
+fn unified_versioned_api() {
+    suite("versioned-api", "versioned-api/tests");
+}

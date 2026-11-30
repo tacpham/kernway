@@ -123,15 +123,16 @@ if [ -z "${MONGO_BIN:-}" ]; then
   fi
   if has single; then
     # A standalone without auth, with test commands (fail points): the
-    # official unified tests' "single" topology.
+    # official unified tests' "single" topology. Every test mongod also takes
+    # acceptApiVersion2 (startup-only), which the Stable API suite requires.
     docker rm -f kernway-mongo-single >/dev/null 2>&1 || true
-    run kernway-mongo-single -p 27102:27102 "$IMAGE" mongod --port 27102 --bind_ip_all --setParameter enableTestCommands=1
+    run kernway-mongo-single -p 27102:27102 "$IMAGE" mongod --port 27102 --bind_ip_all --setParameter enableTestCommands=1 --setParameter acceptApiVersion2=1
     for _ in $(seq 1 60); do sh_in kernway-mongo-single mongosh --quiet --port 27102 --eval 'db.runCommand({ping:1}).ok' >/dev/null 2>&1 && break; sleep 1; done
   fi
   if has rs; then
     docker rm -f kernway-mongo-rs >/dev/null 2>&1 || true
     run kernway-mongo-rs -p 27111:27111 -p 27112:27112 -p 27113:27113 "$IMAGE" bash -c '
-      for p in 27111 27112 27113; do mkdir -p /data/rs$p; mongod --replSet rs0 --port $p --dbpath /data/rs$p --bind_ip_all --setParameter enableTestCommands=1 --fork --logpath /data/rs$p.log; done
+      for p in 27111 27112 27113; do mkdir -p /data/rs$p; mongod --replSet rs0 --port $p --dbpath /data/rs$p --bind_ip_all --setParameter enableTestCommands=1 --setParameter acceptApiVersion2=1 --fork --logpath /data/rs$p.log; done
       exec tail -f /dev/null'
     for p in 27111 27112 27113; do
       for _ in $(seq 1 60); do sh_in kernway-mongo-rs mongosh --quiet --port $p --eval 'db.runCommand({ping:1}).ok' >/dev/null 2>&1 && break; sleep 1; done
@@ -144,7 +145,7 @@ if [ -z "${MONGO_BIN:-}" ]; then
     run kernway-mongo-sh -p 27120:27120 -p 27121:27121 -p 27122:27122 -p 27123:27123 "$IMAGE" bash -c '
       mkdir -p /data/cfg /data/sh0
       mongod --configsvr --replSet cfg --port 27121 --dbpath /data/cfg --bind_ip_all --setParameter enableTestCommands=1 --fork --logpath /data/cfg.log
-      mongod --shardsvr --replSet sh0 --port 27122 --dbpath /data/sh0 --bind_ip_all --setParameter enableTestCommands=1 --fork --logpath /data/sh0.log
+      mongod --shardsvr --replSet sh0 --port 27122 --dbpath /data/sh0 --bind_ip_all --setParameter enableTestCommands=1 --setParameter acceptApiVersion2=1 --fork --logpath /data/sh0.log
       exec tail -f /dev/null'
     for p in 27121 27122; do
       for _ in $(seq 1 60); do sh_in kernway-mongo-sh mongosh --quiet --port $p --eval 'db.runCommand({ping:1}).ok' >/dev/null 2>&1 && break; sleep 1; done
@@ -188,18 +189,18 @@ else
     "$MONGOSH" --quiet "${TLS_SH[@]}" -u root -p root_pw < x509.js >/dev/null
   fi
   if has single; then
-    start single --port 27102 --bind_ip 127.0.0.1 --setParameter enableTestCommands=1
+    start single --port 27102 --bind_ip 127.0.0.1 --setParameter enableTestCommands=1 --setParameter acceptApiVersion2=1
     wait_up --port 27102
   fi
   if has rs; then
-    for p in 27111 27112 27113; do start "rs$p" --replSet rs0 --port $p --bind_ip 127.0.0.1 --setParameter enableTestCommands=1; done
+    for p in 27111 27112 27113; do start "rs$p" --replSet rs0 --port $p --bind_ip 127.0.0.1 --setParameter enableTestCommands=1 --setParameter acceptApiVersion2=1; done
     for p in 27111 27112 27113; do wait_up --port $p; done
     "$MONGOSH" --quiet --port 27111 --eval "$(rs_init_js rs0 27111 27112 27113)" >/dev/null
     wait_primary "$MONGOSH" 27111
   fi
   if has sharded; then
     start cfg --configsvr --replSet cfg --port 27121 --bind_ip 127.0.0.1 --setParameter enableTestCommands=1
-    start sh0 --shardsvr --replSet sh0 --port 27122 --bind_ip 127.0.0.1 --setParameter enableTestCommands=1
+    start sh0 --shardsvr --replSet sh0 --port 27122 --bind_ip 127.0.0.1 --setParameter enableTestCommands=1 --setParameter acceptApiVersion2=1
     wait_up --port 27121
     wait_up --port 27122
     "$MONGOSH" --quiet --port 27121 --eval "$(rs_init_js cfg 27121)" >/dev/null

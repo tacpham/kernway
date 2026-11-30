@@ -743,14 +743,19 @@ impl Client {
             // Read preference for mongos, and for a direct connection.
             if let Selection::Read(rp) = &op.selection {
                 let topo = self.inner.topology.borrow().kind;
-                if topo == TopologyType::Single && kind != ServerType::Mongos {
-                    // A direct connection reads from whatever member it is.
+                if topo == TopologyType::Single && kind != ServerType::Mongos && kind != ServerType::Standalone {
+                    // A direct connection reads from whatever member it is
+                    // (a standalone takes no read preference at all).
                     cmd.insert("$readPreference", ReadPreference::new(ReadMode::PrimaryPreferred).to_document());
                 } else if rp.mode != ReadMode::Primary && kind != ServerType::Standalone {
                     // OP_MSG: a non-primary preference travels with the command
                     // (it is also how a secondary knows the read is allowed).
                     cmd.insert("$readPreference", rp.to_document());
                 }
+            }
+            // The declared Stable API, on every command (shown in the events too).
+            if let Some(api) = &self.inner.spec.server_api {
+                api.apply(&mut cmd);
             }
             // Poisoned while the reply is outstanding: if this future is
             // dropped mid-flight (a timeout), the connection — with a reply

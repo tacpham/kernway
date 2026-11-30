@@ -5,20 +5,20 @@
 
 | | |
 |---|---|
-| generated | 2026-11-28 11:07 UTC |
+| generated | 2026-11-30 04:13 UTC |
 | server | MongoDB 8.0.38 |
 | image | mongo:8.0 |
 | container | kernway-mongo |
-| driver commit | 672fbe7 on docs/mongo-report |
+| driver commit | 984468a on feat/mongodb-stable-api (uncommitted changes) |
 | rustc | rustc 1.100.0 (0ef1bc386 2026-11-09) |
-| command | `cargo test -p kernway-orm-mongodb  --lib --tests -- --test-threads=1 --nocapture  --skip unix_domain_socket; unix_domain_socket inside kernway-mongo; CI run 46135790801 (Linux / macOS / Windows)` |
+| command | `cargo test -p kernway-orm-mongodb  --lib --tests -- --test-threads=1 --nocapture  --skip unix_domain_socket; unix_domain_socket inside kernway-mongo; CI run 46349222421 (Linux / macOS / Windows)` |
 
-## Verdict: implemented features **PASSED** · completeness **51/66** — NOT complete
+## Verdict: implemented features **FAILED** · completeness **52/66** — NOT complete
 
 - *Implemented features* passes only if every test ran and passed (no skips) in this run.
 - *Completeness* counts 🚧 gaps (listed below) against the full feature catalog.
-- Features verified: **51 / 66** (15 not implemented yet, 0 failing; 1 not applicable to MongoDB).
-- Tests run: 165 — 165 passed, 0 failed, 0 skipped (a skip is a failure here: the environment was incomplete), 0 ignored.
+- Features verified: **52 / 66** (14 not implemented yet, 0 failing; 1 not applicable to MongoDB).
+- Tests run: 169 — 168 passed, 1 failed, 0 skipped (a skip is a failure here: the environment was incomplete), 0 ignored.
 - A feature is ✅ only when every test listed as its evidence ran and passed in this run.
 
 ## BSON
@@ -49,7 +49,7 @@
 | Official sessions and causal consistency tests: implicit sessions chosen after server selection, cursors keep their session, afterClusterTime on reads and writes, snapshot sessions (snapshotTime), advanceClusterTime | ✅ PASS | `unified_sessions`<br>`unified_causal_consistency` |
 | Official change streams (resume rules: CursorNotFound, ResumableChangeStreamError on 4.4+, showExpandedEvents, comment on getMore), GridFS ($eq on file ids, any id type, by-name rename / delete), command monitoring, index and search-index management, collection management, read / write concern tests | ✅ PASS | `unified_change_streams`<br>`unified_gridfs`<br>`unified_command_monitoring`<br>`unified_index_management`<br>`unified_collection_management`<br>`unified_read_write_concern`<br>`unified_format_valid_pass` |
 | CMAP / SDAM events and pool options (minPoolSize, maxIdleTimeMS, maxConnecting, waitQueueTimeoutMS); the CMAP and SDAM-monitoring spec suites | 🚧 GAP | moderate — the shared kernway-wire pool has no event hooks or background maintenance; needs ordered pool / topology events |
-| Stable API (serverApi: apiVersion / apiStrict / apiDeprecationErrors); run-command and versioned-api suites | 🚧 GAP | easy to moderate — attach the fields to every command with the spec's exceptions |
+| Stable API (ServerApi: apiVersion / apiStrict / apiDeprecationErrors on every command — handshake, getMore, transactions, run_command included; not settable from the URI): the official versioned-api suite (41 tests) and the run-command suite | ✅ PASS | `unified_versioned_api`<br>`unified_run_command` |
 | Client-side operation timeouts (timeoutMS, 539 tests) | 🚧 GAP | hard — one deadline through selection, checkout, each round trip, retries, cursors and withTransaction |
 | Client-side field-level and Queryable Encryption (433 tests) | 🚧 GAP | very hard — needs libmongocrypt (a C library, against the self-written rule) or a re-implementation, plus KMS providers; a decision for the owner |
 | mapReduce | 🚧 GAP | easy — deprecated command, not wrapped |
@@ -132,6 +132,14 @@
 |---|---|---|
 | Fully async on kernway's reactor: DNS, files and the Windows resolver lookup on the blocking pool; no blocking call on a shard (source scan) | ✅ PASS | `no_blocking_call_runs_on_the_reactor`<br>`host_names_resolve_off_the_reactor` |
 | Linux, macOS and Windows (CI on each, against real servers) | ✅ PASS | `ci::mongodb_ubuntu_latest`<br>`ci::mongodb_macos_latest`<br>`ci::mongodb_windows_latest` |
+
+## Tests that did not pass
+
+### `ci::http_client_windows_latest` — FAIL
+
+```
+(no output)
+```
 
 ## All tests in this run
 
@@ -234,10 +242,11 @@
 | `unified_read_write_concern` | PASS | yes |
 | `unified_retryable_reads` | PASS | yes |
 | `unified_retryable_writes` | PASS | yes |
-| `unified_run_command` | PASS | no |
+| `unified_run_command` | PASS | yes |
 | `unified_sessions` | PASS | yes |
 | `unified_transactions` | PASS | yes |
 | `unified_transactions_convenient_api` | PASS | yes |
+| `unified_versioned_api` | PASS | yes |
 | `auth_connection_string` | PASS | yes |
 | `cs_credential_disclosure` | PASS | yes |
 | `cs_invalid_uris` | PASS | yes |
@@ -262,44 +271,47 @@
 | `uo_srv` | PASS | yes |
 | `uo_tls` | PASS | yes |
 | `unix_domain_socket` | PASS | yes |
-| `ci::valkey_ubuntu_latest` | PASS | no |
-| `ci::rabbitmq_ubuntu_latest` | PASS | no |
-| `ci::postgres_macos_latest` | PASS | no |
-| `ci::mongodb_windows_latest` | PASS | yes |
-| `ci::drivers_macos_latest` | PASS | no |
-| `ci::rabbitmq_macos_latest` | PASS | no |
-| `ci::nats_macos_latest` | PASS | no |
-| `ci::security_ubuntu_latest` | PASS | no |
-| `ci::postgres_ubuntu_latest` | PASS | no |
-| `ci::mongodb_macos_latest` | PASS | yes |
-| `ci::rabbitmq_windows_latest` | PASS | no |
-| `ci::mongodb_ubuntu_latest` | PASS | yes |
-| `ci::http_client_ubuntu_latest` | PASS | no |
-| `ci::ssh_macos_latest` | PASS | no |
-| `ci::postgres_windows_latest` | PASS | no |
-| `ci::meilisearch_macos_latest` | PASS | no |
-| `ci::nats_ubuntu_latest` | PASS | no |
 | `ci::redis_ubuntu_latest` | PASS | no |
+| `ci::rabbitmq_ubuntu_latest` | PASS | no |
+| `ci::postgres_ubuntu_latest` | PASS | no |
+| `ci::kafka_ubuntu_latest` | PASS | no |
+| `ci::nats_windows_latest` | PASS | no |
+| `ci::rabbitmq_windows_latest` | PASS | no |
+| `ci::nats_ubuntu_latest` | PASS | no |
+| `ci::redis_macos_latest` | PASS | no |
+| `ci::redis_windows_latest` | PASS | no |
+| `ci::valkey_ubuntu_latest` | PASS | no |
+| `ci::nats_macos_latest` | PASS | no |
+| `ci::meilisearch_windows_latest` | PASS | no |
+| `ci::postgres_windows_latest` | PASS | no |
+| `ci::postgres_macos_latest` | PASS | no |
+| `ci::mssql_live_ubuntu_latest` | PASS | no |
+| `ci::rabbitmq_macos_latest` | PASS | no |
+| `ci::meilisearch_macos_latest` | PASS | no |
+| `ci::drivers_macos_latest` | PASS | no |
+| `ci::mongodb_macos_latest` | PASS | yes |
+| `ci::mariadb_ubuntu_latest` | PASS | no |
+| `ci::drivers_ubuntu_latest` | PASS | no |
+| `ci::drivers_windows_latest` | PASS | no |
+| `ci::kafka_macos_latest` | PASS | no |
+| `ci::kafka_windows_latest` | PASS | no |
+| `ci::mongodb_windows_latest` | PASS | yes |
+| `ci::oracle_live_ubuntu_latest` | PASS | no |
+| `ci::s3_macos_latest` | PASS | no |
 | `ci::http_client_macos_latest` | PASS | no |
 | `ci::meilisearch_ubuntu_latest` | PASS | no |
-| `ci::s3_ubuntu_latest` | PASS | no |
-| `ci::mssql_live_ubuntu_latest` | PASS | no |
-| `ci::security_macos_latest` | PASS | no |
-| `ci::meilisearch_windows_latest` | PASS | no |
-| `ci::redis_macos_latest` | PASS | no |
-| `ci::drivers_ubuntu_latest` | PASS | no |
-| `ci::ssh_windows_latest` | PASS | no |
-| `ci::kafka_macos_latest` | PASS | no |
-| `ci::drivers_windows_latest` | PASS | no |
-| `ci::ssh_ubuntu_latest` | PASS | no |
+| `ci::mongodb_ubuntu_latest` | PASS | yes |
+| `ci::ws_windows_latest` | PASS | no |
+| `ci::ssh_macos_latest` | PASS | no |
 | `ci::security_windows_latest` | PASS | no |
-| `ci::redis_windows_latest` | PASS | no |
-| `ci::oracle_live_ubuntu_latest` | PASS | no |
-| `ci::nats_windows_latest` | PASS | no |
-| `ci::kafka_ubuntu_latest` | PASS | no |
-| `ci::s3_macos_latest` | PASS | no |
-| `ci::kafka_windows_latest` | PASS | no |
-| `ci::mariadb_ubuntu_latest` | PASS | no |
+| `ci::security_ubuntu_latest` | PASS | no |
+| `ci::http_client_windows_latest` | FAIL | no |
+| `ci::s3_ubuntu_latest` | PASS | no |
+| `ci::ssh_windows_latest` | PASS | no |
+| `ci::ws_macos_latest` | PASS | no |
+| `ci::http_client_ubuntu_latest` | PASS | no |
 | `ci::s3_windows_latest` | PASS | no |
-| `ci::http_client_windows_latest` | PASS | no |
+| `ci::ws_ubuntu_latest` | PASS | no |
+| `ci::ssh_ubuntu_latest` | PASS | no |
+| `ci::security_macos_latest` | PASS | no |
 

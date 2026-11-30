@@ -17,7 +17,7 @@ hướng dẫn cuối trang.*
 | Refused with a clear error | Asking for it fails at once with an error that names it; nothing hangs or misbehaves. |
 | Built, not verified | The code exists, but the test setup has no server or platform to prove it against. |
 
-**90 gaps** across 15 drivers.
+**89 gaps** across 15 drivers.
 
 | Driver | Features | Gaps |
 |---|---:|---:|
@@ -25,7 +25,7 @@ hướng dẫn cuối trang.*
 | [Kafka](#kafka) | 33 | 7 |
 | [MariaDB](#mariadb) | 49 | 1 |
 | [Meilisearch](#meilisearch) | 14 | 3 |
-| [MongoDB](#mongodb) | 66 | 15 |
+| [MongoDB](#mongodb) | 66 | 14 |
 | [SQL Server](#mssql) | 31 | 8 |
 | [MySQL](#mysql) | 48 | — |
 | [NATS / JetStream](#nats) | 43 | 7 |
@@ -98,7 +98,6 @@ Report: [`docs/acceptance/mongodb.md`](acceptance/mongodb.md) · catalog: `accep
 | Area | Feature | Status | Why / what happens instead |
 |---|---|---|---|
 | Specifications | CMAP / SDAM events and pool options (minPoolSize, maxIdleTimeMS, maxConnecting, waitQueueTimeoutMS); the CMAP and SDAM-monitoring spec suites | Not built | moderate — the shared kernway-wire pool has no event hooks or background maintenance; needs ordered pool / topology events |
-| Specifications | Stable API (serverApi: apiVersion / apiStrict / apiDeprecationErrors); run-command and versioned-api suites | Not built | easy to moderate — attach the fields to every command with the spec's exceptions |
 | Specifications | Client-side operation timeouts (timeoutMS, 539 tests) | Not built | hard — one deadline through selection, checkout, each round trip, retries, cursors and withTransaction |
 | Specifications | Client-side field-level and Queryable Encryption (433 tests) | Not built | very hard — needs libmongocrypt (a C library, against the self-written rule) or a re-implementation, plus KMS providers; a decision for the owner |
 | Specifications | mapReduce | Not built | easy — deprecated command, not wrapped |
