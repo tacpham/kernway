@@ -19,7 +19,7 @@
 //! keys, so a recipient's static key cannot be used), and the 192-bit GCM
 //! variants (not in *ring*).
 //!
-//! A decrypter names the algorithms it accepts ([`Jwe::decrypt`]); anything
+//! A decrypter names the algorithms it accepts ([`Jwe::decrypt`](crate::jose::jwe::Jwe::decrypt)); anything
 //! else is refused before the key is touched. Every failure after that —
 //! a wrong key, an altered key, header, IV, ciphertext or tag, bad padding —
 //! is the one [`JoseError::DecryptionFailed`], and the CBC padding is only
