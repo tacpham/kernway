@@ -320,11 +320,13 @@ fn mutual_tls_presents_the_client_certificate() {
         assert_eq!((r.status, r.text().as_str()), (200, "client CN=kw-client"));
 
         // TLS 1.3 refuses a client certificate after the handshake, with an alert
-        // and a close. On Windows the close can arrive as a reset that discards the
-        // alert, so there the refusal may show as the connection being reset.
+        // and a close. On Windows the close can discard the alert, and Winsock then
+        // reports the refused connection as reset (WSAECONNRESET, 10054) or as
+        // aborted (WSAECONNABORTED, 10053) depending on timing — both seen on CI.
         let refused = |e: &HttpError| {
             matches!(e, HttpError::Tls(_))
-                || cfg!(windows) && matches!(e, HttpError::Io(io) if io.kind() == std::io::ErrorKind::ConnectionReset)
+                || cfg!(windows)
+                    && matches!(e, HttpError::Io(io) if matches!(io.kind(), std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted))
         };
         let without = HttpClient::new().trust_ca_pem(&ca).unwrap();
         let e = without.get(&format!("{}/", l.mtls_url)).await.unwrap_err();
