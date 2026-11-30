@@ -32,6 +32,7 @@ mod saslprep_tables;
 #[cfg(feature = "scram")]
 pub mod scram;
 pub mod snappy;
+pub mod socks5;
 mod pool;
 mod stmt_cache;
 mod stream;

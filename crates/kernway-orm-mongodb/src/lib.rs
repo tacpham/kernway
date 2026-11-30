@@ -42,7 +42,8 @@ pub use client::{Client, Cursor, Session, SessionOptions, TransactionOptions};
 pub use client_bulk::{ClientBulkWriteFailure, ClientBulkWriteOptions, ClientBulkWriteResult, ClientUpdateResult, ClientWriteModel, VerboseResults};
 pub use collection::{
     AggregateOptions, BulkWriteOptions, BulkWriteResult, ChangeStream, ChangeStreamOptions, Collection, CountOptions, Database, DeleteOptions,
-    DistinctOptions, EstimatedCountOptions, FindOneAndModifyOptions, FindOptions, IndexModel, InsertManyResult, InsertOptions, SearchIndexModel, UpdateOptions,
+    DistinctOptions, EstimatedCountOptions, FindOneAndModifyOptions, FindOptions, IndexModel, InsertManyResult, InsertOptions, MapReduceOptions, MapReduceOut,
+    SearchIndexModel, UpdateOptions,
     UpdateResult, WriteModel,
 };
 pub use error::{Error, ErrorKind, Result};
@@ -50,6 +51,6 @@ pub use events::{CommandContext, CommandEvent};
 pub use gridfs::{GridFsBucket, DEFAULT_CHUNK_SIZE};
 pub use orm::{MongoDriver, MongoTx};
 pub use options::{
-    Address, AuthMechanism, ClientOptions, Compressor, Credential, ReadConcern, ReadMode, ReadPreference, ServerApi, ServerApiVersion, SrvHostValidator, TlsOptions,
+    Address, AuthMechanism, ClientOptions, Compressor, Credential, ReadConcern, ReadMode, ReadPreference, ServerApi, ServerApiVersion, Socks5Proxy, SrvHostValidator, TlsOptions,
     WriteConcern,
 };

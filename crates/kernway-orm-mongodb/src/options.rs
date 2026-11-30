@@ -262,6 +262,9 @@ pub struct ClientOptions {
     /// `authSource` as given (connection string or TXT record), also applied
     /// to the credential.
     pub auth_source: Option<String>,
+    /// A SOCKS5 proxy every connection to a server goes through
+    /// (`proxyHost` / `proxyPort` / `proxyUsername` / `proxyPassword`).
+    pub proxy: Option<Socks5Proxy>,
     /// Default database (the URL path).
     pub default_database: Option<String>,
     /// Credentials.
@@ -327,6 +330,7 @@ impl Default for ClientOptions {
             srv_allowed_hosts_suffix: None,
             srv_host_validator: None,
             auth_source: None,
+            proxy: None,
             default_database: None,
             credential: None,
             tls: None,
@@ -469,6 +473,18 @@ impl Warn<'_> {
     }
 }
 
+/// A SOCKS5 proxy (the SOCKS5 Support spec): connections to the servers
+/// go through it, the server's host name passed to it unresolved.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Socks5Proxy {
+    /// `proxyHost`.
+    pub host: String,
+    /// `proxyPort` (default 1080).
+    pub port: u16,
+    /// `proxyUsername` / `proxyPassword` (RFC 1929), when both are given.
+    pub auth: Option<kernway_wire::socks5::Socks5Auth>,
+}
+
 /// A callback deciding whether an SRV target host is acceptable — the
 /// Initial DNS Seedlist Discovery spec's `srvHostValidator`. It receives the
 /// normalized host name (no trailing dot, A-label, lowercase) and its answer
@@ -589,10 +605,6 @@ impl ClientOptions {
         "maxConnecting",
         "maxIdleTimeMS",
         "minPoolSize",
-        "proxyHost",
-        "proxyPassword",
-        "proxyPort",
-        "proxyUsername",
         "serverMonitoringMode",
         "serverSelectionTryOnce",
         "timeoutMS",
@@ -748,6 +760,12 @@ impl ClientOptions {
                 return Err(Error::config("options 'tls' and 'ssl' must all have the same value"));
             }
         }
+        // The SOCKS5 options may not be repeated (SOCKS5 Support spec tests).
+        for k in ["proxyHost", "proxyPort", "proxyUsername", "proxyPassword"] {
+            if given.iter().filter(|(g, _)| *g == k).count() > 1 {
+                return Err(Error::config(format!("option '{k}' is repeated")));
+            }
+        }
         // A repeated key that is not a list: warn; the last one wins.
         let mut seen: Vec<&str> = Vec::new();
         for (k, _) in &given {
@@ -759,6 +777,8 @@ impl ClientOptions {
         let replaced: Vec<&str> = DEPRECATED_OPTIONS.iter().filter(|(_, new)| present(new)).map(|(old, _)| *old).collect();
 
         let mut auth_source = None;
+        let (mut proxy_host, mut proxy_port, mut proxy_port_given, mut proxy_user, mut proxy_pass): (Option<String>, u16, bool, Option<String>, Option<String>) =
+            (None, 1080, false, None, None);
         let mut mechanism = None;
         let mut tls_on: Option<bool> = if srv { Some(true) } else { None };
         let mut tls = TlsOptions::default();
@@ -982,6 +1002,17 @@ impl ClientOptions {
                         o.overload_retargeting = b;
                     }
                 }
+                "proxyHost" => proxy_host = Some(v.clone()).filter(|h| !h.is_empty()),
+                "proxyPort" => {
+                    proxy_port_given = true;
+                    match v.parse::<u16>() {
+                        Ok(p) if p > 0 => proxy_port = p,
+                        _ => return Err(Error::config(format!("option 'proxyPort' is not a port number: {v:?}"))),
+                    }
+                }
+                // An empty value is ignored (SOCKS5 Support spec).
+                "proxyUsername" => proxy_user = Some(v.clone()).filter(|u| !u.is_empty()),
+                "proxyPassword" => proxy_pass = Some(v.clone()).filter(|p| !p.is_empty()),
                 "srvMaxHosts" | "srvServiceName" | "srvAllowedHostsSuffix" if !srv => {
                     return Err(Error::config(format!("option '{name}' applies only to mongodb+srv://")));
                 }
@@ -1063,6 +1094,18 @@ impl ClientOptions {
                 c.mechanism = Some(m);
             }
         }
+        match (&proxy_host, &proxy_user, &proxy_pass) {
+            (None, _, _) if proxy_port_given || proxy_user.is_some() || proxy_pass.is_some() => {
+                return Err(Error::config("proxyPort / proxyUsername / proxyPassword need proxyHost"));
+            }
+            (Some(_), Some(_), None) | (Some(_), None, Some(_)) => return Err(Error::config("proxyUsername and proxyPassword go together")),
+            _ => {}
+        }
+        o.proxy = proxy_host.map(|host| Socks5Proxy {
+            host,
+            port: proxy_port,
+            auth: proxy_user.zip(proxy_pass).map(|(username, password)| kernway_wire::socks5::Socks5Auth { username, password }),
+        });
         o.auth_source = auth_source.clone();
         if let (Some(c), Some(src)) = (&mut cred, auth_source) {
             c.source = src;

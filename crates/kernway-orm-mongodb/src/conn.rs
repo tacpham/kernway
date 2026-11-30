@@ -59,6 +59,7 @@ pub(crate) struct ConnectSpec {
     pub socket_timeout: Option<Duration>,
     pub load_balanced: bool,
     pub server_api: Option<crate::options::ServerApi>,
+    pub proxy: Option<crate::options::Socks5Proxy>,
 }
 
 impl ConnectSpec {
@@ -99,6 +100,7 @@ impl ConnectSpec {
             socket_timeout: o.socket_timeout,
             load_balanced: o.load_balanced,
             server_api: o.server_api.clone(),
+            proxy: o.proxy.clone(),
         })
     }
 }
@@ -151,7 +153,13 @@ impl Connection {
         let open = async {
             let io = match address {
                 Address::Tcp(h, p) => {
-                    let tcp = kernway_wire::offload::connect_tcp(h, *p).await.map_err(|e| Error::network(format!("connect {address}: {e}")))?;
+                    let tcp = match &spec.proxy {
+                        // Through the SOCKS5 proxy: the server's name goes to it unresolved.
+                        Some(px) => kernway_wire::socks5::connect(&px.host, px.port, h, *p, px.auth.as_ref())
+                            .await
+                            .map_err(|e| Error::network(format!("connect {address} through the SOCKS5 proxy {}:{}: {e}", px.host, px.port)))?,
+                        None => kernway_wire::offload::connect_tcp(h, *p).await.map_err(|e| Error::network(format!("connect {address}: {e}")))?,
+                    };
                     let mut io = BufStream::new(tcp);
                     if let Some(cfg) = &spec.tls {
                         io.upgrade_tls(cfg.clone(), h).await.map_err(|e| Error::network(format!("TLS handshake with {address}: {e}")))?;

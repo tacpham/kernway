@@ -2,6 +2,7 @@
 #![allow(dead_code)]
 
 pub mod fake_dns;
+pub mod socks5_proxy;
 
 use std::future::Future;
 

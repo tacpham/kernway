@@ -578,6 +578,43 @@ pub struct DistinctOptions {
     pub raw_data: Option<bool>,
 }
 
+/// Where `mapReduce` puts its results.
+#[derive(Debug, Clone, PartialEq)]
+pub enum MapReduceOut {
+    /// Return them (`out: {inline: 1}`) — a read.
+    Inline,
+    /// Into a collection (`out: "name"` or `{replace | merge | reduce: …,
+    /// db: …}`) — a write.
+    Collection(Bson),
+}
+
+/// `mapReduce` options (deprecated by MongoDB in favour of `aggregate`).
+#[derive(Debug, Clone, Default)]
+pub struct MapReduceOptions {
+    /// `query`: the documents to map.
+    pub query: Option<Document>,
+    /// `sort`.
+    pub sort: Option<Document>,
+    /// `limit`.
+    pub limit: Option<i64>,
+    /// `finalize`: a JavaScript function.
+    pub finalize: Option<Bson>,
+    /// `scope`: global variables for map / reduce / finalize.
+    pub scope: Option<Document>,
+    /// `jsMode`.
+    pub js_mode: Option<bool>,
+    /// `verbose`.
+    pub verbose: Option<bool>,
+    /// `bypassDocumentValidation` (an output collection).
+    pub bypass_document_validation: Option<bool>,
+    /// Collation.
+    pub collation: Option<Document>,
+    /// Comment.
+    pub comment: Option<Bson>,
+    /// `maxTimeMS`.
+    pub max_time: Option<Duration>,
+}
+
 /// `aggregate` options.
 #[derive(Debug, Clone, Default)]
 pub struct AggregateOptions {
@@ -963,6 +1000,43 @@ impl<T> Collection<T> {
         put(&mut cmd, "rawData", o.raw_data);
         let ran = self.exec(cmd, &[], self.read_selection(None), Retry::Read, true, false).await?;
         Ok(ran.reply.get_array("values").cloned().unwrap_or_default())
+    }
+
+    /// `mapReduce` (deprecated by MongoDB; prefer [`aggregate`](Self::aggregate)).
+    /// `map` and `reduce` are JavaScript functions ([`Bson::JavaScriptCode`]).
+    /// Never retried (the Retryable Reads spec excludes `mapReduce`). Inline
+    /// output is a read — read concern and read preference apply — and its
+    /// documents are returned; output to a collection is a
+    /// write on the primary with the write concern, and returns the reply's
+    /// `result` (the output collection) as its only document.
+    pub async fn map_reduce(&self, map: Bson, reduce: Bson, out: MapReduceOut, o: MapReduceOptions) -> Result<Vec<Document>> {
+        let inline = out == MapReduceOut::Inline;
+        let out = match out {
+            MapReduceOut::Inline => Bson::Document(doc! { "inline" => 1 }),
+            MapReduceOut::Collection(c) => c,
+        };
+        let mut cmd = doc! { "mapReduce" => self.name.clone(), "map" => map, "reduce" => reduce, "out" => out };
+        put(&mut cmd, "query", o.query);
+        put(&mut cmd, "sort", o.sort);
+        put(&mut cmd, "limit", o.limit);
+        put(&mut cmd, "finalize", o.finalize);
+        put(&mut cmd, "scope", o.scope);
+        put(&mut cmd, "jsMode", o.js_mode);
+        put(&mut cmd, "verbose", o.verbose);
+        put(&mut cmd, "bypassDocumentValidation", o.bypass_document_validation);
+        put(&mut cmd, "collation", o.collation);
+        put(&mut cmd, "comment", o.comment);
+        put(&mut cmd, "maxTimeMS", o.max_time.map(millis));
+        let ran = if inline {
+            self.exec(cmd, &[], self.read_selection(None), Retry::No, true, false).await?
+        } else {
+            self.exec(cmd, &[], Selection::Write, Retry::No, false, true).await?
+        };
+        if inline {
+            Ok(ran.reply.get_array("results").map(|r| r.iter().filter_map(|b| b.as_document().cloned()).collect()).unwrap_or_default())
+        } else {
+            Ok(ran.reply.get("result").map(|r| vec![doc! { "result" => r.clone() }]).unwrap_or_default())
+        }
     }
 
     /// Run an aggregation pipeline. A pipeline ending in `$out` / `$merge`

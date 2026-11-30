@@ -6,7 +6,8 @@
 use super::entities::{Entities, Entity};
 use kernway_orm_mongodb::{
     AggregateOptions, Bson, BulkWriteOptions, ChangeStreamOptions, Collection, CountOptions, DeleteOptions, DistinctOptions, Document, Error, ErrorKind,
-    EstimatedCountOptions, FindOneAndModifyOptions, FindOptions, IndexModel, InsertOptions, ReadConcern, ReadMode, ReadPreference, Session,
+    EstimatedCountOptions, FindOneAndModifyOptions, FindOptions, IndexModel, InsertOptions, MapReduceOptions, MapReduceOut, ReadConcern, ReadMode,
+    ReadPreference, Session,
     TransactionOptions, UpdateOptions, WriteConcern, WriteModel,
 };
 use std::cell::RefCell;
@@ -409,6 +410,29 @@ async fn collection_op(object: &str, name: &str, args: &Args, e: &mut Entities) 
         "estimatedDocumentCount" => {
             let o = EstimatedCountOptions { max_time: ms(args, "maxTimeMS"), comment: args.bson("comment"), raw_data: args.bool("rawData") };
             value(c.estimated_document_count_with(o).await? as i64)
+        }
+        "mapReduce" => {
+            let map = args.bson("map").ok_or_else(|| OpError::Runner("no map".into()))?;
+            let reduce = args.bson("reduce").ok_or_else(|| OpError::Runner("no reduce".into()))?;
+            let out = match args.bson("out") {
+                Some(Bson::Document(d)) if d.contains_key("inline") => MapReduceOut::Inline,
+                Some(other) => MapReduceOut::Collection(other),
+                None => return Err(OpError::Runner("no out".into())),
+            };
+            let o = MapReduceOptions {
+                query: args.opt_doc("query"),
+                sort: args.opt_doc("sort"),
+                limit: args.bson("limit").and_then(|b| b.as_i64()),
+                finalize: args.bson("finalize"),
+                scope: args.opt_doc("scope"),
+                js_mode: args.bool("jsMode"),
+                verbose: args.bool("verbose"),
+                bypass_document_validation: args.bool("bypassDocumentValidation"),
+                collation: args.opt_doc("collation"),
+                comment: args.bson("comment"),
+                max_time: ms(args, "maxTimeMS"),
+            };
+            docs(c.map_reduce(map, reduce, out, o).await?)
         }
         "distinct" => {
             let field = args.str("fieldName").ok_or_else(|| OpError::Runner("no fieldName".into()))?;

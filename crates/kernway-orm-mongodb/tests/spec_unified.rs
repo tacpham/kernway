@@ -141,3 +141,8 @@ fn unified_format_valid_pass() {
 fn unified_versioned_api() {
     suite("versioned-api", "versioned-api/tests");
 }
+
+#[test]
+fn unified_write_concern_errors() {
+    suite("write-concern-errors", "read-write-concern/tests/write-concern-errors");
+}

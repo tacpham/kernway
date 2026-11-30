@@ -298,3 +298,64 @@ fn seedlist_discovery_prose_tests() {
         unsafe { std::env::remove_var("KERNWAY_DNS_SERVER") };
     });
 }
+
+/// The SOCKS5 Support spec's prose tests: hello through a proxy requiring
+/// username:p4ssw0rd and one requiring nothing, both mapping localhost:12345
+/// to a replica set member (so reaching it proves the proxy was used), with
+/// the options in the connection string and set in code; then the same over
+/// TLS to the TLS server (mapped as localhost:12346).
+#[test]
+fn socks5_proxy_prose_tests() {
+    use common::socks5_proxy;
+    let (Some(rs), Some(tls_dir)) = (env("KERNWAY_MONGO_RS_URL"), env("KERNWAY_MONGO_TLS_DIR")) else { return };
+    let hosts = rs.trim_start_matches("mongodb://").split(['/', '?']).next().unwrap().to_string();
+    let member = hosts.split(',').next().unwrap().to_string();
+    let maps = vec![("localhost:12345".to_string(), member), ("localhost:12346".to_string(), "localhost:27101".to_string())];
+    let auth = socks5_proxy::start(Some(("username", "p4ssw0rd")), maps.clone()).port;
+    let open = socks5_proxy::start(None, maps).port;
+    block(async move {
+        let fast = "serverSelectionTimeoutMS=3000&connectTimeoutMS=3000";
+        let ca = format!("{tls_dir}/ca.pem");
+        let tls = format!("&tls=true&tlsCAFile={ca}");
+        // (connection string, expected to succeed) — the spec's table.
+        let mapped = "localhost:12345";
+        let cases: Vec<(String, bool)> = vec![
+            (format!("mongodb://{mapped}/?proxyHost=localhost&proxyPort={auth}&directConnection=true"), false),
+            (format!("mongodb://{mapped}/?proxyHost=localhost&proxyPort={open}&directConnection=true"), true),
+            (format!("mongodb://{hosts}/?proxyHost=localhost&proxyPort={auth}"), false),
+            (format!("mongodb://{hosts}/?proxyHost=localhost&proxyPort={open}"), true),
+            (format!("mongodb://{mapped}/?proxyHost=localhost&proxyPort={auth}&proxyUsername=nonexistentuser&proxyPassword=badauth&directConnection=true"), false),
+            (format!("mongodb://{mapped}/?proxyHost=localhost&proxyPort={open}&proxyUsername=nonexistentuser&proxyPassword=badauth&directConnection=true"), true),
+            (format!("mongodb://{hosts}/?proxyHost=localhost&proxyPort={open}&proxyUsername=nonexistentuser&proxyPassword=badauth"), true),
+            (format!("mongodb://{mapped}/?proxyHost=localhost&proxyPort={auth}&proxyUsername=username&proxyPassword=p4ssw0rd&directConnection=true"), true),
+            (format!("mongodb://{hosts}/?proxyHost=localhost&proxyPort={auth}&proxyUsername=username&proxyPassword=p4ssw0rd"), true),
+        ];
+        let tls_cases: Vec<(String, bool)> = vec![
+            (format!("mongodb://localhost:12346/?proxyHost=localhost&proxyPort={auth}&directConnection=true{tls}"), false),
+            (format!("mongodb://localhost:12346/?proxyHost=localhost&proxyPort={open}&directConnection=true{tls}"), true),
+            (format!("mongodb://localhost:12346/?proxyHost=localhost&proxyPort={auth}&proxyUsername=username&proxyPassword=p4ssw0rd&directConnection=true{tls}"), true),
+        ];
+        for (uri, ok) in cases.into_iter().chain(tls_cases) {
+            let uri = format!("{uri}&{fast}");
+            // As a connection string, and as options set in code.
+            let from_uri = ClientOptions::parse(&uri).unwrap_or_else(|e| panic!("valid: {uri}: {e}"));
+            let mut in_code = ClientOptions::parse(&uri.replace("proxyHost=", "x_ph=").replace("proxyPort=", "x_pp=").replace("proxyUsername=", "x_pu=").replace("proxyPassword=", "x_pw=")).unwrap();
+            in_code.proxy = from_uri.proxy.clone();
+            assert!(in_code.proxy.is_some());
+            for o in [from_uri, in_code] {
+                let c = Client::with_options(o).await.unwrap();
+                let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+                let s = seen.clone();
+                c.on_command(move |e| s.borrow_mut().push(format!("{:?}", e.context().address)));
+                let r = c.run_command("admin", doc! { "hello" => 1 }).await;
+                assert_eq!(r.is_ok(), ok, "{uri}: {r:?}");
+                if ok {
+                    // Events name the server, never the proxy.
+                    let seen = seen.borrow();
+                    assert!(!seen.is_empty() && seen.iter().all(|a| !a.contains(&format!(":{auth}")) && !a.contains(&format!(":{open}"))), "{seen:?}");
+                }
+                c.shutdown().await;
+            }
+        }
+    });
+}
