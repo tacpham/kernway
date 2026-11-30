@@ -827,6 +827,8 @@ jobs:
                    only_valid_tokens_with_the_right_role_get_in redis::login_flow_redis; do
             grep -q "^test $t " security.log
           done
+          # The RFC 7520 JOSE examples: all checked, only the known ES512 ones unsupported.
+          grep -q "^jose-vectors: TOTAL 9 JWS examples, [0-9]* checks passed, 2 unsupported, 0 failed$" security.log
 
   # SQL Server runs on Linux in Docker (Microsoft ships no macOS build, and a
   # Windows runner has no TCP-enabled instance); the client code is the same

@@ -17,7 +17,7 @@ hướng dẫn cuối trang.*
 | Refused with a clear error | Asking for it fails at once with an error that names it; nothing hangs or misbehaves. |
 | Built, not verified | The code exists, but the test setup has no server or platform to prove it against. |
 
-**87 gaps** across 15 drivers.
+**90 gaps** across 15 drivers.
 
 | Driver | Features | Gaps |
 |---|---:|---:|
@@ -34,7 +34,7 @@ hướng dẫn cuối trang.*
 | [RabbitMQ](#rabbitmq) | 38 | 8 |
 | [Redis](#redis) | 37 | — |
 | [S3-compatible object storage](#s3) | 26 | 6 |
-| [Web security](#security) | 32 | 3 |
+| [Web security](#security) | 43 | 6 |
 | [SQLite](#sqlite) | 49 | — |
 | [SSH and SFTP client](#ssh) | 51 | 10 |
 | [Valkey](#valkey) | 37 | 1 |
@@ -204,6 +204,9 @@ Report: [`docs/acceptance/security.md`](acceptance/security.md) · catalog: `acc
 | Area | Feature | Status | Why / what happens instead |
 |---|---|---|---|
 | Request smuggling | An HTTP/1.1 request without Host is refused (RFC 9112 §3.2) | Not built | accepted, as before (requests typed by hand rely on it); two Host headers are refused |
+| JOSE | ES512 (ECDSA P-521) | Not built | ring has no P-521; refused as unsupported (RFC 7520 4.3 and the second signature of 4.8) |
+| JOSE | JWE (RFC 7516): RFC 7520 §5 examples — RSA1_5, RSA-OAEP, PBES2, ECDH-ES, AES key wrap, AES-GCM key wrap, dir; A128CBC-HS256 / AES-GCM content encryption; compression | Not built | not implemented (AES key wrap and AES-CBC are not in ring) |
+| JOSE | Nested JWT (a JWS inside a JWE, RFC 7520 §6) | Not built | needs JWE |
 | Authentication | Tokens without exp never expire (no "require exp" setting) | Not built | not implemented — issue tokens with exp |
 | Authentication | Argon2 / scrypt password hashes; WebAuthn / TOTP second factors | Not built | not implemented |
 

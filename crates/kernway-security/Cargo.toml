@@ -58,7 +58,10 @@ jwt = ["dep:serde", "dep:serde_json"]
 bcrypt = ["dep:kernway-wire"]
 # RS256 verification against a JWKS — accept tokens from an external issuer
 # (Auth0/Keycloak/Google) using their published public keys. Adds ring (RSA verify).
-jwks = ["jwt", "dep:ring"]
+jwks = ["jose"]
+# JOSE signatures: JWK (RFC 7517) and JWS (RFC 7515) in every serialization,
+# HS/RS/PS/ES/EdDSA via ring, checked against RFC 7520's examples.
+jose = ["jwt", "dep:ring"]
 # Field-level encryption for secrets at rest (AES-256-GCM via ring): seal/open a
 # value under a 32-byte key so stored secrets are opaque in the database.
 aead = ["dep:ring"]

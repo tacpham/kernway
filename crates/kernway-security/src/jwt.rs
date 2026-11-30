@@ -76,6 +76,27 @@ impl std::fmt::Display for JwtError {
 
 impl std::error::Error for JwtError {}
 
+/// `aud`: a single audience or several (RFC 7519 §4.1.3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Audience {
+    /// `"aud":"api"`.
+    One(String),
+    /// `"aud":["api","web"]`.
+    Many(Vec<String>),
+}
+
+impl Audience {
+    /// Whether `aud` names this audience.
+    #[must_use]
+    pub fn contains(&self, aud: &str) -> bool {
+        match self {
+            Audience::One(a) => a == aud,
+            Audience::Many(list) => list.iter().any(|a| a == aud),
+        }
+    }
+}
+
 /// The token's claims — the RFC 7519 §4 registered claims (all optional) plus any
 /// custom claims you add. Serialises to the JWT payload.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -86,9 +107,9 @@ pub struct Claims {
     /// `iss` — the issuer.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub iss: Option<String>,
-    /// `aud` — the audience.
+    /// `aud` — the audience: one string or an array (RFC 7519 §4.1.3).
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub aud: Option<String>,
+    pub aud: Option<Audience>,
     /// `exp` — expiry, unix seconds.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub exp: Option<u64>,
@@ -124,10 +145,21 @@ impl Claims {
         self
     }
 
-    /// Set `aud`.
+    /// Set `aud` (one audience).
     #[must_use]
     pub fn audience(mut self, aud: impl Into<String>) -> Self {
-        self.aud = Some(aud.into());
+        self.aud = Some(Audience::One(aud.into()));
+        self
+    }
+
+    /// Set `aud` to several audiences (an array).
+    #[must_use]
+    pub fn audiences<I, S>(mut self, auds: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.aud = Some(Audience::Many(auds.into_iter().map(Into::into).collect()));
         self
     }
 
@@ -302,7 +334,7 @@ impl Jwt {
         let header_bytes = b64url_decode(header_b64).ok_or(JwtError::Malformed)?;
         let header: Header =
             serde_json::from_slice(&header_bytes).map_err(|_| JwtError::Malformed)?;
-        if header.alg != "HS256" {
+        if header.alg != "HS256" || header.crit.is_some() {
             return Err(JwtError::UnsupportedAlg);
         }
 
@@ -342,144 +374,104 @@ pub(crate) fn validate_claims(
         }
     }
     if let Some(expected_aud) = &validation.expected_aud {
-        if claims.aud.as_deref() != Some(expected_aud.as_str()) {
+        if !claims.aud.as_ref().is_some_and(|a| a.contains(expected_aud)) {
             return Err(JwtError::InvalidAudience);
         }
     }
     Ok(())
 }
 
-/// The JWT header, parsed only to read `alg`.
+/// The JWT header, parsed to read `alg` and refuse critical extensions.
 #[derive(Deserialize)]
 struct Header {
     alg: String,
+    /// Any `crit` is refused: this codec understands no extension (RFC 7515 §4.1.11).
+    #[serde(default)]
+    crit: Option<Value>,
 }
 
-/// RS256 verification against a JSON Web Key Set (feature = `jwks`).
+/// Verification against a JSON Web Key Set (feature = `jwks`), on the JOSE
+/// implementation ([`crate::jose`]).
 #[cfg(feature = "jwks")]
 mod jwks {
-    use ring::signature::{RsaPublicKeyComponents, RSA_PKCS1_2048_8192_SHA256};
-    use serde::Deserialize;
-
     use super::{validate_claims, Claims, JwtError, Validation};
-    use crate::token::b64url_decode;
+    use crate::jose::{Alg, JoseError, JwkSet, Jws};
 
-    /// A set of public keys from an issuer's JWKS document, for verifying RS256 tokens
-    /// they signed. Fetch the JSON from the issuer's `jwks_uri` (their public keys) and
-    /// parse it with [`from_json`](Jwks::from_json); a `JwksClient` (kernway-oauth2)
-    /// does the fetching + caching.
+    /// A set of public keys from an issuer's JWKS document, for verifying the
+    /// tokens they signed. Fetch the JSON from the issuer's `jwks_uri` (their
+    /// public keys) and parse it with [`from_json`](Jwks::from_json); a
+    /// `JwksClient` (kernway-oauth2) does the fetching + caching.
     pub struct Jwks {
-        keys: Vec<RsaKey>,
-    }
-
-    /// One RSA public key: its `kid` and the modulus/exponent bytes.
-    struct RsaKey {
-        kid: Option<String>,
-        n: Vec<u8>,
-        e: Vec<u8>,
-    }
-
-    #[derive(Deserialize)]
-    struct RawJwks {
-        keys: Vec<RawJwk>,
-    }
-
-    #[derive(Deserialize)]
-    struct RawJwk {
-        kty: String,
-        #[serde(default)]
-        kid: Option<String>,
-        n: Option<String>,
-        e: Option<String>,
-    }
-
-    #[derive(Deserialize)]
-    struct RsaHeader {
-        alg: String,
-        #[serde(default)]
-        kid: Option<String>,
+        set: JwkSet,
     }
 
     impl Jwks {
-        /// Parse a JWKS JSON document, keeping the RSA signing keys.
+        /// Parse a JWKS JSON document. Keys of a type this implementation
+        /// does not use are skipped (RFC 7517 §5).
         pub fn from_json(bytes: &[u8]) -> Result<Jwks, JwtError> {
-            let raw: RawJwks = serde_json::from_slice(bytes).map_err(|_| JwtError::Malformed)?;
-            let keys = raw
-                .keys
-                .into_iter()
-                .filter(|k| k.kty == "RSA")
-                .filter_map(|k| {
-                    Some(RsaKey {
-                        kid: k.kid,
-                        n: b64url_decode(k.n.as_deref()?)?,
-                        e: b64url_decode(k.e.as_deref()?)?,
-                    })
-                })
-                .collect();
-            Ok(Jwks { keys })
+            Ok(Jwks { set: JwkSet::from_json(bytes).map_err(|_| JwtError::Malformed)? })
         }
 
         /// Whether this set contains a key with the given `kid`.
         #[must_use]
         pub fn contains_kid(&self, kid: &str) -> bool {
-            self.keys.iter().any(|k| k.kid.as_deref() == Some(kid))
+            self.set.find(Some(kid)).is_some()
         }
 
-        fn find(&self, kid: Option<&str>) -> Option<&RsaKey> {
-            match kid {
-                Some(kid) => self.keys.iter().find(|k| k.kid.as_deref() == Some(kid)),
-                None => self.keys.first(), // no kid → the only/first key
-            }
+        /// Verify an **RS256** `token` against these keys and validate its
+        /// claims — [`verify_algs`](Jwks::verify_algs) with RS256 only.
+        pub fn verify(&self, token: &str, now: u64, validation: &Validation) -> Result<Claims, JwtError> {
+            self.verify_algs(token, now, validation, &[Alg::RS256])
         }
 
-        /// Verify an **RS256** `token` against these keys and validate its claims. The
-        /// signature is checked with the RSA public key whose `kid` matches the token
-        /// header, before any claim is trusted. `now` is unix seconds.
-        pub fn verify(
-            &self,
-            token: &str,
-            now: u64,
-            validation: &Validation,
-        ) -> Result<Claims, JwtError> {
-            let mut parts = token.split('.');
-            let (header_b64, payload_b64, signature_b64) =
-                match (parts.next(), parts.next(), parts.next(), parts.next()) {
-                    (Some(h), Some(p), Some(s), None) => (h, p, s),
-                    _ => return Err(JwtError::Malformed),
-                };
-
-            // Header → algorithm + key id. Only RS256 here.
-            let header_bytes = b64url_decode(header_b64).ok_or(JwtError::Malformed)?;
-            let header: RsaHeader =
-                serde_json::from_slice(&header_bytes).map_err(|_| JwtError::Malformed)?;
-            if header.alg != "RS256" {
-                return Err(JwtError::UnsupportedAlg);
-            }
-            let key = self
-                .find(header.kid.as_deref())
-                .ok_or(JwtError::UnknownKey)?;
-
-            // Verify the RSA signature over `header.payload` BEFORE trusting the claims.
-            let signing_input = format!("{header_b64}.{payload_b64}");
-            let signature = b64url_decode(signature_b64).ok_or(JwtError::Malformed)?;
-            let public_key = RsaPublicKeyComponents {
-                n: &key.n,
-                e: &key.e,
+        /// Verify a `token` signed with one of `allowed` (RS / PS / ES / EdDSA
+        /// …) against these keys, then validate its claims. The key is the
+        /// one the header's `kid` names; without `kid`, every key is tried.
+        /// The signature is checked before any claim is trusted. `now` is
+        /// unix seconds.
+        pub fn verify_algs(&self, token: &str, now: u64, validation: &Validation, allowed: &[Alg]) -> Result<Claims, JwtError> {
+            let jws = Jws::from_compact(token, None).map_err(jose_error)?;
+            check_header(&jws)?;
+            let candidates: Vec<_> = match jws.signatures[0].kid() {
+                Some(kid) => self.set.find(Some(&kid)).into_iter().collect(),
+                None => self.set.keys.iter().collect(),
             };
-            public_key
-                .verify(
-                    &RSA_PKCS1_2048_8192_SHA256,
-                    signing_input.as_bytes(),
-                    &signature,
-                )
-                .map_err(|_| JwtError::InvalidSignature)?;
-
-            let claims: Claims =
-                serde_json::from_slice(&b64url_decode(payload_b64).ok_or(JwtError::Malformed)?)
-                    .map_err(|_| JwtError::Malformed)?;
-            validate_claims(&claims, now, validation)?;
-            Ok(claims)
+            if candidates.is_empty() {
+                return Err(JwtError::UnknownKey);
+            }
+            let mut last = JwtError::UnknownKey;
+            for key in candidates {
+                match jws.verify(key, allowed) {
+                    Ok(_) => {
+                        let claims: Claims = serde_json::from_slice(&jws.payload).map_err(|_| JwtError::Malformed)?;
+                        validate_claims(&claims, now, validation)?;
+                        return Ok(claims);
+                    }
+                    Err(JoseError::KeyMismatch(_)) => {}
+                    Err(e) => last = jose_error(e),
+                }
+            }
+            Err(last)
         }
+    }
+
+    fn jose_error(e: JoseError) -> JwtError {
+        match e {
+            JoseError::UnsupportedAlg(_) | JoseError::AlgNotAllowed(_) | JoseError::Critical(_) => JwtError::UnsupportedAlg,
+            JoseError::InvalidSignature => JwtError::InvalidSignature,
+            JoseError::KeyMismatch(_) => JwtError::UnknownKey,
+            JoseError::Malformed(_) => JwtError::Malformed,
+        }
+    }
+
+    /// A JWT is a JWS whose payload is the claims (RFC 7519 §7.2): an
+    /// unencoded (`b64`) payload is not a JWT.
+    fn check_header(jws: &Jws) -> Result<(), JwtError> {
+        let h = jws.signatures[0].protected_header().map_err(jose_error)?;
+        if h.contains_key("b64") {
+            return Err(JwtError::UnsupportedAlg);
+        }
+        Ok(())
     }
 }
 
@@ -706,6 +698,66 @@ mod tests {
             other.verify(RS256_TOKEN, NOW, &Validation::default()),
             Err(JwtError::UnknownKey)
         );
+    }
+
+    #[test]
+    fn the_rfc_7519_example_decodes() {
+        // RFC 7519 §3.1 / RFC 7515 A.1: HS256 with the A.1 key, CRLFs in the JSON.
+        let key = crate::token::b64url_decode("AyM1SysPpbyDfgZld3umj1qzKObwVMkoqQ-EstJQLr_T-1qS0gZH75aKtMN3Yj0iPS4hcgUuTwjAzZr1Z9CAow").unwrap();
+        let token = "eyJ0eXAiOiJKV1QiLA0KICJhbGciOiJIUzI1NiJ9.eyJpc3MiOiJqb2UiLA0KICJleHAiOjEzMDA4MTkzODAsDQogImh0dHA6Ly9leGFtcGxlLmNvbS9pc19yb290Ijp0cnVlfQ.dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+        let jwt = Jwt::new(key);
+        // Expired in 2011: refused by default, readable with exp checks off.
+        assert_eq!(jwt.decode(token, NOW), Err(JwtError::Expired));
+        let claims = jwt.decode_with(token, NOW, &Validation { validate_exp: false, ..Default::default() }).unwrap();
+        assert_eq!(claims.iss.as_deref(), Some("joe"));
+        assert_eq!(claims.exp, Some(1_300_819_380));
+        assert_eq!(claims.custom.get("http://example.com/is_root"), Some(&Value::Bool(true)));
+    }
+
+    #[test]
+    fn an_audience_array_is_understood() {
+        // RFC 7519 §4.1.3: aud is a string or an array of strings.
+        let token = jwt().encode(&Claims::new().audiences(["web", "mobile"])).unwrap();
+        let payload = String::from_utf8(b64url_decode(token.split('.').nth(1).unwrap()).unwrap()).unwrap();
+        assert_eq!(payload, r#"{"aud":["web","mobile"]}"#);
+        let want = |aud: &str| Validation { expected_aud: Some(aud.into()), ..Default::default() };
+        assert!(jwt().decode_with(&token, NOW, &want("mobile")).is_ok());
+        assert_eq!(jwt().decode_with(&token, NOW, &want("desktop")), Err(JwtError::InvalidAudience));
+        let one = jwt().encode(&Claims::new().audience("web")).unwrap();
+        assert_eq!(jwt().decode(&one, NOW).unwrap().aud, Some(Audience::One("web".into())));
+    }
+
+    #[test]
+    fn a_critical_extension_is_refused() {
+        // RFC 7515 §4.1.11: an extension listed in crit that is not understood
+        // makes the JWS invalid, even with a good MAC.
+        let header = b64url_encode(br#"{"alg":"HS256","crit":["exp"],"exp":1}"#);
+        let payload = b64url_encode(br#"{"sub":"a"}"#);
+        let input = format!("{header}.{payload}");
+        let token = format!("{input}.{}", b64url_encode(&hmac_sha256(b"shared-secret", input.as_bytes())));
+        assert_eq!(jwt().decode(&token, NOW), Err(JwtError::UnsupportedAlg));
+    }
+
+    #[cfg(feature = "jwks")]
+    #[test]
+    fn a_jwks_verifies_the_algorithms_it_is_told_to() {
+        use crate::jose::{Alg, Jwk, Jws};
+        // RFC 7515 A.3's P-256 key: sign an ES256 JWT, verify through a JWKS.
+        let private = Jwk::from_json(br#"{"kty":"EC","crv":"P-256","kid":"ec-1","x":"f83OJ3D2xF1Bg8vub9tLe1gHMzV76e8Tus9uPHvRVEU","y":"x_FEzRu9m36HLN_tue659LNpXW6pCyStikYjKIWI5a0","d":"jpsQnnGQmL-YBIffH1136cspYG6-0iY7X1fCE9-E9LI"}"#).unwrap();
+        let mut jws = Jws::new(serde_json::to_vec(&Claims::new().subject("ec-user").expires_at(NOW + 60)).unwrap());
+        jws.sign(&private, Some(r#"{"alg":"ES256","kid":"ec-1","typ":"JWT"}"#), None).unwrap();
+        let token = jws.to_compact().unwrap();
+        // The RS256 issuer's set plus the EC public key (no "d").
+        let mut set: Value = serde_json::from_str(RS256_JWKS).unwrap();
+        let ec: Value = serde_json::json!({"kty":"EC","crv":"P-256","kid":"ec-1","x":"f83OJ3D2xF1Bg8vub9tLe1gHMzV76e8Tus9uPHvRVEU","y":"x_FEzRu9m36HLN_tue659LNpXW6pCyStikYjKIWI5a0"});
+        set["keys"].as_array_mut().unwrap().push(ec);
+        let jwks = Jwks::from_json(set.to_string().as_bytes()).unwrap();
+        assert!(jwks.contains_kid("ec-1") && jwks.contains_kid("test-key-1"));
+        let claims = jwks.verify_algs(&token, NOW, &Validation::default(), &[Alg::RS256, Alg::ES256]).unwrap();
+        assert_eq!(claims.sub.as_deref(), Some("ec-user"));
+        // Not allowed → refused; the RS256 token still verifies alongside.
+        assert_eq!(jwks.verify(&token, NOW, &Validation::default()), Err(JwtError::UnsupportedAlg));
+        assert!(jwks.verify_algs(RS256_TOKEN, NOW, &Validation::default(), &[Alg::RS256, Alg::ES256]).is_ok());
     }
 
     #[test]

@@ -57,8 +57,11 @@ pub use lockout::LoginGuard;
 pub mod jwt;
 #[cfg(feature = "jwks")]
 pub use jwt::Jwks;
+/// JOSE signatures: JWK, JWS (compact / JSON), HS/RS/PS/ES/EdDSA (feature = `jose`).
+#[cfg(feature = "jose")]
+pub mod jose;
 #[cfg(feature = "jwt")]
-pub use jwt::{Claims, Jwt, JwtError, Validation};
+pub use jwt::{Audience, Claims, Jwt, JwtError, Validation};
 
 /// Presence / heartbeat — who is online now, distinct from who has a session
 /// (feature = `presence`).
