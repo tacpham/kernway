@@ -142,7 +142,8 @@ cache-memory = ["cache", "dep:kernway-cache-memory"]
 
 openapi      = ["dep:kernway-openapi"]
 sse          = ["dep:kernway-sse"]
-multipart    = ["dep:kernway-multipart"]
+# multipart/form-data is built into kernway-server (a streaming `Multipart`
+# extractor); the earlier buffered kernway-multipart crate was removed.
 ```
 
 `kernleaf = [..., "security"]` is the important edge: **a template engine

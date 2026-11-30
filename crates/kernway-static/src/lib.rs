@@ -383,38 +383,12 @@ fn percent_decode(s: &str) -> Result<String, Rejected> {
     if !s.contains('%') {
         return Ok(s.to_string());
     }
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            let hi = bytes.get(i + 1).and_then(|b| hex_val(*b));
-            let lo = bytes.get(i + 2).and_then(|b| hex_val(*b));
-            match (hi, lo) {
-                (Some(h), Some(l)) => {
-                    out.push(h << 4 | l);
-                    i += 3;
-                }
-                _ => return Err(Rejected::BadEncoding),
-            }
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
+    let out = kernway_codec::percent::decode_strict(s).ok_or(Rejected::BadEncoding)?;
     // A percent sequence could decode to invalid UTF-8; reject rather than
     // lossily replace, since a mangled path should not resolve to anything.
     String::from_utf8(out).map_err(|_| Rejected::IllegalByte)
 }
 
-fn hex_val(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
-}
 
 #[cfg(test)]
 mod tests {

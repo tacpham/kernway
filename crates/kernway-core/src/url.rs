@@ -22,39 +22,9 @@ pub fn percent_encode(s: &str) -> String {
 /// [`percent_encode`] (which emits `%20` for space, so a round-trip is exact).
 #[must_use]
 pub fn percent_decode(s: &str) -> String {
-    let b = s.as_bytes();
-    let mut out = Vec::with_capacity(b.len());
-    let mut i = 0;
-    while i < b.len() {
-        match b[i] {
-            // Hex digits are read as bytes: slicing the `&str` here would panic
-            // when a multi-byte character follows the `%` (`"%€"`).
-            b'%' if i + 2 < b.len() => match (hex(b[i + 1]), hex(b[i + 2])) {
-                (Some(hi), Some(lo)) => {
-                    out.push(hi << 4 | lo);
-                    i += 3;
-                }
-                _ => {
-                    out.push(b'%');
-                    i += 1;
-                }
-            },
-            b'+' => {
-                out.push(b' ');
-                i += 1;
-            }
-            c => {
-                out.push(c);
-                i += 1;
-            }
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
+    kernway_codec::percent::decode_form(s)
 }
 
-fn hex(b: u8) -> Option<u8> {
-    (b as char).to_digit(16).map(|d| d as u8)
-}
 
 /// Read one field from an `application/x-www-form-urlencoded` body by name, percent-decoded
 /// (so `+` → space and `%XX` → its byte, via [`percent_decode`]). Returns an empty string if

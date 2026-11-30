@@ -615,7 +615,6 @@ dependencies = [
  "di-core",
  "di-macro",
  "kernway-core",
- "kernway-multipart",
  "kernway-openapi",
  "kernway-server",
  "kernway-sse",
@@ -829,6 +828,7 @@ version = "0.1.0"
 dependencies = [
  "criterion",
  "futures-core",
+ "kernway-codec",
  "thiserror",
 ]
 
@@ -870,6 +870,7 @@ version = "0.1.0"
 dependencies = [
  "criterion",
  "httparse",
+ "kernway-codec",
  "kernway-compress",
  "kernway-dns",
  "kernway-http",
@@ -913,13 +914,6 @@ dependencies = [
  "rt-core",
  "rt-net",
  "thiserror",
-]
-
-[[package]]
-name = "kernway-multipart"
-version = "0.1.0"
-dependencies = [
- "kernway-core",
 ]
 
 [[package]]
@@ -1238,6 +1232,7 @@ name = "kernway-static"
 version = "0.1.0"
 dependencies = [
  "criterion",
+ "kernway-codec",
 ]
 
 [[package]]

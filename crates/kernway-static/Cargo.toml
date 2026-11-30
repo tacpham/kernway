@@ -12,6 +12,7 @@ homepage.workspace   = true
 # it turns a request path into a safe filesystem path and names a MIME type.
 # The actual file read is async I/O, and lives in kernway-server.
 [dependencies]
+kernway-codec = { workspace = true }  # percent-decoding, shared
 
 [dev-dependencies]
 criterion = { workspace = true }

@@ -36,6 +36,26 @@ pub fn decode(s: &str) -> String {
     String::from_utf8_lossy(&decode_with(s, false)).into_owned()
 }
 
+/// Decode strictly (a request path to resolve): every `%` must start a
+/// two-hex-digit escape, else `None`; `+` stays `+`.
+#[must_use]
+pub fn decode_strict(s: &str) -> Option<Vec<u8>> {
+    let b = s.as_bytes();
+    let hex = |c: u8| (c as char).to_digit(16).map(|v| v as u8);
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' {
+            out.push(hex(*b.get(i + 1)?)? << 4 | hex(*b.get(i + 2)?)?);
+            i += 3;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    Some(out)
+}
+
 /// Decode an `application/x-www-form-urlencoded` value: also `+` → space.
 #[must_use]
 pub fn decode_form(s: &str) -> String {
@@ -55,5 +75,8 @@ mod tests {
         assert_eq!(decode("%zz%4"), "%zz%4", "not two hex digits");
         assert_eq!(decode("%E1%BA%A3nh"), "ảnh");
         assert_eq!(decode_bytes("%ff"), [0xff]);
+        assert_eq!(decode("%€"), "%€", "a multi-byte character after % is kept, never sliced");
+        assert_eq!(decode_strict("a%2Fb+c").unwrap(), b"a/b+c");
+        assert!(decode_strict("100%").is_none() && decode_strict("%zz").is_none() && decode_strict("%4").is_none());
     }
 }

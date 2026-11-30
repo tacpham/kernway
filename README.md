@@ -252,7 +252,6 @@ kernway (meta-crate — one dependency, feature-gated)
 ├── kernway-cache-memory  — InMemoryCache<K,V> for testing
 ├── kernway-openapi       — OpenAPI 3.0 spec generation
 ├── kernway-sse           — SseEvent, SseStream (W3C EventSource)
-├── kernway-multipart     — Multipart/form-data parser (RFC 7578)
 ├── rt-core               — Reactor, Executor, Task, Waker, timers (mio underneath)
 └── rt-net                — AsyncTcpStream, SO_REUSEPORT shards
 ```

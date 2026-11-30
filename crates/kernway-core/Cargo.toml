@@ -10,6 +10,7 @@ homepage.workspace   = true
 rust-version.workspace = true
 
 [dependencies]
+kernway-codec = { workspace = true }  # percent-decoding, shared
 futures-core = { workspace = true }
 thiserror    = { workspace = true }
 

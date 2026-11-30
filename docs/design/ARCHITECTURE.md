@@ -131,8 +131,7 @@ These compile with only external crates (`thiserror`/`syn`/`serde`…) and pull 
 ```
 kernway-core ──┬── kernway-http ── kernway-server ──┐ (server also needs di-core + rt-net)
                ├── kernway-web                       │
-               ├── kernway-sse                       │
-               └── kernway-multipart                 │
+               └── kernway-sse                       │
                                                      │
 di-core ─────────────────────────────────────────────┘
 

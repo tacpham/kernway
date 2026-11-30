@@ -6,6 +6,7 @@ edition.workspace    = true
 license.workspace    = true
 
 [dependencies]
+kernway-codec = { workspace = true }  # percent-decoding, shared
 # The Kernway async socket + timer — same runtime as the server, no tokio. rt-core's
 # `timeout` bounds connect/read so a hung server can't hang the request forever.
 rt-net  = { workspace = true }
