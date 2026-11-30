@@ -90,14 +90,18 @@ fn autobahn_fuzzingclient() {
 
     // `KERNWAY_AUTOBAHN_CASES`: comma-separated case ids or patterns (`12.2.*`) to run only those.
     let only = std::env::var("KERNWAY_AUTOBAHN_CASES").ok();
-    // The full suite runs as three wstest processes — sections 1–11, 12 and 13
-    // — each case exactly as in one run: wstest (pypy) keeps every case's
-    // traffic until the end, and one process for all 517 cases reached the
-    // runner's memory limit on CI (OOM-killed, exit 137) while the server
-    // stayed under 10 MB.
+    // The full suite runs as several wstest processes — sections 1–11, then
+    // each subsection of the compression sections 12 and 13 on its own — each
+    // case exactly as in one run: wstest (pypy) keeps every case's traffic
+    // until the end, and one process for all of section 12 still reached the
+    // runner's memory limit on CI (15 GB, OOM-killed with exit 137, in 12.3)
+    // while the server stayed under 10 MB.
     let groups: Vec<Vec<String>> = match &only {
         Some(c) => vec![c.split(',').map(str::to_string).collect()],
-        None => vec![(1..=11).map(|n| format!("{n}.*")).collect(), vec!["12.*".into()], vec!["13.*".into()]],
+        None => std::iter::once((1..=11).map(|n| format!("{n}.*")).collect())
+            .chain((1..=5).map(|n| vec![format!("12.{n}.*")]))
+            .chain((1..=7).map(|n| vec![format!("13.{n}.*")]))
+            .collect(),
     };
     let mut status = Ok(());
     let mut cases = serde_json::Map::new();
