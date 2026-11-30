@@ -13,7 +13,7 @@
 //! ES512 (P-521) is not in *ring*: it is refused as unsupported, never
 //! verified loosely. `none` is not an algorithm here at all.
 //!
-//! A verifier names the algorithms it accepts ([`Jws::verify`]); a signature
+//! A verifier names the algorithms it accepts ([`Jws::verify`](crate::jose::Jws::verify)); a signature
 //! whose header names any other is refused before the key is touched, and
 //! the key must fit the algorithm (an RSA public key is never used as an
 //! HMAC secret). Checked against RFC 7520 ("Examples of Protecting Content
