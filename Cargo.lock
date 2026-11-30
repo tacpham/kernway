@@ -1197,6 +1197,7 @@ dependencies = [
  "kernway-core",
  "kernway-http",
  "kernway-log",
+ "kernway-metrics",
  "kernway-security",
  "kernway-static",
  "kernway-validation",
@@ -1233,14 +1234,6 @@ version = "0.1.0"
 dependencies = [
  "criterion",
  "kernway-codec",
-]
-
-[[package]]
-name = "kernway-tcp"
-version = "0.1.0"
-dependencies = [
- "rt-core",
- "rt-net",
 ]
 
 [[package]]

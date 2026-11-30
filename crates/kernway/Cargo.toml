@@ -51,6 +51,9 @@ jwt = ["security", "kernway-security/jwt", "kernway-server/jwt"]
 ## Dynamic response compression middleware (gzip/deflate/br, selective by
 ## content-type + size + Accept-Encoding).
 compression = ["kernway-server/compression"]
+## Prometheus metrics: `.metrics("/metrics")` serves the registry and records
+## every request (count by status class, latency histogram).
+metrics = ["kernway-server/metrics"]
 
 [dev-dependencies]
 serde      = { workspace = true }

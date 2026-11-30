@@ -48,7 +48,6 @@ members = [
     "crates/kernway-wire",
     "crates/kernway-udp",
     "crates/kernway-dns",
-    "crates/kernway-tcp",
     "crates/kernway-oauth2",
     "crates/kernway-metrics",
     "crates/kernway",
@@ -180,7 +179,6 @@ kernway-tls          = { path = "crates/kernway-tls" }
 kernway-wire         = { path = "crates/kernway-wire" }
 kernway-udp          = { path = "crates/kernway-udp" }
 kernway-dns          = { path = "crates/kernway-dns" }
-kernway-tcp          = { path = "crates/kernway-tcp" }
 kernway-oauth2       = { path = "crates/kernway-oauth2" }
 kernway-metrics      = { path = "crates/kernway-metrics" }
 rt-core              = { path = "crates/rt-core" }

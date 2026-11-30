@@ -684,3 +684,30 @@ fn a_bad_address_is_reported_instead_of_panicking() {
         .unwrap_err();
     assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
 }
+
+/// `.metrics(path)`: requests are counted by status class and timed, and the
+/// path serves them (with the process metrics) in the Prometheus text format.
+#[cfg(feature = "metrics")]
+#[test]
+fn metrics_counts_requests_and_serves_them() {
+    let app = KernwayApp::builder()
+        .metrics("/metrics")
+        .get("/ok", |_req: Request, _s: &RequestScope| async { Response::new(StatusCode::OK) })
+        .build();
+    let run = |path: &str| block_on(handle(get(path), &app.router, &app.context, &app.middlewares));
+    let count = |text: &str, class: &str| -> u64 {
+        let key = format!("http_requests_total{{class=\"{class}\"}} ");
+        text.lines().find_map(|l| l.strip_prefix(key.as_str())).map_or(0, |v| v.trim().parse().unwrap())
+    };
+    let before = String::from_utf8(run("/metrics").body_bytes().to_vec()).unwrap();
+    assert_eq!(run("/ok").status, StatusCode::OK);
+    assert_eq!(run("/ok").status, StatusCode::OK);
+    assert_eq!(run("/missing").status.0, 404);
+    let resp = run("/metrics");
+    assert!(resp.headers.get("content-type").unwrap().starts_with("text/plain"));
+    let text = String::from_utf8(resp.body_bytes().to_vec()).unwrap();
+    // The global registry is process-wide: compare against the scrape before.
+    assert!(count(&text, "2xx") >= count(&before, "2xx") + 2, "{text}");
+    assert!(count(&text, "4xx") > count(&before, "4xx"), "{text}");
+    assert!(text.contains("# TYPE http_request_duration_seconds histogram"), "{text}");
+}

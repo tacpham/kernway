@@ -16,6 +16,7 @@ kernway-log      = { workspace = true }   # access logs + startup warnings
 kernway-config   = { workspace = true }   # auto-load config, bind + logging from it
 kernway-security = { workspace = true }   # SecurityContext for #[require_role]
 kernway-compress = { workspace = true, optional = true } # dynamic response compression (feature)
+kernway-metrics  = { workspace = true, optional = true } # Prometheus /metrics + request metrics (feature)
 rt-net         = { workspace = true }
 rt-core        = { workspace = true }
 di-core        = { workspace = true }
@@ -34,6 +35,9 @@ redis = ["kernway-security/redis"]
 jwt = ["kernway-security/jwt"]
 # The Compression middleware — dynamically compress compressible responses.
 compression = ["dep:kernway-compress"]
+# `AppBuilder::metrics(path)`: the Prometheus registry served at a path, plus
+# per-request counts (by status class) and a latency histogram.
+metrics = ["dep:kernway-metrics"]
 
 [dev-dependencies]
 criterion = { workspace = true }

@@ -49,6 +49,10 @@ pub mod backends;
 /// Dynamic response compression middleware (feature = `compression`).
 #[cfg(feature = "compression")]
 pub mod compression;
+
+/// Prometheus metrics: `AppBuilder::metrics(path)` (feature = `metrics`).
+#[cfg(feature = "metrics")]
+pub mod metrics;
 /// CORS — cross-origin resource sharing middleware (Spring's `cors()`).
 pub mod cors;
 /// Cross-origin isolation (COOP/COEP/CORP) for `SharedArrayBuffer` / threaded wasm.

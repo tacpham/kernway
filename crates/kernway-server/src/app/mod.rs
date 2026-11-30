@@ -289,6 +289,16 @@ impl AppBuilder {
         self
     }
 
+    /// Serve Prometheus metrics at `path` (feature `metrics`), and record
+    /// every request: `http_requests_total{class}` and
+    /// `http_request_duration_seconds`, plus the process metrics. Anything
+    /// the app registers in [`kernway_metrics::global`] is exported with them.
+    #[cfg(feature = "metrics")]
+    pub fn metrics(self, path: &str) -> Self {
+        self.layer(crate::metrics::RequestMetrics::global())
+            .get(path, |_req: Request, _scope: &RequestScope| async { crate::metrics::scrape() })
+    }
+
     /// Serve static files from `root` for any GET the router does not handle.
     ///
     /// A request is tried against the router first, so a dynamic route always
