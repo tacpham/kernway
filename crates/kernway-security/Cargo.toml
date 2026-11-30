@@ -41,6 +41,9 @@ serde_json = { workspace = true, optional = true }
 # crypto behind rustls (already in the tree via the HTTP client) — never hand-roll RSA.
 ring = { version = "0.17", optional = true }
 
+# Raw DEFLATE for JWE `zip: DEF` (feature = "jwe").
+flate2 = { workspace = true, optional = true }
+
 [features]
 # Presence / heartbeat — who is online now (KEP-0004 sibling). Off by default:
 # an app that does not need it compiles none of it.
@@ -64,6 +67,11 @@ jwks = ["jose"]
 # JOSE signatures: JWK (RFC 7517) and JWS (RFC 7515) in every serialization,
 # HS/RS/PS/ES/EdDSA via ring, checked against RFC 7520's examples.
 jose = ["jwt", "dep:ring"]
+# JOSE encryption: JWE (RFC 7516) with dir / AES key wrap / AES-GCM key wrap /
+# PBES2 and AES-CBC-HMAC / AES-GCM content, checked against RFC 7520 §5.
+# AES-CBC and the key wrap come from kernway-codec (the aes crate); `zip: DEF`
+# from flate2.
+jwe = ["jose", "kernway-codec/aes", "dep:flate2"]
 # Field-level encryption for secrets at rest (AES-256-GCM via ring): seal/open a
 # value under a 32-byte key so stored secrets are opaque in the database.
 aead = ["dep:ring"]

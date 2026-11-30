@@ -17,12 +17,11 @@ kernway-wire     = { workspace = true }
 kernway-tls      = { workspace = true }
 # The shared SQL ORM layer: CRUD engine, query builder, repositories, transactions.
 kernway-orm-sql  = { workspace = true }
-# Auth crypto (O5LOGON): PBKDF2-HMAC-SHA512 and SHA-1/512 from kernway-codec
-# (ring), randomness from ring (already in the tree via rustls), AES for the
-# zero-IV CBC Oracle uses, MD5 for the 11g key combine.
-kernway-codec = { workspace = true, features = ["digest"] }
+# Auth crypto (O5LOGON): PBKDF2-HMAC-SHA512, SHA-1/512 and the zero-IV AES-CBC
+# Oracle uses from kernway-codec, randomness from ring (already in the tree via
+# rustls), MD5 for the 11g key combine.
+kernway-codec = { workspace = true, features = ["digest", "aes"] }
 ring  = "0.17"
-aes   = "0.8"
 md-5  = "0.11"
 
 [dev-dependencies]

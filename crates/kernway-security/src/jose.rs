@@ -25,6 +25,11 @@ use serde_json::{Map, Value};
 
 use crate::token::b64url_encode;
 
+/// JWE: encryption with AES key wrap / AES-GCM key wrap / PBES2 / dir and
+/// AES-CBC-HMAC / AES-GCM content encryption (feature = `jwe`).
+#[cfg(feature = "jwe")]
+pub mod jwe;
+
 /// Why a JWK or JWS was refused.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum JoseError {
@@ -41,6 +46,9 @@ pub enum JoseError {
     Critical(String),
     /// The signature does not verify.
     InvalidSignature,
+    /// A JWE did not decrypt: wrong key, or altered key, header, IV,
+    /// ciphertext or tag — deliberately not told apart.
+    DecryptionFailed,
 }
 
 impl std::fmt::Display for JoseError {
@@ -52,6 +60,7 @@ impl std::fmt::Display for JoseError {
             JoseError::KeyMismatch(m) => write!(f, "key does not fit: {m}"),
             JoseError::Critical(m) => write!(f, "critical header: {m}"),
             JoseError::InvalidSignature => f.write_str("invalid signature"),
+            JoseError::DecryptionFailed => f.write_str("decryption failed"),
         }
     }
 }
@@ -201,6 +210,14 @@ impl Jwk {
             other => return Err(JoseError::KeyMismatch(format!("key type {other}"))),
         };
         Ok(Jwk { kid: field(o, "kid")?.map(String::from), alg: field(o, "alg")?.map(String::from), use_: field(o, "use")?.map(String::from), key })
+    }
+
+    /// The secret of an `oct` key.
+    pub(crate) fn oct_secret(&self) -> Option<&[u8]> {
+        match &self.key {
+            Key::Oct(k) => Some(k),
+            _ => None,
+        }
     }
 
     /// An HMAC secret.

@@ -460,7 +460,8 @@ mod jwks {
             JoseError::UnsupportedAlg(_) | JoseError::AlgNotAllowed(_) | JoseError::Critical(_) => JwtError::UnsupportedAlg,
             JoseError::InvalidSignature => JwtError::InvalidSignature,
             JoseError::KeyMismatch(_) => JwtError::UnknownKey,
-            JoseError::Malformed(_) => JwtError::Malformed,
+            // A JWT is signed, never decrypted here.
+            JoseError::Malformed(_) | JoseError::DecryptionFailed => JwtError::Malformed,
         }
     }
 

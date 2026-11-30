@@ -50,9 +50,10 @@ A dependency is acceptable only if **all four** hold:
 | `syn`/`quote` | macro crates | ✅ compile-time | Rust parsing. Reimplementing this would be a project, not a crate. |
 | `serde` | edge crates only | ✅ edge | The de facto serialization contract. **Never** in a `*-core` spec crate. |
 | `ring`, `rustls`, `webpki-roots` | `kernway-tls`, `kernway-codec`, `kernway-security` (JOSE), drivers | ✅ edge | Cryptography. Test 2 holds absolutely: a primitive that is subtly wrong is a vulnerability, not a bug. **Every** digest, HMAC and PBKDF2 goes through `kernway-codec`'s `digest` module, on *ring* — the one implementation in the workspace, never hand-rolled; asymmetric crypto (RSA, ECDSA, Ed25519, TLS) is *ring* / rustls directly. Two recorded exceptions, both in `kernway-orm-mysql` because *ring* lacks them: RSA-OAEP **encryption** (`caching_sha2_password` without TLS; public-key only, nothing secret computed) and MariaDB's non-RFC-8032 Ed25519 (a password of any length as the seed) — each held to published vectors. |
-| `md-5`, `aes` | `kernway-orm-postgres` / `-mongodb` / `-oracle` / `-sql` | ✅ edge | Legacy authentication the servers still speak (MD5 password hashing; Oracle O5LOGON's AES-CBC), which *ring* does not offer. |
+| `md-5` | `kernway-orm-postgres` / `-mongodb` / `-oracle` / `-sql` (and `-mysql`'s tests) | ✅ edge | Legacy authentication the servers still speak (MD5 password hashing, Oracle 11g's key combine), which *ring* does not offer. |
+| `aes` | `kernway-codec` (feature `aes`) | ✅ edge | The AES block cipher under the modes *ring* lacks — CBC with PKCS #7 and the RFC 3394 key wrap — written once in `kernway-codec::aes` (held to FIPS 197, SP 800-38A and RFC 3394 vectors) for Oracle O5LOGON and JWE (`A*KW`, `PBES2-*`, `A*CBC-HS*`). AES-GCM stays *ring*'s. |
 | `getrandom` | `kernway-security` | ✅ edge | The OS random source (tests 1–3). |
-| `flate2`, `brotli` | `kernway-compress`, `kernway-ws`, drivers | ✅ edge | Compression formats; their encoders are large, tuned projects (test 2). |
+| `flate2`, `brotli` | `kernway-compress`, `kernway-ws`, `kernway-security` (JWE `zip`), drivers | ✅ edge | Compression formats; their encoders are large, tuned projects (test 2). |
 | `socket2` | `kernway-udp` (Windows) | ✅ edge | Socket options and the WSAEMSGSIZE truncation std does not expose. |
 | `serde_json`, `yaml-rust2` | edge crates, `kernway-config` | ✅ edge | Config / interchange formats at load time. |
 

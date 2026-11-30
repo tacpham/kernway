@@ -8,13 +8,17 @@
 //! - [`percent`] — URL percent-decoding (paths and form bodies);
 //! - [`digest`] (feature `digest`) — SHA-1 / SHA-256 / SHA-384 / SHA-512,
 //!   HMAC, PBKDF2 and constant-time comparison, all on *ring*: the one
-//!   implementation in the workspace, never hand-rolled.
+//!   implementation in the workspace, never hand-rolled;
+//! - [`aes`] (feature `aes`) — the AES block modes *ring* lacks: CBC with
+//!   PKCS #7 padding and the RFC 3394 key wrap.
 //!
 //! A leaf crate: no runtime, no sockets — a crate that only needs to encode
 //! or hash takes this, not `kernway-wire`.
 
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "aes")]
+pub mod aes;
 pub mod base64;
 #[cfg(feature = "digest")]
 pub mod digest;

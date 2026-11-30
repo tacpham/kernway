@@ -9,10 +9,13 @@ license.workspace  = true
 # The one implementation of SHA-1/2, HMAC and PBKDF2 in the workspace: ring,
 # audited and already in the tree via rustls. Never hand-rolled.
 ring = { version = "0.17", optional = true }
+# The AES block cipher, for the modes ring lacks (CBC, RFC 3394 Key Wrap).
+aes = { version = "0.8", optional = true }
 
 [features]
 default = []
 digest  = ["dep:ring"]
+aes     = ["dep:aes"]
 
 [lints]
 workspace = true

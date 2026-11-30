@@ -4,7 +4,7 @@
 //! all-zero IV and no padding removal on decrypt, PKCS#7-style padding that
 //! always adds at least one byte on encrypt, PBKDF2-HMAC-SHA512 and SHA-1/512.
 
-use aes::cipher::{BlockDecrypt, BlockEncrypt, KeyInit};
+use kernway_codec::aes::{self, Aes};
 use kernway_codec::digest::Alg;
 
 /// 11g verifier types.
@@ -29,56 +29,13 @@ pub(crate) fn hex_decode(s: &str) -> Result<Vec<u8>, String> {
         .collect()
 }
 
-enum Aes {
-    A128(aes::Aes128),
-    A192(aes::Aes192),
-    A256(aes::Aes256),
-}
-
-impl Aes {
-    fn new(key: &[u8]) -> Result<Self, String> {
-        Ok(match key.len() {
-            16 => Aes::A128(aes::Aes128::new_from_slice(key).map_err(|e| e.to_string())?),
-            24 => Aes::A192(aes::Aes192::new_from_slice(key).map_err(|e| e.to_string())?),
-            32 => Aes::A256(aes::Aes256::new_from_slice(key).map_err(|e| e.to_string())?),
-            n => return Err(format!("unsupported AES key length {n}")),
-        })
-    }
-    fn encrypt(&self, block: &mut [u8; 16]) {
-        let b = aes::Block::from_mut_slice(block);
-        match self {
-            Aes::A128(c) => c.encrypt_block(b),
-            Aes::A192(c) => c.encrypt_block(b),
-            Aes::A256(c) => c.encrypt_block(b),
-        }
-    }
-    fn decrypt(&self, block: &mut [u8; 16]) {
-        let b = aes::Block::from_mut_slice(block);
-        match self {
-            Aes::A128(c) => c.decrypt_block(b),
-            Aes::A192(c) => c.decrypt_block(b),
-            Aes::A256(c) => c.decrypt_block(b),
-        }
-    }
+fn aes(key: &[u8]) -> Result<Aes, String> {
+    Aes::new(key).ok_or_else(|| format!("unsupported AES key length {}", key.len()))
 }
 
 /// AES-CBC encrypt with a zero IV, padding `n = 16 - len % 16` bytes of value `n`.
 pub(crate) fn encrypt_cbc(key: &[u8], plain: &[u8]) -> Result<Vec<u8>, String> {
-    let aes = Aes::new(key)?;
-    let pad = 16 - plain.len() % 16;
-    let mut data = plain.to_vec();
-    data.extend(std::iter::repeat_n(pad as u8, pad));
-    let mut prev = [0u8; 16];
-    for chunk in data.chunks_mut(16) {
-        let mut block = [0u8; 16];
-        for i in 0..16 {
-            block[i] = chunk[i] ^ prev[i];
-        }
-        aes.encrypt(&mut block);
-        chunk.copy_from_slice(&block);
-        prev = block;
-    }
-    Ok(data)
+    Ok(aes::cbc_encrypt(&aes(key)?, &[0; 16], plain))
 }
 
 /// AES-CBC decrypt with a zero IV; padding is left in place.
@@ -86,20 +43,8 @@ pub(crate) fn decrypt_cbc(key: &[u8], cipher: &[u8]) -> Result<Vec<u8>, String> 
     if !cipher.len().is_multiple_of(16) {
         return Err("ciphertext is not a whole number of blocks".into());
     }
-    let aes = Aes::new(key)?;
-    let mut out = Vec::with_capacity(cipher.len());
-    let mut prev = [0u8; 16];
-    for chunk in cipher.chunks(16) {
-        let mut block = [0u8; 16];
-        block.copy_from_slice(chunk);
-        let saved = block;
-        aes.decrypt(&mut block);
-        for i in 0..16 {
-            block[i] ^= prev[i];
-        }
-        out.extend_from_slice(&block);
-        prev = saved;
-    }
+    let mut out = cipher.to_vec();
+    aes::cbc_decrypt_blocks(&aes(key)?, &[0; 16], &mut out);
     Ok(out)
 }
 

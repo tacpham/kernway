@@ -803,6 +803,7 @@ dependencies = [
 name = "kernway-codec"
 version = "0.1.0"
 dependencies = [
+ "aes",
  "ring",
 ]
 
@@ -1054,7 +1055,6 @@ dependencies = [
 name = "kernway-orm-oracle"
 version = "0.1.0"
 dependencies = [
- "aes",
  "kernway-codec",
  "kernway-orm-core",
  "kernway-orm-macro",
@@ -1173,6 +1173,7 @@ name = "kernway-security"
 version = "0.1.0"
 dependencies = [
  "criterion",
+ "flate2",
  "getrandom",
  "kernway-codec",
  "kernway-core",
