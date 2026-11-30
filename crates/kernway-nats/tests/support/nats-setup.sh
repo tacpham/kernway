@@ -144,14 +144,20 @@ for i in 0 1 2; do
 done
 # Healthy nodes are not yet a full meta group: wait until every node sees
 # a leader and all three peers (R3 streams need them — "no suitable peers").
+# Up to 120 s per node: a slow Windows runner once took longer than 60 s.
 for i in 0 1 2; do
   ok=""
-  for _ in $(seq 1 120); do
+  for _ in $(seq 1 240); do
     j="$(curl -fs "http://127.0.0.1:$((8230 + i))/jsz" 2>/dev/null || true)"
     if printf '%s' "$j" | grep -q '"cluster_size": *3' && printf '%s' "$j" | grep -Eq '"leader": *"kw-n[0-2]"'; then ok=1; break; fi
     sleep 0.5
   done
-  [ -n "$ok" ] || { echo "cluster node $i: no JetStream meta leader with 3 peers; logs in $DIR" >&2; exit 1; }
+  if [ -z "$ok" ]; then
+    echo "cluster node $i: no JetStream meta leader with 3 peers; logs in $DIR" >&2
+    printf '%s\n' "$j" | head -c 2000 >&2
+    for c in cluster0 cluster1 cluster2; do echo "--- $c.log (tail)" >&2; tail -n 30 "$DIR/$c.log" >&2 || true; done
+    exit 1
+  fi
 done
 
 echo "KERNWAY_NATS_URL=nats://127.0.0.1:4222"

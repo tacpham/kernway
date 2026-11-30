@@ -48,9 +48,17 @@ fn a_truncated_udp_answer_falls_back_to_tcp() {
     let out = ex
         .block_on(async {
             // UDP + TCP on the same loopback port (independent protocol spaces).
-            let udp = AsyncUdpSocket::bind("127.0.0.1:0".parse().unwrap()).unwrap();
-            let port = udp.local_addr().unwrap().port();
-            let mut tcp = AsyncTcpListener::bind(format!("127.0.0.1:{port}").parse().unwrap()).unwrap();
+            // The port the OS picks for UDP can still be unusable for TCP — in
+            // use, or inside a range Windows reserves for TCP (Hyper-V / WinNAT:
+            // WSAEACCES, 10013) — so pick again until both bind.
+            let (udp, port, mut tcp) = (0..50)
+                .find_map(|_| {
+                    let udp = AsyncUdpSocket::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+                    let port = udp.local_addr().unwrap().port();
+                    let tcp = AsyncTcpListener::bind(format!("127.0.0.1:{port}").parse().unwrap()).ok()?;
+                    Some((udp, port, tcp))
+                })
+                .expect("a loopback port free for both UDP and TCP");
 
             // UDP: always answer TC=1, no records — forces the fallback.
             rt_core::spawn(async move {
