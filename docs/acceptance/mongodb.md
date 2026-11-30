@@ -5,20 +5,20 @@
 
 | | |
 |---|---|
-| generated | 2026-11-30 11:11 UTC |
+| generated | 2026-11-30 13:16 UTC |
 | server | MongoDB 8.0.38 |
 | image | mongo:8.0 |
 | container | kernway-mongo |
-| driver commit | 5d0e4ad on feat/mongodb-mapreduce-socks5 (uncommitted changes) |
+| driver commit | 07a2426 on feat/mongodb-mapreduce-socks5 |
 | rustc | rustc 1.100.0 (0ef1bc386 2026-11-09) |
-| command | `cargo test -p kernway-orm-mongodb  --lib --tests -- --test-threads=1 --nocapture  --skip unix_domain_socket; unix_domain_socket inside kernway-mongo; CI run 46399970223 (Linux / macOS / Windows)` |
+| command | `cargo test -p kernway-orm-mongodb  --lib --tests -- --test-threads=1 --nocapture  --skip unix_domain_socket; unix_domain_socket inside kernway-mongo; CI run 46411650686 (Linux / macOS / Windows)` |
 
-## Verdict: implemented features **FAILED** · completeness **56/70** — NOT complete
+## Verdict: implemented features **PASSED** · completeness **57/70** — NOT complete
 
 - *Implemented features* passes only if every test ran and passed (no skips) in this run.
 - *Completeness* counts 🚧 gaps (listed below) against the full feature catalog.
-- Features verified: **56 / 70** (13 not implemented yet, 1 failing; 1 not applicable to MongoDB).
-- Tests run: 175 — 174 passed, 1 failed, 0 skipped (a skip is a failure here: the environment was incomplete), 0 ignored.
+- Features verified: **57 / 70** (13 not implemented yet, 0 failing; 1 not applicable to MongoDB).
+- Tests run: 175 — 175 passed, 0 failed, 0 skipped (a skip is a failure here: the environment was incomplete), 0 ignored.
 - A feature is ✅ only when every test listed as its evidence ran and passed in this run.
 
 ## BSON
@@ -58,7 +58,7 @@
 
 | Feature | Status | Evidence / note |
 |---|---|---|
-| SOCKS5 proxy (proxyHost / proxyPort / proxyUsername / proxyPassword, RFC 1928 / 1929 via the shared kernway-wire client): the URI options spec's proxy tests and the SOCKS5 Support prose table — no-auth and auth proxies, bad credentials refused, a mapped address reachable only through the proxy, options in the URI or set in code, over TLS too, events naming the server not the proxy | ❌ FAIL | `socks5_proxy_prose_tests`<br>`uo_proxy`<br>`socks5::tests::connects_with_and_without_authentication` **NOT RUN** |
+| SOCKS5 proxy (proxyHost / proxyPort / proxyUsername / proxyPassword, RFC 1928 / 1929 via the shared kernway-wire client): the URI options spec's proxy tests and the SOCKS5 Support prose table — no-auth and auth proxies, bad credentials refused, a mapped address reachable only through the proxy, options in the URI or set in code, over TLS too, events naming the server not the proxy | ✅ PASS | `socks5_proxy_prose_tests`<br>`uo_proxy` |
 
 ## Specifications
 
@@ -166,14 +166,6 @@
 |---|---|---|
 | Fully async on kernway's reactor: DNS, files and the Windows resolver lookup on the blocking pool; no blocking call on a shard (source scan) | ✅ PASS | `no_blocking_call_runs_on_the_reactor`<br>`host_names_resolve_off_the_reactor` |
 | Linux, macOS and Windows (CI on each, against real servers) | ✅ PASS | `ci::mongodb_ubuntu_latest`<br>`ci::mongodb_macos_latest`<br>`ci::mongodb_windows_latest` |
-
-## Tests that did not pass
-
-### `ci::nats_ubuntu_latest` — FAIL
-
-```
-(no output)
-```
 
 ## All tests in this run
 
@@ -311,47 +303,47 @@
 | `uo_srv` | PASS | yes |
 | `uo_tls` | PASS | yes |
 | `unix_domain_socket` | PASS | yes |
-| `ci::drivers_windows_latest` | PASS | no |
+| `ci::nats_ubuntu_latest` | PASS | no |
+| `ci::s3_windows_latest` | PASS | no |
+| `ci::rabbitmq_ubuntu_latest` | PASS | no |
+| `ci::oracle_live_ubuntu_latest` | PASS | no |
+| `ci::security_ubuntu_latest` | PASS | no |
+| `ci::nats_macos_latest` | PASS | no |
+| `ci::postgres_macos_latest` | PASS | no |
+| `ci::drivers_macos_latest` | PASS | no |
+| `ci::drivers_ubuntu_latest` | PASS | no |
+| `ci::s3_ubuntu_latest` | PASS | no |
+| `ci::mariadb_ubuntu_latest` | PASS | no |
+| `ci::kafka_windows_latest` | PASS | no |
+| `ci::kafka_macos_latest` | PASS | no |
+| `ci::redis_macos_latest` | PASS | no |
+| `ci::rabbitmq_windows_latest` | PASS | no |
+| `ci::rabbitmq_macos_latest` | PASS | no |
+| `ci::postgres_windows_latest` | PASS | no |
+| `ci::redis_ubuntu_latest` | PASS | no |
+| `ci::kafka_ubuntu_latest` | PASS | no |
 | `ci::mongodb_macos_latest` | PASS | yes |
-| `ci::ws_macos_latest` | PASS | no |
+| `ci::mongodb_windows_latest` | PASS | yes |
+| `ci::redis_windows_latest` | PASS | no |
+| `ci::postgres_ubuntu_latest` | PASS | no |
+| `ci::valkey_ubuntu_latest` | PASS | no |
 | `ci::mongodb_ubuntu_latest` | PASS | yes |
 | `ci::nats_windows_latest` | PASS | no |
-| `ci::nats_macos_latest` | PASS | no |
-| `ci::mongodb_windows_latest` | PASS | yes |
-| `ci::drivers_ubuntu_latest` | PASS | no |
-| `ci::nats_ubuntu_latest` | FAIL | no |
-| `ci::ws_ubuntu_latest` | PASS | no |
-| `ci::kafka_macos_latest` | PASS | no |
-| `ci::redis_ubuntu_latest` | PASS | no |
-| `ci::drivers_macos_latest` | PASS | no |
-| `ci::mssql_live_ubuntu_latest` | PASS | no |
-| `ci::oracle_live_ubuntu_latest` | PASS | no |
-| `ci::redis_macos_latest` | PASS | no |
-| `ci::redis_windows_latest` | PASS | no |
-| `ci::security_windows_latest` | PASS | no |
-| `ci::rabbitmq_macos_latest` | PASS | no |
-| `ci::mariadb_ubuntu_latest` | PASS | no |
-| `ci::valkey_ubuntu_latest` | PASS | no |
-| `ci::s3_macos_latest` | PASS | no |
-| `ci::http_client_ubuntu_latest` | PASS | no |
-| `ci::kafka_ubuntu_latest` | PASS | no |
-| `ci::s3_ubuntu_latest` | PASS | no |
-| `ci::security_ubuntu_latest` | PASS | no |
-| `ci::postgres_windows_latest` | PASS | no |
-| `ci::ws_windows_latest` | PASS | no |
-| `ci::postgres_macos_latest` | PASS | no |
-| `ci::http_client_windows_latest` | PASS | no |
-| `ci::s3_windows_latest` | PASS | no |
-| `ci::kafka_windows_latest` | PASS | no |
-| `ci::rabbitmq_windows_latest` | PASS | no |
-| `ci::http_client_macos_latest` | PASS | no |
 | `ci::meilisearch_macos_latest` | PASS | no |
 | `ci::meilisearch_windows_latest` | PASS | no |
-| `ci::meilisearch_ubuntu_latest` | PASS | no |
-| `ci::postgres_ubuntu_latest` | PASS | no |
-| `ci::security_macos_latest` | PASS | no |
+| `ci::mssql_live_ubuntu_latest` | PASS | no |
+| `ci::drivers_windows_latest` | PASS | no |
+| `ci::ws_windows_latest` | PASS | no |
+| `ci::http_client_ubuntu_latest` | PASS | no |
 | `ci::ssh_macos_latest` | PASS | no |
 | `ci::ssh_windows_latest` | PASS | no |
-| `ci::rabbitmq_ubuntu_latest` | PASS | no |
+| `ci::s3_macos_latest` | PASS | no |
+| `ci::ws_ubuntu_latest` | PASS | no |
+| `ci::ws_macos_latest` | PASS | no |
+| `ci::security_macos_latest` | PASS | no |
 | `ci::ssh_ubuntu_latest` | PASS | no |
+| `ci::http_client_windows_latest` | PASS | no |
+| `ci::http_client_macos_latest` | PASS | no |
+| `ci::security_windows_latest` | PASS | no |
+| `ci::meilisearch_ubuntu_latest` | PASS | no |
 
