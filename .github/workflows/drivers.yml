@@ -696,7 +696,13 @@ jobs:
 
       - name: WebSocket server — all tests
         shell: bash
-        run: cargo test -p kernway-ws -- --test-threads=1 --nocapture 2>&1 | tee ws.log
+        run: |
+          # Linux: sample the wstest container's memory every 15 s (into
+          # ws-mem.log), to see which cases grow it.
+          if [ "$RUNNER_OS" = Linux ]; then
+            ( while true; do docker stats --no-stream --format "$(date -u +%H:%M:%S) {{.Name}} {{.MemUsage}}" 2>/dev/null | grep kw-autobahn; sleep 15; done ) > ws-mem.log 2>&1 &
+          fi
+          cargo test -p kernway-ws -- --test-threads=1 --nocapture 2>&1 | tee ws.log
 
       - name: Autobahn ran in full
         if: runner.os == 'Linux'
@@ -714,6 +720,8 @@ jobs:
         run: |
           free -m
           sudo dmesg | grep -iE "out of memory|killed process|oom" | tail -20 || true
+          echo "--- wstest memory over time"; cat ws-mem.log || true
+          echo "--- last cases started"; grep "Running test case" ws.log | tail -15 || true
 
       - name: Autobahn report
         if: always() && runner.os == 'Linux'

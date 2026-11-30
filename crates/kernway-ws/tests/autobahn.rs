@@ -113,7 +113,9 @@ fn autobahn_fuzzingclient() {
         });
         std::fs::write(dir.join("fuzzingclient.json"), spec.to_string()).unwrap();
         let mut docker = Command::new("docker");
-        docker.args(["run", "--rm", "-v"]).arg(format!("{}:/reports", dir.display()));
+        // Unbuffered: pypy otherwise holds wstest's progress lines back, and
+        // a killed wstest takes the last ones with it.
+        docker.args(["run", "--rm", "-e", "PYTHONUNBUFFERED=1", "--name", &format!("kw-autobahn-{}", n + 1), "-v"]).arg(format!("{}:/reports", dir.display()));
         if linux {
             docker.args(["--network", "host"]);
         }

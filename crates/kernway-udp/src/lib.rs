@@ -200,8 +200,14 @@ fn recv_from_truncating(sock: &mio::net::UdpSocket, buf: &mut [u8]) -> io::Resul
     // SAFETY: `MaybeUninit<u8>` has the layout of `u8`, and the buffer is
     // already initialised; the OS only writes bytes into it.
     let uninit = unsafe { &mut *(std::ptr::from_mut::<[u8]>(buf) as *mut [MaybeUninit<u8>]) };
-    let mut bufs = [socket2::MaybeUninitSlice::new(uninit)];
-    let (n, _flags, from) = socket2::SockRef::from(sock).recv_from_vectored(&mut bufs)?;
+    // Through `try_io`: on Windows mio re-arms the socket's readiness only
+    // when it sees the `WouldBlock` itself. Read past it with a raw call and
+    // the socket never becomes readable again — it received one datagram,
+    // then nothing (a UDP server stopped answering after its first query).
+    let (n, _flags, from) = sock.try_io(|| {
+        let mut bufs = [socket2::MaybeUninitSlice::new(&mut *uninit)];
+        socket2::SockRef::from(sock).recv_from_vectored(&mut bufs)
+    })?;
     from.as_socket().map(|a| (n, a)).ok_or_else(|| io::Error::other("datagram from a non-IP address"))
 }
 
@@ -229,6 +235,34 @@ mod tests {
             let (n, from) = b.recv_from(&mut buf).await.unwrap();
             assert_eq!(&buf[..n], b"ping");
             assert_eq!(from, a.local_addr().unwrap());
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn a_socket_keeps_receiving_after_it_had_to_wait() {
+        // One socket, several datagrams, each awaited before it is sent: every
+        // receive first finds nothing (WouldBlock) and must be woken again.
+        // On Windows a read that bypassed mio left the socket deaf after the first.
+        let ex = Executor::new().unwrap();
+        ex.block_on(async {
+            let server = AsyncUdpSocket::bind(local("127.0.0.1:0")).unwrap();
+            let addr = server.local_addr().unwrap();
+            rt_core::spawn(async move {
+                for i in 0..5u8 {
+                    rt_core::sleep(std::time::Duration::from_millis(20)).await;
+                    let c = AsyncUdpSocket::bind(local("127.0.0.1:0")).unwrap();
+                    c.send_to(&[i], addr).await.unwrap();
+                }
+            });
+            let mut buf = [0u8; 8];
+            for i in 0..5u8 {
+                let (n, _) = rt_core::timeout(std::time::Duration::from_secs(5), server.recv_from(&mut buf))
+                    .await
+                    .unwrap_or_else(|_| panic!("datagram {i} never arrived"))
+                    .unwrap();
+                assert_eq!(&buf[..n], [i]);
+            }
         })
         .unwrap();
     }

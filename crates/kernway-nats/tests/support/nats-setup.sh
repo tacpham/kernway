@@ -119,10 +119,10 @@ stop_old() {
 }
 stop_old
 rm -rf js-plain js-n0 js-n1 js-n2
-for c in plain auth token tls tls_first mtls cluster0 cluster1 cluster2; do
-  "$NATS_SERVER" -c "$(P "$c.conf")" > "$DIR/$c.log" 2>&1 &
+start() {
+  "$NATS_SERVER" -c "$(P "$1.conf")" > "$DIR/$1.log" 2>&1 &
   echo $! >> "$DIR/pids"
-done
+}
 wait_port() {
   for _ in $(seq 1 60); do
     if (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null; then return 0; fi
@@ -131,6 +131,15 @@ wait_port() {
   echo "nats-server on $1 did not start; logs in $DIR" >&2
   exit 1
 }
+for c in plain auth token tls tls_first mtls; do start $c; done
+# The cluster nodes one after another, each once the previous one's route
+# port listens: started together, a node whose route port was not up yet
+# was once left out of the JetStream meta group for minutes (it saw a
+# cluster of 2 while the others had a leader).
+for i in 0 1 2; do
+  start "cluster$i"
+  wait_port $((6230 + i))
+done
 for p in 4222 4223 4224 4225 4226 4227 4230 4231 4232; do wait_port $p; done
 # JetStream in the cluster needs a meta leader before streams can be made:
 # wait until every node's health check says JetStream is current.
