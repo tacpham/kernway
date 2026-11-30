@@ -1188,6 +1188,7 @@ dependencies = [
  "kernway-http-client",
  "kernway-wire",
  "rt-core",
+ "serde_json",
 ]
 
 [[package]]

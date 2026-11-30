@@ -72,6 +72,7 @@ fn objects_round_trip_byte_exact_with_metadata_and_ranges() {
             content_type: Some("image/jpeg".into()),
             metadata: vec![("salon".into(), "joy-nails".into()), ("ticket-id".into(), "42".into())],
             cache_control: Some("max-age=3600".into()),
+            chunk_size: None,
         };
         for (k, body) in &cases {
             let etag = s3.put(&b, k, body.clone(), &opts).await.unwrap_or_else(|e| panic!("put {k}: {e}"));
@@ -220,5 +221,73 @@ fn failures_are_typed_errors() {
         let s3 = S3Client::new(cfg).unwrap();
         let e = s3.get("kwt-no-such-bucket-at-all", "k").await.unwrap_err();
         assert!(matches!(&e, S3Error::NotFound { code, .. } if code == "NoSuchBucket"), "{e}");
+    });
+}
+
+/// A signed `aws-chunked` PUT built by hand, with one data byte of the
+/// second chunk flipped after signing when `tamper`.
+async fn raw_chunked_put(cfg: &S3Config, bucket: &str, key: &str, body: &[u8], chunk: usize, tamper: bool) -> u16 {
+    use kernway_s3::sigv4::{self, chunked_length, SignRequest, Signer, STREAMING_PAYLOAD};
+    let url = Url::parse(&cfg.endpoint).unwrap();
+    let host = format!("{}:{}", url.host, url.port);
+    let path = format!("/{bucket}/{key}");
+    let date = sigv4::amz_date(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs());
+    let headers: Vec<(String, String)> = vec![
+        ("host".into(), host.clone()),
+        ("x-amz-content-sha256".into(), STREAMING_PAYLOAD.into()),
+        ("content-encoding".into(), "aws-chunked".into()),
+        ("x-amz-decoded-content-length".into(), body.len().to_string()),
+    ];
+    let signer = Signer::s3(&cfg.credentials, &date);
+    let sig = signer.sign_headers(&SignRequest { method: "PUT", path: &path, query: &[], headers: &headers, payload_hash: STREAMING_PAYLOAD });
+    let mut chunks = signer.chunks(&sig.signature);
+    let mut wire = Vec::new();
+    for (i, part) in body.chunks(chunk).enumerate() {
+        let mut framed = chunks.frame_chunk(part);
+        if tamper && i == 1 {
+            let at = framed.len() - 3;
+            framed[at] ^= 1;
+        }
+        wire.extend(framed);
+    }
+    wire.extend(chunks.frame_chunk(&[]));
+    assert_eq!(wire.len() as u64, chunked_length(body.len() as u64, chunk as u64));
+    let mut req = Request::new(Method::Put, Url::parse(&format!("{}{path}", cfg.endpoint.trim_end_matches('/'))).unwrap()).header("Host", host);
+    for (k, v) in headers.iter().skip(1).chain(sig.add.iter()) {
+        req = req.header(k.clone(), v.clone());
+    }
+    let resp = HttpClient::new().send(req.body("application/octet-stream", wire)).await.unwrap();
+    resp.status
+}
+
+#[test]
+fn chunked_uploads_are_signed_chunk_by_chunk_and_a_tampered_chunk_is_refused() {
+    let Some(cfg) = live() else { return };
+    block(async move {
+        let s3 = S3Client::new(cfg.clone()).unwrap();
+        let b = bucket("chunk");
+        s3.create_bucket(&b).await.unwrap();
+        // The AWS example's shape (64 KiB + 1 KiB), an exact multiple,
+        // one short chunk, and 3 MiB in 1 MiB chunks.
+        let data = |n: usize| -> Vec<u8> { (0..n).map(|i| (i * 131 % 253) as u8).collect() };
+        for (n, chunk) in [(66_560, 65_536), (3 * 8192, 8192), (100, 8192), (3 << 20, 1 << 20)] {
+            let body = data(n);
+            let key = format!("chunked/{n}-{chunk}");
+            let opts = PutOptions { content_type: Some("application/octet-stream".into()), chunk_size: Some(chunk), ..PutOptions::default() };
+            s3.put(&b, &key, body.clone(), &opts).await.unwrap_or_else(|e| panic!("chunked put {n}/{chunk}: {e}"));
+            let got = s3.get(&b, &key).await.unwrap().expect("stored");
+            assert_eq!(got.body, body, "{key}: byte-exact");
+        }
+        assert!(matches!(s3.put(&b, "k", vec![0; 10], &PutOptions { chunk_size: Some(1024), ..PutOptions::default() }).await, Err(S3Error::Config(_))));
+
+        // By hand: the same request is accepted untouched, refused when a
+        // byte of the second chunk changes after signing, and nothing is stored.
+        let body = data(40_000);
+        assert_eq!(raw_chunked_put(&cfg, &b, "raw-ok", &body, 16_384, false).await, 200);
+        assert_eq!(s3.get(&b, "raw-ok").await.unwrap().expect("stored").body, body);
+        let status = raw_chunked_put(&cfg, &b, "raw-tampered", &body, 16_384, true).await;
+        assert!(status == 403 || status == 400, "a tampered chunk must be refused, got {status}");
+        assert!(s3.get(&b, "raw-tampered").await.unwrap().is_none(), "nothing stored from a tampered upload");
+        empty_and_drop(&s3, &b).await;
     });
 }

@@ -17,7 +17,7 @@ hướng dẫn cuối trang.*
 | Refused with a clear error | Asking for it fails at once with an error that names it; nothing hangs or misbehaves. |
 | Built, not verified | The code exists, but the test setup has no server or platform to prove it against. |
 
-**86 gaps** across 15 drivers.
+**87 gaps** across 15 drivers.
 
 | Driver | Features | Gaps |
 |---|---:|---:|
@@ -33,7 +33,7 @@ hướng dẫn cuối trang.*
 | [PostgreSQL](#postgres) | 39 | 5 |
 | [RabbitMQ](#rabbitmq) | 38 | 8 |
 | [Redis](#redis) | 37 | — |
-| [S3-compatible object storage](#s3) | 20 | 5 |
+| [S3-compatible object storage](#s3) | 26 | 6 |
 | [Web security](#security) | 32 | 3 |
 | [SQLite](#sqlite) | 49 | — |
 | [SSH and SFTP client](#ssh) | 51 | 10 |
@@ -189,11 +189,12 @@ Report: [`docs/acceptance/s3.md`](acceptance/s3.md) · catalog: `acceptance/s3.f
 
 | Area | Feature | Status | Why / what happens instead |
 |---|---|---|---|
+| Signing | Signature Version 4A (ECDSA, multi-region access points) | Not built | not implemented |
 | Addressing | Virtual-hosted requests against AWS itself | Built, not verified | built and unit-tested; no AWS account in the test setup |
 | Security | HTTPS with a private CA / self-signed certificate | Not built | kernway-http-client takes one (HttpClient::trust_ca_pem); S3Config does not pass it through yet |
 | Security | Temporary credentials (session tokens) | Built, not verified | signed (x-amz-security-token), not verified against STS-issued credentials |
-| Objects | Batch delete (DeleteObjects), object tagging, versioning, object lock, server-side encryption headers, checksums (CRC32C / SHA256 trailers) | Not built | not implemented (delete_prefix deletes one by one) |
-| Objects | Streaming uploads / downloads without holding the object in memory | Not built | bodies are buffered (multipart splits large uploads) |
+| Objects | Batch delete (DeleteObjects), object tagging, versioning, object lock, server-side encryption headers, checksums (CRC32C / SHA256 trailers) | Not built | not implemented (delete_prefix deletes one by one; trailer signing exists, checksums are not computed) |
+| Objects | Streaming uploads / downloads without holding the object in memory | Not built | bodies are buffered (multipart splits large uploads; aws-chunked signs chunk by chunk but the body is still in memory) |
 
 <a id="security"></a>
 ## Web security

@@ -632,6 +632,8 @@ jobs:
         run: |
           ! grep -q "skip:" s3.log
           grep -q "^test presigned_urls_work_without_credentials " s3.log
+          grep -q "^test chunked_uploads_are_signed_chunk_by_chunk_and_a_tampered_chunk_is_refused " s3.log
+          grep -q "^sigv4-suite: TOTAL 38 cases, 38 passed, 0 failed$" s3.log
 
   http-client:
     name: http-client (${{ matrix.os }})

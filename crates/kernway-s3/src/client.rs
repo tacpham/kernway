@@ -133,6 +133,10 @@ pub struct PutOptions {
     pub metadata: Vec<(String, String)>,
     /// Cache-Control.
     pub cache_control: Option<String>,
+    /// Send the body `aws-chunked` in signed chunks of this size (S3
+    /// requires at least 8 KiB; the last may be smaller), each chained to
+    /// the one before, instead of signing the whole body's SHA-256 up front.
+    pub chunk_size: Option<usize>,
 }
 
 /// The S3 client. Cheap to clone.
@@ -195,15 +199,27 @@ impl S3Client {
 
     /// Send a signed request.
     async fn call(&self, method: Method, bucket: &str, key: &str, query: &[(String, String)], headers: &[(String, String)], body: Vec<u8>) -> S3Result<Response> {
+        self.call_with(method, bucket, key, query, headers, body, None).await
+    }
+
+    /// Send a signed request; with `chunk`, the body goes `aws-chunked`.
+    #[allow(clippy::too_many_arguments)]
+    async fn call_with(&self, method: Method, bucket: &str, key: &str, query: &[(String, String)], headers: &[(String, String)], body: Vec<u8>, chunk: Option<usize>) -> S3Result<Response> {
         if !bucket.is_empty() {
             check_bucket(bucket)?;
         }
         let (host, path) = self.locate(bucket, key);
         let date = sigv4::amz_date(now_unix());
-        let payload = if body.is_empty() { EMPTY_SHA256.to_string() } else { sigv4::sha256_hex(&body) };
-        let mut signed: Vec<(String, String)> = vec![("host".into(), host.clone()), ("x-amz-date".into(), date.clone()), ("x-amz-content-sha256".into(), payload.clone())];
-        if let Some(t) = &self.cfg.credentials.session_token {
-            signed.push(("x-amz-security-token".into(), t.clone()));
+        let chunk = chunk.filter(|_| !body.is_empty());
+        let payload = match chunk {
+            Some(_) => sigv4::STREAMING_PAYLOAD.to_string(),
+            None if body.is_empty() => EMPTY_SHA256.to_string(),
+            None => sigv4::sha256_hex(&body),
+        };
+        let mut signed: Vec<(String, String)> = vec![("x-amz-content-sha256".into(), payload.clone())];
+        if chunk.is_some() {
+            signed.push(("content-encoding".into(), "aws-chunked".into()));
+            signed.push(("x-amz-decoded-content-length".into(), body.len().to_string()));
         }
         // The caller's headers: the S3-meaningful ones are signed, the rest
         // only sent.
@@ -216,12 +232,28 @@ impl S3Client {
                 unsigned.push((k, v.clone()));
             }
         }
-        let auth = sigv4::authorization(&self.cfg.credentials, method.as_str(), &path, query, &signed, &payload, &date);
-        let mut qs: Vec<(String, String)> = query.iter().map(|(k, v)| (sigv4::uri_encode(k, false), sigv4::uri_encode(v, false))).collect();
-        qs.sort();
-        let q = qs.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("&");
+        let mut to_sign = signed.clone();
+        to_sign.push(("host".into(), host.clone()));
+        let signer = sigv4::Signer::s3(&self.cfg.credentials, &date);
+        let sig = signer.sign_headers(&sigv4::SignRequest { method: method.as_str(), path: &path, query, headers: &to_sign, payload_hash: &payload });
+        let body = match chunk {
+            Some(size) => {
+                let mut chunks = signer.chunks(&sig.signature);
+                let mut out = Vec::with_capacity(sigv4::chunked_length(body.len() as u64, size as u64) as usize);
+                for part in body.chunks(size) {
+                    out.extend(chunks.frame_chunk(part));
+                }
+                out.extend(chunks.frame_chunk(&[]));
+                out
+            }
+            None => body,
+        };
+        let q = sigv4::canonical_query(query);
         let url = format!("{}://{host}{path}{}", self.scheme, if q.is_empty() { String::new() } else { format!("?{q}") });
-        let mut req = Request::new(method, Url::parse(&url).map_err(|e| S3Error::Config(e.to_string()))?).header("Host", host).header("Authorization", auth);
+        let mut req = Request::new(method, Url::parse(&url).map_err(|e| S3Error::Config(e.to_string()))?).header("Host", host);
+        for (k, v) in sig.add {
+            req = req.header(k, v);
+        }
         // Every signed header goes out exactly as signed (content-type with the body).
         let mut content_type = None;
         for (k, v) in signed.into_iter().chain(unsigned) {
@@ -282,7 +314,10 @@ impl S3Client {
         for (k, v) in &opts.metadata {
             h.push((format!("x-amz-meta-{}", k.to_ascii_lowercase()), v.clone()));
         }
-        let r = self.call(Method::Put, bucket, key, &[], &h, body.into()).await?;
+        if opts.chunk_size.is_some_and(|c| c < 8192) {
+            return Err(S3Error::Config("aws-chunked uploads need chunks of at least 8 KiB".into()));
+        }
+        let r = self.call_with(Method::Put, bucket, key, &[], &h, body.into(), opts.chunk_size).await?;
         Ok(unquote(r.header("etag").unwrap_or_default()))
     }
 
@@ -469,7 +504,11 @@ impl S3Client {
             return Err(S3Error::Config("presigned URLs last 1 s to 7 days".into()));
         }
         let (host, path) = self.locate(bucket, key);
-        let q = sigv4::presign_query(&self.cfg.credentials, method, &host, &path, &[], &sigv4::amz_date(now_unix()), expires.as_secs());
+        let date = sigv4::amz_date(now_unix());
+        let headers = [("host".to_string(), host.clone())];
+        let req = sigv4::SignRequest { method, path: &path, query: &[], headers: &headers, payload_hash: "UNSIGNED-PAYLOAD" };
+        let signed = sigv4::Signer::s3(&self.cfg.credentials, &date).presign(&req, expires.as_secs());
+        let q = signed.add.iter().map(|(k, v)| format!("{}={}", sigv4::uri_encode(k, false), sigv4::uri_encode(v, false))).collect::<Vec<_>>().join("&");
         Ok(format!("{}://{host}{path}?{q}", self.scheme))
     }
 }

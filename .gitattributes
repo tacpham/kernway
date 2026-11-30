@@ -1,0 +1,2 @@
+# The AWS SigV4 test vectors are byte-exact (LF): never convert line endings.
+crates/kernway-s3/tests/support/sigv4-suite/** -text
