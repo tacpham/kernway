@@ -16,6 +16,8 @@ serde_json       = { workspace = true }
 md5             = { package = "md-5", version = "0.11", optional = true }
 kernway-tls     = { workspace = true, optional = true }
 kernway-wire    = { workspace = true, optional = true, features = ["scram"] }
+# Hex (MD5 auth) — the shared encoder; no dependencies of its own.
+kernway-codec   = { workspace = true }
 kernway-orm-sql = { workspace = true, optional = true }
 rt-core         = { workspace = true, optional = true }
 rt-net          = { workspace = true, optional = true }

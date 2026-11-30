@@ -2004,31 +2004,25 @@ fn auth_response(plugin: &str, password: &[u8], salt: &[u8]) -> Vec<u8> {
 /// `caching_sha2_password` fast-auth scramble:
 /// `SHA256(pw) XOR SHA256(SHA256(SHA256(pw)) + nonce)`.
 fn scramble_sha256(password: &[u8], nonce: &[u8]) -> Vec<u8> {
-    use sha2::{Digest, Sha256};
+    use kernway_codec::digest::{sha256, Alg};
     if password.is_empty() {
         return Vec::new();
     }
-    let hash1 = Sha256::digest(password);
-    let hash2 = Sha256::digest(hash1);
-    let mut h = Sha256::new();
-    h.update(hash2);
-    h.update(nonce);
-    let seed = h.finalize();
+    let hash1 = sha256(password);
+    let hash2 = sha256(&hash1);
+    let seed = Alg::Sha256.hash_parts(&[&hash2, nonce]);
     hash1.iter().zip(seed.iter()).map(|(a, b)| a ^ b).collect()
 }
 
 /// `SHA1(pw) XOR SHA1(salt + SHA1(SHA1(pw)))`.
 fn scramble_native(password: &[u8], salt: &[u8]) -> Vec<u8> {
-    use sha1::{Digest, Sha1};
+    use kernway_codec::digest::{sha1, Alg};
     if password.is_empty() {
         return Vec::new();
     }
-    let hash1 = Sha1::digest(password);
-    let hash2 = Sha1::digest(hash1);
-    let mut h = Sha1::new();
-    h.update(salt);
-    h.update(hash2);
-    let seed = h.finalize();
+    let hash1 = sha1(password);
+    let hash2 = sha1(&hash1);
+    let seed = Alg::Sha1.hash_parts(&[salt, &hash2]);
     hash1.iter().zip(seed.iter()).map(|(a, b)| a ^ b).collect()
 }
 
@@ -2829,17 +2823,10 @@ mod tests {
 
     #[test]
     fn sha256_scramble_matches_the_reference_construction() {
-        use sha2::{Digest, Sha256};
         let (pw, nonce) = (b"secret".as_slice(), [7u8; 20]);
-        let got = scramble_sha256(pw, &nonce);
-        // XOR-ing the scramble with SHA256(SHA256(SHA256(pw)) + nonce) must give
-        // back SHA256(pw) — exactly what the server checks.
-        let mut h = Sha256::new();
-        h.update(Sha256::digest(Sha256::digest(pw)));
-        h.update(nonce);
-        let seed = h.finalize();
-        let back: Vec<u8> = got.iter().zip(seed.iter()).map(|(a, b)| a ^ b).collect();
-        assert_eq!(back, Sha256::digest(pw).to_vec());
+        // SHA256(pw) XOR SHA256(SHA256(SHA256(pw)) || nonce), computed
+        // independently (Python hashlib) — exactly what the server checks.
+        assert_eq!(kernway_codec::hex::encode(&scramble_sha256(pw, &nonce)), "6cb2a04b9529aaa0dc21fb26a09a113d20a352bdeea5130ff508a143e66e002b");
         assert!(scramble_sha256(b"", &nonce).is_empty(), "empty password → empty response");
     }
 

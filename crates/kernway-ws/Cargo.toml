@@ -9,6 +9,8 @@ license.workspace = true
 rt-core             = { workspace = true }
 kernway-core        = { workspace = true }
 flate2              = { workspace = true }
+# SHA-1 and base64 for Sec-WebSocket-Accept.
+kernway-codec       = { workspace = true, features = ["digest"] }
 
 [dev-dependencies]
 rt-net              = { workspace = true }

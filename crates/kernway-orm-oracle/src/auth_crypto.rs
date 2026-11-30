@@ -5,7 +5,7 @@
 //! always adds at least one byte on encrypt, PBKDF2-HMAC-SHA512 and SHA-1/512.
 
 use aes::cipher::{BlockDecrypt, BlockEncrypt, KeyInit};
-use std::num::NonZeroU32;
+use kernway_codec::digest::Alg;
 
 /// 11g verifier types.
 pub(crate) const VERIFIER_11G_1: u32 = 0xB152;
@@ -104,26 +104,20 @@ pub(crate) fn decrypt_cbc(key: &[u8], cipher: &[u8]) -> Result<Vec<u8>, String> 
 }
 
 fn pbkdf2_sha512(password: &[u8], salt: &[u8], iterations: u32, out_len: usize) -> Result<Vec<u8>, String> {
-    let iters = NonZeroU32::new(iterations).ok_or("PBKDF2 iteration count is zero")?;
+    if iterations == 0 {
+        return Err("PBKDF2 iteration count is zero".into());
+    }
     let mut out = vec![0u8; out_len];
-    ring::pbkdf2::derive(ring::pbkdf2::PBKDF2_HMAC_SHA512, iters, salt, password, &mut out);
+    Alg::Sha512.pbkdf2(password, salt, iterations, &mut out);
     Ok(out)
 }
 
 fn sha512(parts: &[&[u8]]) -> Vec<u8> {
-    let mut ctx = ring::digest::Context::new(&ring::digest::SHA512);
-    for p in parts {
-        ctx.update(p);
-    }
-    ctx.finish().as_ref().to_vec()
+    Alg::Sha512.hash_parts(parts)
 }
 
 fn sha1(parts: &[&[u8]]) -> Vec<u8> {
-    let mut ctx = ring::digest::Context::new(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY);
-    for p in parts {
-        ctx.update(p);
-    }
-    ctx.finish().as_ref().to_vec()
+    Alg::Sha1.hash_parts(parts)
 }
 
 fn md5(b: &[u8]) -> [u8; 16] {

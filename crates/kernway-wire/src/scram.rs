@@ -4,8 +4,7 @@
 //! (SCRAM-SHA-256 and SCRAM-SHA-512). Each driver frames
 //! the messages its own way; the exchange and its arithmetic live here.
 //!
-//! HMAC, PBKDF2 (`Hi`) and base64 are written out (a few lines each); the
-//! hash functions come from `sha1` / `sha2`.
+//! The hashes, HMAC and PBKDF2 (`Hi`) are `kernway-codec`'s (ring).
 
 /// A hash SCRAM can run on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -19,75 +18,30 @@ pub enum Hash {
 }
 
 impl Hash {
-    fn digest(self, parts: &[&[u8]]) -> Vec<u8> {
+    fn alg(self) -> kernway_codec::digest::Alg {
+        use kernway_codec::digest::Alg;
         match self {
-            Hash::Sha1 => {
-                use sha1::Digest;
-                let mut h = sha1::Sha1::new();
-                for p in parts {
-                    h.update(p);
-                }
-                h.finalize().to_vec()
-            }
-            Hash::Sha256 => {
-                use sha2::Digest;
-                let mut h = sha2::Sha256::new();
-                for p in parts {
-                    h.update(p);
-                }
-                h.finalize().to_vec()
-            }
-            Hash::Sha512 => {
-                use sha2::Digest;
-                let mut h = sha2::Sha512::new();
-                for p in parts {
-                    h.update(p);
-                }
-                h.finalize().to_vec()
-            }
-        }
-    }
-
-    /// The hash's block size (HMAC pads the key to it).
-    fn block(self) -> usize {
-        match self {
-            Hash::Sha1 | Hash::Sha256 => 64,
-            Hash::Sha512 => 128,
+            Hash::Sha1 => Alg::Sha1,
+            Hash::Sha256 => Alg::Sha256,
+            Hash::Sha512 => Alg::Sha512,
         }
     }
 
     /// HMAC (RFC 2104) with this hash.
     pub fn hmac(self, key: &[u8], data: &[u8]) -> Vec<u8> {
-        let block = self.block();
-        let mut k = vec![0u8; block];
-        if key.len() > block {
-            let d = self.digest(&[key]);
-            k[..d.len()].copy_from_slice(&d);
-        } else {
-            k[..key.len()].copy_from_slice(key);
-        }
-        let ipad: Vec<u8> = k.iter().map(|b| b ^ 0x36).collect();
-        let opad: Vec<u8> = k.iter().map(|b| b ^ 0x5c).collect();
-        let inner = self.digest(&[&ipad, data]);
-        self.digest(&[&opad, &inner])
+        self.alg().hmac(key, data)
     }
 
     /// PBKDF2-HMAC with one output block (SCRAM's `Hi`).
     pub fn hi(self, password: &[u8], salt: &[u8], iterations: u32) -> Vec<u8> {
-        let mut u = self.hmac(password, &[salt, &1u32.to_be_bytes()].concat());
-        let mut out = u.clone();
-        for _ in 1..iterations {
-            u = self.hmac(password, &u);
-            for (o, x) in out.iter_mut().zip(&u) {
-                *o ^= x;
-            }
-        }
+        let mut out = vec![0u8; self.alg().output_len()];
+        self.alg().pbkdf2(password, salt, iterations.max(1), &mut out);
         out
     }
 
     /// The plain hash.
     pub fn hash(self, data: &[u8]) -> Vec<u8> {
-        self.digest(&[data])
+        self.alg().hash(data)
     }
 }
 
@@ -225,11 +179,11 @@ pub fn new_nonce() -> std::io::Result<String> {
 /// the server certificate, with the certificate's own signature hash — or
 /// SHA-256 when that is MD5 / SHA-1 (or unknown).
 pub fn tls_server_end_point(cert_der: &[u8]) -> Vec<u8> {
-    use sha2::Digest;
+    use kernway_codec::digest::Alg;
     match signature_hash(cert_der) {
-        384 => sha2::Sha384::digest(cert_der).to_vec(),
-        512 => sha2::Sha512::digest(cert_der).to_vec(),
-        _ => sha2::Sha256::digest(cert_der).to_vec(),
+        384 => Alg::Sha384.hash(cert_der),
+        512 => Alg::Sha512.hash(cert_der),
+        _ => Alg::Sha256.hash(cert_der),
     }
 }
 

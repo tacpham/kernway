@@ -11,6 +11,8 @@ homepage.workspace   = true
 [dependencies]
 kernway-core = { workspace = true } # Request/Response/Layer integration
 kernway-log  = { workspace = true } # store-error warnings on the auth path
+# SHA-256 / HMAC / PBKDF2 (ring) and base64 — the workspace's one implementation.
+kernway-codec = { workspace = true, features = ["digest"] }
 
 # `getrandom` is the one third-party primitive here, and a deliberate exception to
 # KEP-0000 §1: a CSRF token must be unpredictable, and rolling our own CSPRNG is

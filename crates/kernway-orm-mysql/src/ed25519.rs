@@ -1,6 +1,6 @@
 //! Ed25519 signing (RFC 8032) for MariaDB's `ed25519` and `parsec`
 //! authentication plugins, plus the PBKDF2-HMAC-SHA512 that `parsec` derives
-//! its key with. SHA-512 comes from `sha2`; the curve arithmetic is ours.
+//! its key with. SHA-512, HMAC and PBKDF2 come from `kernway-codec` (ring); the curve arithmetic is ours.
 //!
 //! [`sign`] takes the secret as bytes of any length and expands it with
 //! SHA-512, exactly as RFC 8032 does with its 32-byte seed. MariaDB's
@@ -11,7 +11,7 @@
 //! multiplication runs the same steps whatever its bits (conditional
 //! selects, no secret-dependent branches).
 
-use sha2::{Digest, Sha512};
+use kernway_codec::digest::Alg;
 
 // --- GF(2^255 - 19), five 51-bit limbs ---------------------------------------
 
@@ -291,16 +291,12 @@ fn mul_add(a: &[u8; 32], b: &[u8; 32], c: &[u8; 32]) -> [u8; 32] {
 }
 
 fn hash(parts: &[&[u8]]) -> [u64; 8] {
-    let mut h = Sha512::new();
-    for p in parts {
-        h.update(p);
-    }
-    words(&h.finalize())
+    words(&Alg::Sha512.hash_parts(parts))
 }
 
 /// The secret scalar `a` (clamped) and the nonce prefix from `secret`.
 fn expand(secret: &[u8]) -> ([u8; 32], [u8; 32]) {
-    let h = Sha512::digest(secret);
+    let h = Alg::Sha512.hash(secret);
     let mut a: [u8; 32] = h[..32].try_into().unwrap();
     a[0] &= 248;
     a[31] &= 63;
@@ -333,35 +329,11 @@ pub(crate) fn sign(secret: &[u8], msg: &[u8]) -> [u8; 64] {
 
 // --- PBKDF2-HMAC-SHA512 ---------------------------------------------------------
 
-fn hmac_sha512(key: &[u8], parts: &[&[u8]]) -> [u8; 64] {
-    let mut k = [0u8; 128];
-    if key.len() > 128 {
-        k[..64].copy_from_slice(&Sha512::digest(key));
-    } else {
-        k[..key.len()].copy_from_slice(key);
-    }
-    let mut inner = Sha512::new();
-    inner.update(k.map(|b| b ^ 0x36));
-    for p in parts {
-        inner.update(p);
-    }
-    let mut outer = Sha512::new();
-    outer.update(k.map(|b| b ^ 0x5c));
-    outer.update(inner.finalize());
-    outer.finalize().into()
-}
-
 /// PBKDF2 with HMAC-SHA512, `len` ≤ 64 bytes (one block).
 pub(crate) fn pbkdf2_sha512(password: &[u8], salt: &[u8], iterations: u32, len: usize) -> Vec<u8> {
-    let mut u = hmac_sha512(password, &[salt, &1u32.to_be_bytes()]);
-    let mut t = u;
-    for _ in 1..iterations {
-        u = hmac_sha512(password, &[&u]);
-        for (x, y) in t.iter_mut().zip(u) {
-            *x ^= y;
-        }
-    }
-    t[..len.min(64)].to_vec()
+    let mut out = vec![0u8; len];
+    Alg::Sha512.pbkdf2(password, salt, iterations.max(1), &mut out);
+    out
 }
 
 #[cfg(test)]

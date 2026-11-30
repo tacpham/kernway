@@ -14,9 +14,9 @@ thiserror        = { workspace = true }
 # Driver implementation (behind the `mysql` feature): a self-written async wire
 # protocol on the Kernway reactor (rt-net). Outside help is limited to the hashes the
 # auth plugins require and rustls for TLS.
-sha1    = { version = "0.10", optional = true }
-# SHA-256 for caching_sha2_password (MySQL 8's default auth plugin).
-sha2    = { version = "0.11", optional = true }
+# SHA-1 / SHA-256 / SHA-512, HMAC and PBKDF2 for the auth plugins: the
+# workspace's one implementation (ring, via kernway-codec).
+kernway-codec = { workspace = true, features = ["digest"], optional = true }
 # TLS (ssl-mode) — the shared async rustls stream, also used by the HTTP client.
 kernway-tls = { workspace = true, optional = true }
 # Shared driver plumbing: buffered plaintext/TLS stream, per-core pool,
@@ -33,7 +33,7 @@ rt-net  = { path = "../rt-net", optional = true }
 default = []
 # Enable to compile the actual MySQL driver. Without it the crate still exports
 # `MySqlDialect` for shared SQL generation.
-mysql = ["flate2", "sha1", "sha2", "kernway-tls", "kernway-wire", "kernway-orm-sql", "rt-core", "rt-net"]
+mysql = ["flate2", "kernway-codec", "kernway-tls", "kernway-wire", "kernway-orm-sql", "rt-core", "rt-net"]
 
 [dev-dependencies]
 # The shared SQL conformance suite this backend must pass.

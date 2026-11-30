@@ -11,7 +11,7 @@ pub fn md5_password(user: &str, password: &str, salt: [u8; 4]) -> String {
 }
 
 fn hex(b: &[u8]) -> String {
-    b.iter().map(|x| format!("{x:02x}")).collect()
+    kernway_codec::hex::encode(b)
 }
 
 #[cfg(test)]

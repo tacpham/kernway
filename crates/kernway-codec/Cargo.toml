@@ -1,0 +1,18 @@
+[package]
+name        = "kernway-codec"
+description = "Byte-level primitives shared by every Kernway crate: base64, hex, percent-encoding, and digests / HMAC / PBKDF2 (ring)"
+version.workspace  = true
+edition.workspace  = true
+license.workspace  = true
+
+[dependencies]
+# The one implementation of SHA-1/2, HMAC and PBKDF2 in the workspace: ring,
+# audited and already in the tree via rustls. Never hand-rolled.
+ring = { version = "0.17", optional = true }
+
+[features]
+default = []
+digest  = ["dep:ring"]
+
+[lints]
+workspace = true

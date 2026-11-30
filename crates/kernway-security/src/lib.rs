@@ -293,15 +293,7 @@ pub mod csrf {
     /// Constant-time equality — no early return on the first differing byte, so a
     /// verify cannot be turned into a timing oracle for the token.
     pub fn verify(submitted: &str, expected: &str) -> bool {
-        let (a, b) = (submitted.as_bytes(), expected.as_bytes());
-        if a.len() != b.len() {
-            return false;
-        }
-        let mut diff = 0u8;
-        for i in 0..a.len() {
-            diff |= a[i] ^ b[i];
-        }
-        diff == 0
+        kernway_codec::digest::constant_time_eq(submitted.as_bytes(), expected.as_bytes())
     }
 
     /// Pull the CSRF token out of a `Cookie` header value.

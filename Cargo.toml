@@ -1,5 +1,6 @@
 [workspace]
 members = [
+    "crates/kernway-codec",
     "crates/kernway-core",
     "crates/rt-core",
     "crates/rt-net",
@@ -136,6 +137,7 @@ mio  = { version = "1", features = ["os-poll", "net"] }
 libc = "0.2"
 
 # Internal crates
+kernway-codec        = { path = "crates/kernway-codec" }
 kernway-core         = { path = "crates/kernway-core" }
 kernway-http         = { path = "crates/kernway-http" }
 kernway-ws           = { path = "crates/kernway-ws" }

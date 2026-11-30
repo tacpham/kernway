@@ -16,7 +16,6 @@
 //! pbkdf2-sha256$600000$<salt-b64url>$<hash-b64url>
 //! ```
 
-use crate::hash::hmac_sha256;
 use crate::token::{b64url_decode, b64url_encode};
 
 /// OWASP's 2023 floor for PBKDF2-HMAC-SHA256. Deliberately slow — the point is to
@@ -78,18 +77,8 @@ pub fn verify_password(password: &str, stored: &str) -> bool {
 /// `T = U_1 ^ U_2 ^ … ^ U_c`, where `U_1 = HMAC(pw, salt || 0x00000001)` and
 /// `U_j = HMAC(pw, U_{j-1})`.
 fn pbkdf2_sha256(password: &[u8], salt: &[u8], iterations: u32) -> [u8; 32] {
-    let mut block1 = Vec::with_capacity(salt.len() + 4);
-    block1.extend_from_slice(salt);
-    block1.extend_from_slice(&1u32.to_be_bytes());
-
-    let mut u = hmac_sha256(password, &block1);
-    let mut out = u;
-    for _ in 1..iterations.max(1) {
-        u = hmac_sha256(password, &u);
-        for (o, byte) in out.iter_mut().zip(u.iter()) {
-            *o ^= byte;
-        }
-    }
+    let mut out = [0u8; 32];
+    kernway_codec::digest::Alg::Sha256.pbkdf2(password, salt, iterations.max(1), &mut out);
     out
 }
 

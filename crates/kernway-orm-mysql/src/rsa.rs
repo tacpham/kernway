@@ -4,7 +4,7 @@
 //! and RFC 8017 OAEP padding. Encryption only; nothing secret is computed
 //! here except the padding seed, drawn from the system RNG.
 
-use sha1::{Digest, Sha1};
+use kernway_codec::digest::{sha1, Alg};
 
 /// An RSA public key.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,7 +62,7 @@ impl PublicKey {
         if msg.len() + 2 * H + 2 > k {
             return Err("message too long for the RSA key".into());
         }
-        let l_hash = Sha1::digest([]);
+        let l_hash = sha1(&[]);
         // DB = lHash || PS || 0x01 || M
         let mut db = Vec::with_capacity(k - H - 1);
         db.extend_from_slice(&l_hash);
@@ -97,10 +97,7 @@ fn mgf1(seed: &[u8], len: usize) -> Vec<u8> {
     let mut out = Vec::with_capacity(len + 20);
     let mut counter = 0u32;
     while out.len() < len {
-        let mut h = Sha1::new();
-        h.update(seed);
-        h.update(counter.to_be_bytes());
-        out.extend_from_slice(&h.finalize());
+        out.extend_from_slice(&Alg::Sha1.hash_parts(&[seed, &counter.to_be_bytes()]));
         counter += 1;
     }
     out.truncate(len);
@@ -327,7 +324,7 @@ mod tests {
         let seed2: Vec<u8> = masked_seed.iter().zip(mgf1(masked_db, 20)).map(|(a, b)| a ^ b).collect();
         assert_eq!(seed2, seed);
         let db: Vec<u8> = masked_db.iter().zip(mgf1(&seed2, 107)).map(|(a, b)| a ^ b).collect();
-        assert_eq!(&db[..20], &Sha1::digest([])[..]);
+        assert_eq!(&db[..20], &sha1(&[])[..]);
         assert!(db.ends_with(b"\x01secret\0"));
         assert!(key.encrypt_oaep_sha1(&[0; 100], seed).is_err(), "too long for the key");
     }

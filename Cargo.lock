@@ -16,7 +16,7 @@ checksum = "b169f7a6d4742236a0a00c541b845991d0ac43e546831af1249753ab4c3aa3a0"
 dependencies = [
  "cfg-if",
  "cipher",
- "cpufeatures 0.2.17",
+ "cpufeatures",
 ]
 
 [[package]]
@@ -100,15 +100,6 @@ name = "base64"
 version = "0.22.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "72b3254f16251a8381aa12e40e3c4d2f0199f8c6508fbecb9d91f575e0fbb8c6"
-
-[[package]]
-name = "block-buffer"
-version = "0.10.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3078c7629b62d3f0439517fa394996acacc5cbc91c5a20d8c658e77abd503a71"
-dependencies = [
- "generic-array",
-]
 
 [[package]]
 name = "block-buffer"
@@ -246,15 +237,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "cpufeatures"
-version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8b2a41393f66f16b0823bb79094d54ac5fbd34ab292ddafb9a0456ac9f87d201"
-dependencies = [
- "libc",
-]
-
-[[package]]
 name = "crc32fast"
 version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -348,21 +330,11 @@ dependencies = [
 
 [[package]]
 name = "digest"
-version = "0.10.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9ed9a281f7bc9b7576e61468ba615a66a5c8cfdff42420a70aa82701a3b1e292"
-dependencies = [
- "block-buffer 0.10.4",
- "crypto-common 0.1.7",
-]
-
-[[package]]
-name = "digest"
 version = "0.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f1dd6dbb5841937940781866fa1281a1ff7bd3bf827091440879f9994983d5c2"
 dependencies = [
- "block-buffer 0.12.1",
+ "block-buffer",
  "const-oid",
  "crypto-common 0.2.2",
 ]
@@ -829,6 +801,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "kernway-codec"
+version = "0.1.0"
+dependencies = [
+ "ring",
+]
+
+[[package]]
 name = "kernway-compress"
 version = "0.1.0"
 dependencies = [
@@ -1063,6 +1042,7 @@ name = "kernway-orm-mysql"
 version = "0.1.0"
 dependencies = [
  "flate2",
+ "kernway-codec",
  "kernway-orm-core",
  "kernway-orm-macro",
  "kernway-orm-sql",
@@ -1073,8 +1053,6 @@ dependencies = [
  "rt-net",
  "serde",
  "serde_json",
- "sha1",
- "sha2",
  "thiserror",
 ]
 
@@ -1083,6 +1061,7 @@ name = "kernway-orm-oracle"
 version = "0.1.0"
 dependencies = [
  "aes",
+ "kernway-codec",
  "kernway-orm-core",
  "kernway-orm-macro",
  "kernway-orm-sql",
@@ -1101,6 +1080,7 @@ dependencies = [
 name = "kernway-orm-postgres"
 version = "0.1.0"
 dependencies = [
+ "kernway-codec",
  "kernway-orm-core",
  "kernway-orm-macro",
  "kernway-orm-sql",
@@ -1187,6 +1167,7 @@ dependencies = [
 name = "kernway-s3"
 version = "0.1.0"
 dependencies = [
+ "kernway-codec",
  "kernway-http-client",
  "kernway-wire",
  "rt-core",
@@ -1199,6 +1180,7 @@ version = "0.1.0"
 dependencies = [
  "criterion",
  "getrandom",
+ "kernway-codec",
  "kernway-core",
  "kernway-log",
  "kernway-persist",
@@ -1308,11 +1290,10 @@ dependencies = [
 name = "kernway-wire"
 version = "0.1.0"
 dependencies = [
+ "kernway-codec",
  "kernway-tls",
  "rt-core",
  "rt-net",
- "sha1",
- "sha2",
 ]
 
 [[package]]
@@ -1322,6 +1303,7 @@ dependencies = [
  "criterion",
  "di-core",
  "flate2",
+ "kernway-codec",
  "kernway-core",
  "kernway-http",
  "kernway-server",
@@ -1367,7 +1349,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "69b6441f590336821bb897fb28fc622898ccceb1d6cea3fde5ea86b090c4de98"
 dependencies = [
  "cfg-if",
- "digest 0.11.3",
+ "digest",
 ]
 
 [[package]]
@@ -1668,28 +1650,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9c187e0a369471c550af028cba56d4f4fa2a489ad28151ae95a4d340a2a8b782"
 dependencies = [
  "serde_core",
-]
-
-[[package]]
-name = "sha1"
-version = "0.10.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a978451301f4db1d02937a4ab3ccce137717b81826e79b7d49ffe3244a13c3b8"
-dependencies = [
- "cfg-if",
- "cpufeatures 0.2.17",
- "digest 0.10.7",
-]
-
-[[package]]
-name = "sha2"
-version = "0.11.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "446ba717509524cb3f22f17ecc096f10f4822d76ab5c0b9822c5f9c284e825f4"
-dependencies = [
- "cfg-if",
- "cpufeatures 0.3.0",
- "digest 0.11.3",
 ]
 
 [[package]]

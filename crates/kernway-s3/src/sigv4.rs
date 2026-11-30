@@ -22,7 +22,7 @@ pub struct Credentials {
 
 /// Lowercase hex.
 pub fn hex(b: &[u8]) -> String {
-    b.iter().map(|x| format!("{x:02x}")).collect()
+    kernway_codec::hex::encode(b)
 }
 
 /// SHA-256 as lowercase hex.

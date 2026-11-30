@@ -49,6 +49,12 @@ A dependency is acceptable only if **all four** hold:
 | `thiserror` | spec crates | ✅ compile-time | Derives `Display`/`Error`. No runtime footprint. |
 | `syn`/`quote` | macro crates | ✅ compile-time | Rust parsing. Reimplementing this would be a project, not a crate. |
 | `serde` | edge crates only | ✅ edge | The de facto serialization contract. **Never** in a `*-core` spec crate. |
+| `ring`, `rustls`, `webpki-roots` | `kernway-tls`, `kernway-codec`, `kernway-security` (JOSE), drivers | ✅ edge | Cryptography. Test 2 holds absolutely: a primitive that is subtly wrong is a vulnerability, not a bug. **Every** digest, HMAC and PBKDF2 goes through `kernway-codec`'s `digest` module, on *ring* — the one implementation in the workspace, never hand-rolled; asymmetric crypto (RSA, ECDSA, Ed25519, TLS) is *ring* / rustls directly. Two recorded exceptions, both in `kernway-orm-mysql` because *ring* lacks them: RSA-OAEP **encryption** (`caching_sha2_password` without TLS; public-key only, nothing secret computed) and MariaDB's non-RFC-8032 Ed25519 (a password of any length as the seed) — each held to published vectors. |
+| `md-5`, `aes` | `kernway-orm-postgres` / `-mongodb` / `-oracle` / `-sql` | ✅ edge | Legacy authentication the servers still speak (MD5 password hashing; Oracle O5LOGON's AES-CBC), which *ring* does not offer. |
+| `getrandom` | `kernway-security` | ✅ edge | The OS random source (tests 1–3). |
+| `flate2`, `brotli` | `kernway-compress`, `kernway-ws`, drivers | ✅ edge | Compression formats; their encoders are large, tuned projects (test 2). |
+| `socket2` | `kernway-udp` (Windows) | ✅ edge | Socket options and the WSAEMSGSIZE truncation std does not expose. |
+| `serde_json`, `yaml-rust2` | edge crates, `kernway-config` | ✅ edge | Config / interchange formats at load time. |
 
 ### The mio exception, stated plainly
 
@@ -88,8 +94,8 @@ compiler. An imported engine could do neither.
 
 ### The honest part
 
-"Write everything" is a direction, not a fact. Five dependencies are listed
-above, and each is a small admission that the line has to sit somewhere. What
+"Write everything" is a direction, not a fact. The dependencies listed above
+are each a small admission that the line has to sit somewhere. What
 the principle forbids is drifting: a dependency added because it was convenient,
 on a path we care about, doing work we could have done.
 

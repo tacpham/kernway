@@ -264,7 +264,7 @@ fn utf8(b: &[u8]) -> String {
 }
 
 fn hex(b: &[u8]) -> String {
-    b.iter().map(|x| format!("{x:02X}")).collect()
+    kernway_codec::hex::encode_upper(b)
 }
 
 fn json_number(b: &[u8]) -> R<String> {
