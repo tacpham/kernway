@@ -310,7 +310,9 @@ fn socks5_proxy_prose_tests() {
     let (Some(rs), Some(tls_dir)) = (env("KERNWAY_MONGO_RS_URL"), env("KERNWAY_MONGO_TLS_DIR")) else { return };
     let hosts = rs.trim_start_matches("mongodb://").split(['/', '?']).next().unwrap().to_string();
     let member = hosts.split(',').next().unwrap().to_string();
-    let maps = vec![("localhost:12345".to_string(), member), ("localhost:12346".to_string(), "localhost:27101".to_string())];
+    // The TLS server by its IPv4 address: native mongod binds 127.0.0.1 for
+    // `localhost`, and on Windows a refused ::1 first costs ~2 s per attempt.
+    let maps = vec![("localhost:12345".to_string(), member), ("localhost:12346".to_string(), "127.0.0.1:27101".to_string())];
     let auth = socks5_proxy::start(Some(("username", "p4ssw0rd")), maps.clone()).port;
     let open = socks5_proxy::start(None, maps).port;
     block(async move {
