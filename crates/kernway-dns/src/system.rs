@@ -125,11 +125,59 @@ pub fn parse_hosts(content: &str) -> HashMap<String, Vec<IpAddr>> {
     map
 }
 
-/// Load `/etc/resolv.conf`, falling back to the public resolvers on any error.
+/// The system's resolver configuration — **blocking** (a file read, and on
+/// Windows a registry query): call it on the blocking pool.
+///
+/// - `KERNWAY_DNS_SERVER=host:port` (or `[v6]:port`): that server only (tests);
+/// - Unix: `/etc/resolv.conf`;
+/// - Windows: the interfaces' configured and DHCP-assigned name servers;
+///
+/// falling back to the public resolvers when none is found.
 pub fn load_resolv_conf() -> ResolvConf {
+    if let Some(server) = std::env::var("KERNWAY_DNS_SERVER").ok().and_then(|s| s.parse::<SocketAddr>().ok()) {
+        return ResolvConf { servers: vec![server], ..ResolvConf::default() };
+    }
+    if cfg!(windows) {
+        let servers = windows_name_servers();
+        if servers.is_empty() {
+            return ResolvConf::default();
+        }
+        return ResolvConf { servers, ..ResolvConf::default() };
+    }
     std::fs::read_to_string("/etc/resolv.conf")
         .map(|c| parse_resolv_conf(&c))
         .unwrap_or_default()
+}
+
+/// Windows: the `NameServer` / `DhcpNameServer` values of every interface
+/// (`reg query …\Tcpip\Parameters\Interfaces /s`), deduplicated, in order.
+fn windows_name_servers() -> Vec<SocketAddr> {
+    let Ok(out) = std::process::Command::new("reg")
+        .args(["query", r"HKLM\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces", "/s"])
+        .output()
+    else {
+        return Vec::new();
+    };
+    parse_reg_name_servers(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// The name servers in `reg query` output.
+pub fn parse_reg_name_servers(text: &str) -> Vec<SocketAddr> {
+    let mut servers = Vec::new();
+    for line in text.lines() {
+        let t = line.trim();
+        for key in ["NameServer", "DhcpNameServer"] {
+            let Some(rest) = t.strip_prefix(key) else { continue };
+            let Some(v) = rest.trim().strip_prefix("REG_SZ") else { continue };
+            for ip in v.split([' ', ',']).map(str::trim).filter_map(|s| s.parse::<IpAddr>().ok()) {
+                let a = SocketAddr::new(ip, 53);
+                if !servers.contains(&a) {
+                    servers.push(a);
+                }
+            }
+        }
+    }
+    servers
 }
 
 /// Load the hosts file — `/etc/hosts`, or `%SystemRoot%\System32\drivers\etc\hosts`
@@ -153,6 +201,13 @@ fn hosts_path() -> std::path::PathBuf {
 mod tests {
     use super::*;
     use std::net::{Ipv4Addr, Ipv6Addr};
+
+    #[test]
+    fn windows_registry_name_servers() {
+        let out = "HKEY_LOCAL_MACHINE\\...\\{abc}\n    NameServer    REG_SZ    \n    DhcpNameServer    REG_SZ    10.0.0.1 10.0.0.2\n\nHKEY...\\{def}\n    NameServer    REG_SZ    1.1.1.1,10.0.0.1\n";
+        let got: Vec<String> = parse_reg_name_servers(out).iter().map(|a| a.to_string()).collect();
+        assert_eq!(got, ["10.0.0.1:53", "10.0.0.2:53", "1.1.1.1:53"]);
+    }
 
     #[test]
     fn parses_nameservers_in_order() {

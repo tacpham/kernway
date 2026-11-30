@@ -295,6 +295,7 @@ jobs:
           grep -q "unified/transactions: .* 0 failed" mongo.log
           grep -q "unified/versioned-api: 41 tests in 6 files — 41 passed, 0 failed" mongo.log
           grep -q "unified/run-command: .* 0 failed" mongo.log
+          grep -q "initial-dns-seedlist-discovery: 66 files — 66 passed, 0 failed" mongo.log
 
   # NATS is one static binary on every OS: the setup script downloads the
   # official release and starts plain / auth / token / TLS / mTLS servers and

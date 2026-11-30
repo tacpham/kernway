@@ -1,6 +1,8 @@
 //! Shared test helpers: the deployments of `tests/support/mongo-setup.sh`.
 #![allow(dead_code)]
 
+pub mod fake_dns;
+
 use std::future::Future;
 
 pub fn block<F: Future<Output = ()>>(f: F) {

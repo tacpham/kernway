@@ -231,6 +231,8 @@ impl Client {
 
     /// Connect with explicit options.
     pub async fn with_options(mut options: ClientOptions) -> Result<Self> {
+        // Options set in code are checked with the parsed ones.
+        options.check_combinations()?;
         // The Connection String spec asks for a WARN-level message per warning;
         // they hold no text from the URI.
         for w in &options.warnings {
@@ -390,7 +392,7 @@ impl Client {
             return;
         }
         self.inner.srv_checked.set(Some(Instant::now()));
-        if let Ok(hosts) = crate::dns::srv_hosts(&name, &o.srv_service_name, o.srv_max_hosts).await {
+        if let Ok(hosts) = crate::dns::srv_hosts(o, &name).await {
             let added: Vec<Address> = {
                 let mut t = self.inner.topology.borrow_mut();
                 let mut added = Vec::new();

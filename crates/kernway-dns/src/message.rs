@@ -14,6 +14,10 @@ pub const TYPE_A: u16 = 1;
 pub const TYPE_AAAA: u16 = 28;
 /// Query type: a canonical-name (alias) record.
 pub const TYPE_CNAME: u16 = 5;
+/// `TXT` record type (RFC 1035).
+pub const TYPE_TXT: u16 = 16;
+/// `SRV` record type (RFC 2782).
+pub const TYPE_SRV: u16 = 33;
 /// Pseudo-record type for EDNS0 (RFC 6891) — carried in the additional section.
 const TYPE_OPT: u16 = 41;
 /// Internet class.
@@ -40,6 +44,31 @@ pub struct ResolvedAddr {
     pub ttl: u32,
 }
 
+/// An `SRV` or `TXT` record of the answer section.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Record {
+    /// `SRV` (RFC 2782).
+    Srv {
+        /// Priority.
+        priority: u16,
+        /// Weight.
+        weight: u16,
+        /// Port.
+        port: u16,
+        /// Target host, as given (no trailing dot).
+        target: String,
+        /// Time-to-live in seconds.
+        ttl: u32,
+    },
+    /// `TXT`: its character strings, in order (RFC 1035 §3.3.14).
+    Txt {
+        /// The strings.
+        strings: Vec<Vec<u8>>,
+        /// Time-to-live in seconds.
+        ttl: u32,
+    },
+}
+
 /// The useful contents of a parsed DNS response.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Response {
@@ -51,6 +80,8 @@ pub struct Response {
     pub rcode: u8,
     /// A/AAAA records from the answer section, in received order.
     pub addresses: Vec<ResolvedAddr>,
+    /// SRV / TXT records from the answer section, in received order.
+    pub records: Vec<Record>,
 }
 
 /// Encode a standard recursive query for `name` of type `qtype` (`TYPE_A` /
@@ -256,14 +287,38 @@ pub fn parse_response(buf: &[u8]) -> Result<Response, DnsError> {
     // Walk the answer section, collecting A/AAAA records. CNAMEs are skipped —
     // a recursive server returns the final addresses alongside the CNAME chain.
     let mut addresses = Vec::new();
+    let mut records = Vec::new();
     for _ in 0..ancount {
         r.skip_name()?;
         let rtype = r.u16()?;
         let _class = r.u16()?;
         let ttl = r.u32()?;
         let rdlen = r.u16()? as usize;
+        let start = r.pos;
         let rdata = r.take(rdlen)?;
         match rtype {
+            TYPE_SRV if rdlen >= 7 => {
+                let mut sr = Reader { buf, pos: start };
+                let priority = sr.u16()?;
+                let weight = sr.u16()?;
+                let port = sr.u16()?;
+                let target = sr.name()?;
+                if sr.pos > start + rdlen {
+                    return Err(DnsError::Truncated);
+                }
+                records.push(Record::Srv { priority, weight, port, target, ttl });
+            }
+            TYPE_TXT => {
+                let mut strings = Vec::new();
+                let mut i = 0;
+                while i < rdata.len() {
+                    let n = rdata[i] as usize;
+                    let s = rdata.get(i + 1..i + 1 + n).ok_or(DnsError::Truncated)?;
+                    strings.push(s.to_vec());
+                    i += 1 + n;
+                }
+                records.push(Record::Txt { strings, ttl });
+            }
             TYPE_A if rdlen == 4 => {
                 let ip = Ipv4Addr::new(rdata[0], rdata[1], rdata[2], rdata[3]);
                 addresses.push(ResolvedAddr { ip: IpAddr::V4(ip), ttl });
@@ -279,7 +334,7 @@ pub fn parse_response(buf: &[u8]) -> Result<Response, DnsError> {
         }
     }
 
-    Ok(Response { id, truncated, rcode, addresses })
+    Ok(Response { id, truncated, rcode, addresses, records })
 }
 
 #[cfg(test)]
@@ -371,6 +426,33 @@ mod tests {
             buf.extend_from_slice(rdata);
         }
         buf
+    }
+
+    #[test]
+    fn parse_extracts_srv_and_txt_records() {
+        let mut srv = vec![0, 1, 0, 5, 0x69, 0x89]; // priority 1, weight 5, port 27017
+        encode_name(&mut srv, "Host1.Example.COM").unwrap();
+        // A pointer back to the question name ("example.com" at offset 12 + 6).
+        let mut srv2 = vec![0, 0, 0, 0, 0x69, 0x8a, 5, b'h', b'o', b's', b't', b'2', 0xc0, 12];
+        srv2.truncate(14);
+        let txt: &[u8] = b"\x0areplicaS=1\x03et=\x00";
+        let buf = build_response(
+            7,
+            "example.com",
+            &[("_mongodb._tcp.example.com", TYPE_SRV, &srv), ("_mongodb._tcp.example.com", TYPE_SRV, &srv2), ("example.com", TYPE_TXT, txt)],
+        );
+        let r = parse_response(&buf).unwrap();
+        assert_eq!(
+            r.records,
+            vec![
+                Record::Srv { priority: 1, weight: 5, port: 27017, target: "Host1.Example.COM".into(), ttl: 300 },
+                Record::Srv { priority: 0, weight: 0, port: 27018, target: "host2.example.com".into(), ttl: 300 },
+                Record::Txt { strings: vec![b"replicaS=1".to_vec(), b"et=".to_vec(), b"".to_vec()], ttl: 300 },
+            ]
+        );
+        // A TXT string longer than its record is refused.
+        let bad = build_response(7, "example.com", &[("example.com", TYPE_TXT, b"\x09short")]);
+        assert_eq!(parse_response(&bad), Err(DnsError::Truncated));
     }
 
     #[test]

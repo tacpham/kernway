@@ -194,12 +194,13 @@ impl Resolver {
     }
 
     /// One query→reply exchange with a single nameserver.
-    async fn query_one(
-        &self,
-        server: SocketAddr,
-        host: &str,
-        qtype: u16,
-    ) -> Result<Vec<ResolvedAddr>, DnsError> {
+    async fn query_one(&self, server: SocketAddr, host: &str, qtype: u16) -> Result<Vec<ResolvedAddr>, DnsError> {
+        Ok(self.exchange(server, host, qtype).await?.addresses)
+    }
+
+    /// One query→reply exchange with a single nameserver: UDP (EDNS0), and TCP
+    /// when the answer comes back truncated.
+    async fn exchange(&self, server: SocketAddr, host: &str, qtype: u16) -> Result<crate::message::Response, DnsError> {
         let id = random_id();
         let query = encode_query_edns(id, host, qtype, EDNS_UDP_SIZE)?;
 
@@ -237,17 +238,12 @@ impl Resolver {
         if resp.truncated {
             return self.query_tcp(server, host, qtype).await;
         }
-        Ok(resp.addresses)
+        Ok(resp)
     }
 
     /// The same query over TCP (RFC 1035 §4.2.2): a 2-byte big-endian length
     /// prefix in front of the message, both ways. Used only as a TC-bit fallback.
-    async fn query_tcp(
-        &self,
-        server: SocketAddr,
-        host: &str,
-        qtype: u16,
-    ) -> Result<Vec<ResolvedAddr>, DnsError> {
+    async fn query_tcp(&self, server: SocketAddr, host: &str, qtype: u16) -> Result<crate::message::Response, DnsError> {
         let id = random_id();
         let query = encode_query(id, host, qtype)?;
         let mut framed = Vec::with_capacity(query.len() + 2);
@@ -286,7 +282,46 @@ impl Resolver {
             RCODE_NXDOMAIN => return Err(DnsError::NameNotFound),
             other => return Err(DnsError::ServerFailure(other)),
         }
-        Ok(resp.addresses)
+        Ok(resp)
+    }
+
+    /// The `SRV` or `TXT` records of `name` — taken as absolute (no search
+    /// domains, no cache): the first nameserver that answers decides.
+    async fn records(&self, name: &str, qtype: u16) -> Result<Vec<crate::message::Record>, DnsError> {
+        if self.servers.is_empty() {
+            return Err(DnsError::Io("no nameservers configured".into()));
+        }
+        let name = name.trim_end_matches('.');
+        let mut last = DnsError::NoAddresses;
+        for _ in 0..self.attempts {
+            for &server in &self.servers {
+                match self.exchange(server, name, qtype).await {
+                    Ok(resp) => return Ok(resp.records),
+                    Err(DnsError::NameNotFound) => return Err(DnsError::NameNotFound),
+                    Err(e) => last = e,
+                }
+            }
+        }
+        Err(last)
+    }
+
+    /// The `SRV` records of `name` (e.g. `_mongodb._tcp.cluster0.example.net`),
+    /// in the order received. An empty list: the name exists, without SRV.
+    pub async fn lookup_srv(&self, name: &str) -> Result<Vec<crate::message::Record>, DnsError> {
+        Ok(self.records(name, crate::message::TYPE_SRV).await?.into_iter().filter(|r| matches!(r, crate::message::Record::Srv { .. })).collect())
+    }
+
+    /// The `TXT` records of `name`, each as its list of character strings.
+    pub async fn lookup_txt(&self, name: &str) -> Result<Vec<Vec<Vec<u8>>>, DnsError> {
+        Ok(self
+            .records(name, crate::message::TYPE_TXT)
+            .await?
+            .into_iter()
+            .filter_map(|r| match r {
+                crate::message::Record::Txt { strings, .. } => Some(strings),
+                crate::message::Record::Srv { .. } => None,
+            })
+            .collect())
     }
 }
 

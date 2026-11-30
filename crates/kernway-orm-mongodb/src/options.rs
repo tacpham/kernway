@@ -250,6 +250,18 @@ pub struct ClientOptions {
     pub srv_max_hosts: usize,
     /// `srvServiceName`.
     pub srv_service_name: String,
+    /// `srvAllowedHostsSuffix`, normalized (`.mydomain.net`): every SRV
+    /// target must end with it, instead of sharing the SRV name's domain.
+    /// **WARNING: modifying the default SRV domain name validation can
+    /// create vulnerabilities.**
+    pub srv_allowed_hosts_suffix: Option<String>,
+    /// A callback that alone decides whether an SRV target is acceptable
+    /// (instead of every default check). **WARNING: modifying the default SRV
+    /// domain name validation can create vulnerabilities.**
+    pub srv_host_validator: Option<SrvHostValidator>,
+    /// `authSource` as given (connection string or TXT record), also applied
+    /// to the credential.
+    pub auth_source: Option<String>,
     /// Default database (the URL path).
     pub default_database: Option<String>,
     /// Credentials.
@@ -312,6 +324,9 @@ impl Default for ClientOptions {
             srv: None,
             srv_max_hosts: 0,
             srv_service_name: "mongodb".into(),
+            srv_allowed_hosts_suffix: None,
+            srv_host_validator: None,
+            auth_source: None,
             default_database: None,
             credential: None,
             tls: None,
@@ -454,6 +469,38 @@ impl Warn<'_> {
     }
 }
 
+/// A callback deciding whether an SRV target host is acceptable — the
+/// Initial DNS Seedlist Discovery spec's `srvHostValidator`. It receives the
+/// normalized host name (no trailing dot, A-label, lowercase) and its answer
+/// is the whole verdict. **WARNING: modifying the default SRV domain name
+/// validation can create vulnerabilities.**
+#[derive(Clone)]
+pub struct SrvHostValidator(std::rc::Rc<dyn Fn(&str) -> bool>);
+
+impl SrvHostValidator {
+    /// Wrap a validator.
+    pub fn new(f: impl Fn(&str) -> bool + 'static) -> Self {
+        SrvHostValidator(std::rc::Rc::new(f))
+    }
+
+    /// Whether `host` is acceptable.
+    pub fn accepts(&self, host: &str) -> bool {
+        (self.0)(host)
+    }
+}
+
+impl std::fmt::Debug for SrvHostValidator {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SrvHostValidator(..)")
+    }
+}
+
+impl PartialEq for SrvHostValidator {
+    fn eq(&self, other: &Self) -> bool {
+        std::rc::Rc::ptr_eq(&self.0, &other.0)
+    }
+}
+
 /// A declared Stable API version (the Stable API spec's `ServerApi`):
 /// immutable once the client is built, and inherited by every database,
 /// collection, operation and `run_command` — nothing can override it.
@@ -548,7 +595,6 @@ impl ClientOptions {
         "proxyUsername",
         "serverMonitoringMode",
         "serverSelectionTryOnce",
-        "srvAllowedHostsSuffix",
         "timeoutMS",
         "tlsCertificateKeyFilePassword",
         "tlsDisableCertificateRevocationCheck",
@@ -608,8 +654,10 @@ impl ClientOptions {
                 return Err(Error::config("mongodb+srv:// takes a host name without a port"));
             }
             let name = decode_part(hostlist, "SRV host name")?;
-            if name.split('.').filter(|p| !p.is_empty()).count() < 2 {
-                return Err(Error::config("an SRV host name needs at least two dot-separated parts"));
+            // Any number of parts: a name with fewer than three is its own
+            // domain (the Initial DNS Seedlist Discovery spec, prose test 1).
+            if name.split('.').any(str::is_empty) {
+                return Err(Error::config(format!("SRV host name {name:?} has an empty label")));
             }
             o.srv = Some(name.to_ascii_lowercase());
             o.hosts.clear();
@@ -934,13 +982,16 @@ impl ClientOptions {
                         o.overload_retargeting = b;
                     }
                 }
-                "srvMaxHosts" | "srvServiceName" if !srv => {
+                "srvMaxHosts" | "srvServiceName" | "srvAllowedHostsSuffix" if !srv => {
                     return Err(Error::config(format!("option '{name}' applies only to mongodb+srv://")));
                 }
                 "srvMaxHosts" => {
                     if let Some(n) = int(&mut warn, 0, i32::MAX as i64, "a non-negative number (0: no limit)") {
                         o.srv_max_hosts = n as usize;
                     }
+                }
+                "srvAllowedHostsSuffix" => {
+                    o.srv_allowed_hosts_suffix = Some(crate::dns::allowed_hosts_suffix(v)?);
                 }
                 "srvServiceName" => {
                     let ok = !v.is_empty() && v.len() <= 15 && v.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-');
@@ -1012,6 +1063,7 @@ impl ClientOptions {
                 c.mechanism = Some(m);
             }
         }
+        o.auth_source = auth_source.clone();
         if let (Some(c), Some(src)) = (&mut cred, auth_source) {
             c.source = src;
         }
@@ -1029,13 +1081,26 @@ impl ClientOptions {
                 return Err(Error::config("directConnection=true takes exactly one host"));
             }
         }
-        if o.load_balanced && (o.hosts.len() > 1 || o.replica_set.is_some() || o.direct_connection == Some(true)) {
+        o.check_combinations()?;
+        Ok(o)
+    }
+
+    /// Option combinations the specs forbid — checked after parsing, and
+    /// again once an SRV lookup has filled in the hosts and TXT options.
+    pub(crate) fn check_combinations(&self) -> Result<()> {
+        if self.load_balanced && (self.hosts.len() > 1 || self.replica_set.is_some() || self.direct_connection == Some(true)) {
             return Err(Error::config("loadBalanced=true takes one host, no replicaSet, no directConnection"));
         }
-        if o.srv_max_hosts > 0 && (o.replica_set.is_some() || o.load_balanced) {
+        if self.srv_max_hosts > 0 && (self.replica_set.is_some() || self.load_balanced) {
             return Err(Error::config("srvMaxHosts cannot be combined with replicaSet or loadBalanced=true"));
         }
-        Ok(o)
+        if self.srv_allowed_hosts_suffix.is_some() && self.srv_host_validator.is_some() {
+            return Err(Error::config("srvAllowedHostsSuffix and srvHostValidator cannot both be set"));
+        }
+        if self.srv.is_none() && (self.srv_host_validator.is_some() || self.srv_allowed_hosts_suffix.is_some()) {
+            return Err(Error::config("srvHostValidator / srvAllowedHostsSuffix apply only to mongodb+srv://"));
+        }
+        Ok(())
     }
 
 

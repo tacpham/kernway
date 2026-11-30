@@ -202,97 +202,23 @@ fn host_names_resolve_off_the_reactor() {
     });
 }
 
-/// A DNS server over TCP answering SRV / TXT for `*.kw.test`.
-async fn fake_dns(listener: &mut rt_net::AsyncTcpListener) {
-    loop {
-        let Ok((mut s, _)) = listener.accept().await else { return };
-        rt_core::spawn(async move {
-            let mut buf = vec![0u8; 512];
-            let mut got = 0;
-            while got < 2 || got < 2 + u16::from_be_bytes([buf[0], buf[1]]) as usize {
-                match s.read(&mut buf[got..]).await {
-                    Ok(0) | Err(_) => return,
-                    Ok(n) => got += n,
-                }
-            }
-            let q = &buf[2..got];
-            let id = [q[0], q[1]];
-            // Question name.
-            let mut pos = 12;
-            let mut labels = Vec::new();
-            while q[pos] != 0 {
-                let n = q[pos] as usize;
-                labels.push(String::from_utf8_lossy(&q[pos + 1..pos + 1 + n]).into_owned());
-                pos += 1 + n;
-            }
-            let qtype = u16::from_be_bytes([q[pos + 1], q[pos + 2]]);
-            let question = &q[12..pos + 5];
-            let name = labels.join(".");
-            let mut answers: Vec<(u16, Vec<u8>)> = Vec::new();
-            let enc = |n: &str| {
-                let mut v = Vec::new();
-                for l in n.split('.') {
-                    v.push(l.len() as u8);
-                    v.extend_from_slice(l.as_bytes());
-                }
-                v.push(0);
-                v
-            };
-            match (qtype, name.as_str()) {
-                (33, "_mongodb._tcp.rs.kw.test") => {
-                    for (prio, port, host) in [(1u16, 27111u16, "a.kw.test"), (1, 27112, "b.kw.test")] {
-                        let mut r = Vec::new();
-                        r.extend_from_slice(&prio.to_be_bytes());
-                        r.extend_from_slice(&5u16.to_be_bytes());
-                        r.extend_from_slice(&port.to_be_bytes());
-                        r.extend_from_slice(&enc(host));
-                        answers.push((33, r));
-                    }
-                }
-                (33, "_mongodb._tcp.evil.kw.test") => {
-                    let mut r = vec![0, 1, 0, 0, 0x69, 0x8f];
-                    r.extend_from_slice(&enc("mongo.attacker.example"));
-                    answers.push((33, r));
-                }
-                (16, "rs.kw.test") => {
-                    let t = b"replicaSet=rs0&authSource=other";
-                    let mut r = vec![t.len() as u8];
-                    r.extend_from_slice(t);
-                    answers.push((16, r));
-                }
-                _ => {}
-            }
-            let rcode: u16 = if answers.is_empty() && !name.starts_with("_mongodb") && qtype == 33 { 3 } else { 0 };
-            let mut m = Vec::new();
-            m.extend_from_slice(&id);
-            m.extend_from_slice(&(0x8180u16 | rcode).to_be_bytes());
-            m.extend_from_slice(&1u16.to_be_bytes());
-            m.extend_from_slice(&(answers.len() as u16).to_be_bytes());
-            m.extend_from_slice(&[0, 0, 0, 0]);
-            m.extend_from_slice(question);
-            for (t, rd) in answers {
-                m.extend_from_slice(&[0xc0, 12]);
-                m.extend_from_slice(&t.to_be_bytes());
-                m.extend_from_slice(&1u16.to_be_bytes());
-                m.extend_from_slice(&300u32.to_be_bytes());
-                m.extend_from_slice(&(rd.len() as u16).to_be_bytes());
-                m.extend_from_slice(&rd);
-            }
-            let mut out = (m.len() as u16).to_be_bytes().to_vec();
-            out.extend_from_slice(&m);
-            let _ = s.write_all(&out).await;
-        });
-    }
-}
-
 #[test]
 fn srv_connection_strings() {
+    use common::fake_dns::{self, Answer};
+    let _env = fake_dns::env_lock();
     block(async move {
-        let mut listener = rt_net::AsyncTcpListener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
-        let port = listener.local_addr().unwrap().port();
-        // The variable is read at query time; the test owns this process's env.
+        let port = fake_dns::start(
+            [
+                ("_mongodb._tcp.rs.kw.test", vec![Answer::Srv(vec![(27111, "a.kw.test"), (27112, "b.kw.test")])]),
+                ("rs.kw.test", vec![Answer::Txt(vec![vec!["replicaSet=rs0&authSource=other"]])]),
+                ("_mongodb._tcp.evil.kw.test", vec![Answer::Srv(vec![(27017, "mongo.attacker.example")])]),
+                ("none.kw.test", vec![]),
+            ]
+            .into_iter()
+            .collect(),
+        );
+        // The variable is read when the resolver is built; the test owns this process's env.
         unsafe { std::env::set_var("KERNWAY_DNS_SERVER", format!("127.0.0.1:{port}")) };
-        rt_core::spawn(async move { fake_dns(&mut listener).await });
         let mut o = ClientOptions::parse("mongodb+srv://u:p@rs.kw.test/db?retryWrites=false").unwrap();
         o.resolve_srv().await.unwrap();
         assert_eq!(o.hosts, [Address::Tcp("a.kw.test".into(), 27111), Address::Tcp("b.kw.test".into(), 27112)]);
@@ -300,9 +226,8 @@ fn srv_connection_strings() {
         assert_eq!(o.credential.as_ref().unwrap().source, "other", "authSource from TXT");
         assert!(o.tls.is_some(), "SRV implies TLS");
         let mut o = ClientOptions::parse("mongodb+srv://rs.kw.test/?srvMaxHosts=1&tls=false").unwrap();
-        o.resolve_srv().await.unwrap();
-        assert_eq!(o.hosts.len(), 1);
-        assert!(o.tls.is_none());
+        // srvMaxHosts with the TXT record's replicaSet is refused after the lookup.
+        assert!(o.resolve_srv().await.is_err());
         // Targets must lie inside the SRV name's domain.
         let mut o = ClientOptions::parse("mongodb+srv://evil.kw.test/").unwrap();
         let err = o.resolve_srv().await.unwrap_err();
@@ -310,9 +235,66 @@ fn srv_connection_strings() {
         // No records at all.
         let mut o = ClientOptions::parse("mongodb+srv://none.kw.test/").unwrap();
         assert!(o.resolve_srv().await.is_err());
-        assert!(ClientOptions::parse("mongodb+srv://kw.test/").is_ok());
-        let mut o = ClientOptions::parse("mongodb+srv://kw.test/").unwrap();
-        assert!(o.resolve_srv().await.unwrap_err().to_string().contains("three parts"));
+        unsafe { std::env::remove_var("KERNWAY_DNS_SERVER") };
+    });
+}
+
+/// The Initial DNS Seedlist Discovery spec's prose tests, against a stub DNS.
+#[test]
+fn seedlist_discovery_prose_tests() {
+    use common::fake_dns::{self, Answer};
+    let _env = fake_dns::env_lock();
+    block(async move {
+        let srv = |t: &'static str| vec![Answer::Srv(vec![(27017, t)])];
+        let port = fake_dns::start(
+            [
+                ("_mongodb._tcp.localhost", srv("localhost.mongodb")),
+                ("_mongodb._tcp.mongo.local", srv("test_1.evil.local")),
+                ("_mongodb._tcp.blogs.mongodb.com", srv("blogs.evil.com")),
+            ]
+            .into_iter()
+            .collect(),
+        );
+        unsafe { std::env::set_var("KERNWAY_DNS_SERVER", format!("127.0.0.1:{port}")) };
+        // 1. Fewer than three parts are allowed before resolution.
+        for uri in ["mongodb+srv://localhost", "mongodb+srv://mongo.local"] {
+            assert!(ClientOptions::parse(uri).is_ok(), "{uri}");
+        }
+        // 2. A returned address outside the SRV's domain is refused.
+        for uri in ["mongodb+srv://localhost", "mongodb+srv://mongo.local", "mongodb+srv://blogs.mongodb.com"] {
+            let mut o = ClientOptions::parse(uri).unwrap();
+            assert!(o.resolve_srv().await.is_err(), "{uri}");
+        }
+        // 5. srvHostValidator replaces the default verification: accepting all.
+        let mut o = ClientOptions::parse("mongodb+srv://blogs.mongodb.com").unwrap();
+        o.srv_host_validator = Some(SrvHostValidator::new(|_| true));
+        o.resolve_srv().await.unwrap();
+        assert_eq!(o.hosts, [Address::Tcp("blogs.evil.com".into(), 27017)]);
+        // 6. …and rejecting a host the default verification would accept.
+        unsafe { std::env::remove_var("KERNWAY_DNS_SERVER") };
+        let port = fake_dns::start(
+            [("_mongodb._tcp.blogs.mongodb.com", srv("cluster.mongodb.com")), ("_mongodb._tcp.mongo.local", srv("mongo.local"))].into_iter().collect(),
+        );
+        unsafe { std::env::set_var("KERNWAY_DNS_SERVER", format!("127.0.0.1:{port}")) };
+        let mut o = ClientOptions::parse("mongodb+srv://blogs.mongodb.com").unwrap();
+        o.resolve_srv().await.unwrap();
+        o.srv_host_validator = Some(SrvHostValidator::new(|_| false));
+        assert!(o.resolve_srv().await.is_err(), "the validator's no is final");
+        // 5 (second case) and 3: an SRV name returned as itself.
+        let mut o = ClientOptions::parse("mongodb+srv://mongo.local").unwrap();
+        assert!(o.resolve_srv().await.is_err(), "identical to a two-part SRV name");
+        let mut o = ClientOptions::parse("mongodb+srv://mongo.local").unwrap();
+        o.srv_host_validator = Some(SrvHostValidator::new(|_| true));
+        o.resolve_srv().await.unwrap();
+        assert_eq!(o.hosts, [Address::Tcp("mongo.local".into(), 27017)]);
+        // Both a validator and srvAllowedHostsSuffix: an error.
+        let mut o = ClientOptions::parse("mongodb+srv://mongo.local/?srvAllowedHostsSuffix=mongo.local").unwrap();
+        o.srv_host_validator = Some(SrvHostValidator::new(|_| true));
+        assert!(o.resolve_srv().await.is_err());
+        // A validator on a non-SRV connection string: an error.
+        let mut o = ClientOptions::parse("mongodb://localhost").unwrap();
+        o.srv_host_validator = Some(SrvHostValidator::new(|_| true));
+        assert!(Client::with_options(o).await.is_err());
         unsafe { std::env::remove_var("KERNWAY_DNS_SERVER") };
     });
 }
