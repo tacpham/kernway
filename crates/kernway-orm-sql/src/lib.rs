@@ -31,6 +31,7 @@ mod param;
 mod query;
 mod raw;
 mod repository;
+pub mod schema;
 mod select;
 mod transaction;
 mod value_de;

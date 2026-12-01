@@ -47,6 +47,9 @@ pub mod pool;
 pub mod value;
 #[cfg(feature = "mysql")]
 pub mod backend;
+// Declarative schema support (KEP-0009).
+#[cfg(feature = "mysql")]
+pub mod schema;
 #[cfg(feature = "mysql")]
 pub mod driver;
 
