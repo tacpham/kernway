@@ -40,6 +40,7 @@ members = [
     "crates/kernway-sse",
     "crates/kernway-scheduler",
     "crates/kernway-events",
+    "crates/kernway-resilience",
     "crates/kernway-log",
     "crates/kernway-config",
     "crates/kernway-validation",
@@ -175,6 +176,7 @@ kernway-openapi      = { path = "crates/kernway-openapi" }
 kernway-sse          = { path = "crates/kernway-sse" }
 kernway-scheduler    = { path = "crates/kernway-scheduler" }
 kernway-events       = { path = "crates/kernway-events" }
+kernway-resilience   = { path = "crates/kernway-resilience" }
 kernway-log          = { path = "crates/kernway-log" }
 kernway-config       = { path = "crates/kernway-config" }
 kernway-validation   = { path = "crates/kernway-validation" }

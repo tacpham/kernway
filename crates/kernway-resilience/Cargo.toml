@@ -1,0 +1,20 @@
+[package]
+name        = "kernway-resilience"
+description = "Kernway resilience policies — retry with backoff and jitter, circuit breaker"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+rt-core = { workspace = true }   # timer for backoff waits
+
+[lints]
+workspace = true
+
+# docs.rs builds with every feature on, so feature-gated items still appear.
+[package.metadata.docs.rs]
+all-features = true

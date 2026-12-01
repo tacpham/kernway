@@ -1166,6 +1166,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "kernway-resilience"
+version = "0.1.0"
+dependencies = [
+ "rt-core",
+]
+
+[[package]]
 name = "kernway-s3"
 version = "0.1.0"
 dependencies = [
