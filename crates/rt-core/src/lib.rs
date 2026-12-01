@@ -38,6 +38,7 @@ pub mod executor;
 pub mod mailbox;
 pub mod reactor;
 pub mod shutdown;
+pub mod state;
 pub mod sys;
 pub mod task;
 pub mod time;
@@ -47,6 +48,7 @@ pub use executor::{spawn, try_handle, try_with_reactor, with_reactor, Executor, 
 pub use mailbox::{mailbox, MailboxReceiver, MailboxSender, TryRecvError, TrySendError};
 pub use reactor::{Direction, Reactor};
 pub use shutdown::{until_shutdown, Shutdown};
+pub use state::{PerShard, SharedMap, Snapshot};
 pub use sys::{default_shard_count, on_interrupt, pin_current_thread_to_core};
 pub use task::TaskId;
 pub use time::{sleep, timeout, Elapsed};
