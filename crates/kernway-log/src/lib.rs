@@ -212,6 +212,21 @@ impl Context {
     pub fn is_empty(&self) -> bool {
         self.fields.is_empty()
     }
+
+    /// The context active right now (the fields of every enclosing [`scope`]), to
+    /// extend with more: a nested scope *replaces* the active context, so a layer that
+    /// adds `trace` inside one that set `req` starts from `Context::inherit()` to keep
+    /// both.
+    #[must_use]
+    pub fn inherit() -> Self {
+        current().map(|c| (*c).clone()).unwrap_or_default()
+    }
+
+    /// The value of `key`, if set.
+    #[must_use]
+    pub fn get(&self, key: &str) -> Option<&str> {
+        self.fields.iter().rev().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
+    }
 }
 
 thread_local! {

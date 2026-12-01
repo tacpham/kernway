@@ -106,6 +106,10 @@ pub struct AppBuilder {
     tls: Option<crate::tls::TlsSource>,
     keep_alive: KeepAliveConfig,
     drain: Duration,
+    /// Readiness checks, their timeout, and where liveness/readiness are served.
+    readiness: Vec<crate::health::Check>,
+    readiness_timeout: Duration,
+    health_paths: Option<(String, String)>,
     /// Set with `limits`; otherwise read from `server.limits.*` at `build`.
     limits: Option<ServerLimits>,
     /// Beans to swap in at `build`, after every other registration (`override_bean`).
@@ -150,6 +154,9 @@ impl AppBuilder {
             tls: None,
             keep_alive: KeepAliveConfig::default(),
             drain: rt_net::DEFAULT_DRAIN_TIMEOUT,
+            readiness: Vec::new(),
+            readiness_timeout: crate::health::DEFAULT_CHECK_TIMEOUT,
+            health_paths: None,
             limits: None,
             overrides: Vec::new(),
             config: None,
@@ -287,6 +294,33 @@ impl AppBuilder {
     /// of such a bean, use `AppContext::replace_instance` before `refresh`.
     pub fn override_bean<T: std::any::Any + Send + Sync + 'static>(mut self, instance: Arc<T>) -> Self {
         self.overrides.push(Box::new(move |context| context.replace_instance(instance)));
+        self
+    }
+
+    /// Add a readiness check: `/ready` answers `200` only while every check returns
+    /// `Ok` within the timeout (see [`health`](crate::health)). `check` runs on the
+    /// shard that received the probe, so it uses that shard's pools.
+    pub fn readiness_check<F, Fut>(mut self, name: &str, check: F) -> Self
+    where
+        F: Fn() -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = Result<(), String>> + 'static,
+    {
+        self.readiness.push(crate::health::Check::new(name, check));
+        self
+    }
+
+    /// How long one readiness check may take before it counts as down (default
+    /// [`DEFAULT_CHECK_TIMEOUT`](crate::health::DEFAULT_CHECK_TIMEOUT)).
+    pub fn readiness_timeout(mut self, timeout: Duration) -> Self {
+        self.readiness_timeout = timeout;
+        self
+    }
+
+    /// Serve liveness at `live` and readiness at `ready` (e.g. `"/health"`,
+    /// `"/ready"`) — see [`health`](crate::health). Readiness turns `503` the moment
+    /// shutdown begins, so a load balancer drains this instance first.
+    pub fn health_endpoints(mut self, live: &str, ready: &str) -> Self {
+        self.health_paths = Some((live.to_string(), ready.to_string()));
         self
     }
 
@@ -500,12 +534,28 @@ impl AppBuilder {
             (Some(sf), true) => Some(Arc::new((*sf).clone().precompressed())),
             (other, _) => other,
         };
+        let shutdown = Shutdown::new();
+        if let Some((live, ready)) = self.health_paths.take() {
+            self.router.add("GET", &live, crate::router::IntoHandler::<()>::into_handler(|_req: kernway_core::request::Request, _scope: &RequestScope| async {
+                crate::health::liveness()
+            }));
+            let checks = Arc::new(std::mem::take(&mut self.readiness));
+            let (timeout, draining) = (self.readiness_timeout, shutdown.clone());
+            self.router.add(
+                "GET",
+                &ready,
+                crate::router::IntoHandler::<()>::into_handler(move |_req: kernway_core::request::Request, _scope: &RequestScope| {
+                    let (checks, draining) = (Arc::clone(&checks), draining.clone());
+                    async move { crate::health::readiness(&checks, timeout, &draining).await }
+                }),
+            );
+        }
         KernwayApp {
             addr: self.addr,
             shards: self.shards,
             pin_shards,
             drain: self.drain,
-            shutdown: Shutdown::new(),
+            shutdown,
             router: Arc::new(self.router),
             context: Arc::new(self.context),
             middlewares: Arc::new(self.middlewares),

@@ -73,6 +73,8 @@ pub mod csrf;
 pub mod extract;
 /// Per-client bounds on time and resources (`server.limits.*`).
 pub mod limits;
+// Liveness / readiness endpoints.
+pub mod health;
 /// Synchronous middleware chain and the built-in layers.
 pub mod middleware;
 /// `Multipart` — a `multipart/form-data` request body (RFC 7578).
@@ -89,6 +91,8 @@ pub mod security;
 pub mod testing;
 /// Visitor tracking + ban middleware (`VisitorTracking`, `BanFilter`).
 pub mod tracking;
+// W3C Trace Context: Tracing + TraceContext.
+pub mod trace;
 /// `UploadFile` — a large request body streamed to a temp file.
 pub mod upload;
 
@@ -120,6 +124,7 @@ pub use compression::Compression;
 pub use cors::Cors;
 pub use deadline::{Deadline, RequestTimeout};
 pub use overload::ConcurrencyLimit;
+pub use trace::{TraceContext, Tracing};
 pub use cross_origin::{Corp, CrossOriginIsolation};
 pub use csrf::CsrfProtection;
 pub use kernway_security::SecurityHeaders;
