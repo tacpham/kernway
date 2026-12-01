@@ -400,8 +400,16 @@ struct EnterGuard;
 
 impl Drop for EnterGuard {
     fn drop(&mut self) {
-        CURRENT.with(|c| *c.borrow_mut() = None);
+        // During thread-local teardown CURRENT may already be gone: nothing to clear.
+        let _ = CURRENT.try_with(|c| *c.borrow_mut() = None);
     }
+}
+
+/// The current thread's executor, or `None` — also while thread-locals are being
+/// destroyed, when destructors (a socket, a timer) still ask. A panic there would be a
+/// panic inside a destructor during teardown, which aborts the process.
+fn current() -> Option<Rc<Inner>> {
+    CURRENT.try_with(|c| c.try_borrow().ok().and_then(|c| c.clone())).ok().flatten()
 }
 
 /// Spawn a future onto the executor running this thread.
@@ -419,11 +427,7 @@ where
 
 /// The current thread's executor handle, if one is running.
 pub fn try_handle() -> Option<Handle> {
-    CURRENT.with(|c| {
-        c.borrow().as_ref().map(|inner| Handle {
-            inner: Rc::clone(inner),
-        })
-    })
+    current().map(|inner| Handle { inner })
 }
 
 /// Run `f` against the current thread's reactor — the seam `rt-net` registers
@@ -447,8 +451,10 @@ pub(crate) fn with_timers<R>(f: impl FnOnce(&mut Timers) -> R) -> R {
 /// Like [`with_timers`], but `None` when no executor is running — what `Drop`
 /// needs, since a timer may outlive the shard that registered it.
 pub(crate) fn try_with_timers<R>(f: impl FnOnce(&mut Timers) -> R) -> Option<R> {
-    let inner = CURRENT.with(|c| c.borrow().clone())?;
-    let mut timers = inner.timers.borrow_mut();
+    let inner = current()?;
+    // Busy only when a destructor runs while the executor itself holds the heap
+    // (dropping tasks): skipping is right — the heap is going away.
+    let mut timers = inner.timers.try_borrow_mut().ok()?;
     Some(f(&mut timers))
 }
 
@@ -459,8 +465,8 @@ pub(crate) fn try_with_timers<R>(f: impl FnOnce(&mut Timers) -> R) -> Option<R> 
 /// executor has finished, and failing to deregister is harmless there — the
 /// reactor it was registered with is already gone.
 pub fn try_with_reactor<R>(f: impl FnOnce(&mut Reactor) -> R) -> Option<R> {
-    let inner = CURRENT.with(|c| c.borrow().clone())?;
-    let mut reactor = inner.reactor.borrow_mut();
+    let inner = current()?;
+    let mut reactor = inner.reactor.try_borrow_mut().ok()?;
     Some(f(&mut reactor))
 }
 
