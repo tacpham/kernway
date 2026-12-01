@@ -17,13 +17,14 @@ pub enum Change {
         /// The new column.
         column: Column,
     },
-    /// A column renamed per a `kw: renamed-from` hint (data kept).
+    /// A column renamed per a `kw: renamed-from` hint (data kept). The definition may
+    /// change with it; then the rename is classed like an [`AlterColumn`](Change::AlterColumn).
     RenameColumn {
         /// Table.
         table: String,
-        /// Current name.
-        from: String,
-        /// New name (with its desired definition).
+        /// The column as the database has it (its current name and definition).
+        from: Column,
+        /// New name with its desired definition.
         to: Column,
     },
     /// A column whose type, nullability or default differs.
@@ -48,6 +49,9 @@ pub enum Change {
         table: String,
         /// The constraint.
         fk: ForeignKey,
+        /// Whether the table is created in the same run (an engine that only declares
+        /// foreign keys inside `CREATE TABLE` has already done it).
+        new_table: bool,
     },
     /// An index whose definition changed: dropped and created again, in that order.
     RecreateIndex {
@@ -118,7 +122,7 @@ impl Change {
             Change::RenameColumn { table, to, .. } => format!("rename-column:{table}.{}", to.name),
             Change::AlterColumn { table, to, .. } => format!("alter-column:{table}.{}", to.name),
             Change::CreateIndex { table, index } => format!("create-index:{table}.{}", index.name),
-            Change::AddForeignKey { table, fk } => format!("add-foreign-key:{table}.{}", fk.name),
+            Change::AddForeignKey { table, fk, .. } => format!("add-foreign-key:{table}.{}", fk.name),
             Change::RecreateIndex { table, index } => format!("recreate-index:{table}.{}", index.name),
             Change::RecreateForeignKey { table, fk } => format!("recreate-foreign-key:{table}.{}", fk.name),
             Change::DropIndex { table, name } => format!("drop-index:{table}.{name}"),
@@ -133,9 +137,8 @@ impl Change {
     #[must_use]
     pub fn safety(&self) -> Safety {
         match self {
-            Change::CreateTable(_) | Change::CreateIndex { .. } | Change::AddForeignKey { .. } | Change::RenameColumn { .. } => {
-                Safety::Safe
-            }
+            Change::CreateTable(_) | Change::CreateIndex { .. } | Change::AddForeignKey { .. } => Safety::Safe,
+            Change::RenameColumn { from, to, .. } => alter_safety(from, to),
             Change::AddColumn { column, .. } => {
                 if column.nullable || column.default.is_some() || column.auto_increment {
                     Safety::Safe
@@ -167,13 +170,16 @@ impl fmt::Display for Change {
                 to.sql_type,
                 if to.nullable { "null" } else { "not null" }
             ),
-            Change::RenameColumn { table, from, to } => write!(f, "rename-column:{table}.{from} → {}", to.name),
+            Change::RenameColumn { table, from, to } => write!(f, "rename-column:{table}.{} → {}", from.name, to.name),
             other => f.write_str(&other.key()),
         }
     }
 }
 
 fn alter_safety(from: &Column, to: &Column) -> Safety {
+    if from.auto_increment != to.auto_increment {
+        return Safety::Held("changes whether the database generates the column's values");
+    }
     if !from.nullable && to.nullable {
         // Loosening nullability alone, or with a widening / default change.
     } else if from.nullable && !to.nullable {
@@ -264,10 +270,10 @@ pub fn diff(desired: &SchemaModel, actual: &SchemaModel, ignore: &[&str]) -> Vec
                         columns.push(Change::AlterColumn { table: name.clone(), from: cur.clone(), to: col.clone() });
                     }
                 }
-                None => match col.renamed_from.as_deref().filter(|old| have.column(old).is_some()) {
+                None => match col.renamed_from.as_deref().and_then(|old| have.column(old)) {
                     Some(old) => {
-                        renamed_away.push(old);
-                        columns.push(Change::RenameColumn { table: name.clone(), from: old.to_string(), to: col.clone() });
+                        renamed_away.push(old.name.as_str());
+                        columns.push(Change::RenameColumn { table: name.clone(), from: old.clone(), to: col.clone() });
                     }
                     None => columns.push(Change::AddColumn { table: name.clone(), column: col.clone() }),
                 },
@@ -299,7 +305,7 @@ pub fn diff(desired: &SchemaModel, actual: &SchemaModel, ignore: &[&str]) -> Vec
             match have.foreign_keys.get(fname) {
                 Some(cur) if cur == fk => {}
                 Some(_) => fks.push(Change::RecreateForeignKey { table: name.clone(), fk: fk.clone() }),
-                None => fks.push(Change::AddForeignKey { table: name.clone(), fk: fk.clone() }),
+                None => fks.push(Change::AddForeignKey { table: name.clone(), fk: fk.clone(), new_table: false }),
             }
         }
         for fname in have.foreign_keys.keys() {
@@ -315,7 +321,7 @@ pub fn diff(desired: &SchemaModel, actual: &SchemaModel, ignore: &[&str]) -> Vec
                 indexes.push(Change::CreateIndex { table: t.name.clone(), index: idx.clone() });
             }
             for fk in t.foreign_keys.values() {
-                fks.push(Change::AddForeignKey { table: t.name.clone(), fk: fk.clone() });
+                fks.push(Change::AddForeignKey { table: t.name.clone(), fk: fk.clone(), new_table: true });
             }
         }
     }
@@ -328,7 +334,7 @@ pub fn diff(desired: &SchemaModel, actual: &SchemaModel, ignore: &[&str]) -> Vec
 }
 
 fn column_differs(cur: &Column, want: &Column) -> bool {
-    cur.sql_type != want.sql_type || cur.nullable != want.nullable || cur.default != want.default
+    cur.sql_type != want.sql_type || cur.nullable != want.nullable || cur.default != want.default || cur.auto_increment != want.auto_increment
 }
 
 #[cfg(test)]
@@ -402,6 +408,38 @@ mod tests {
         // Without the hint it is a held drop plus an add.
         let plain = model(vec![table("staff", vec![col("id", "bigint", false), col("phone_number", "varchar(20)", true)])]);
         assert_eq!(keys(&diff(&plain, &actual, &[])), ["add-column:staff.phone_number", "drop-column:staff.phone"]);
+    }
+
+    #[test]
+    fn a_rename_that_also_narrows_is_held() {
+        let actual = model(vec![table("staff", vec![col("id", "bigint", false), col("phone", "varchar(20)", true)])]);
+        let mut renamed = col("phone_number", "varchar(10)", false);
+        renamed.renamed_from = Some("phone".into());
+        let changes = diff(&model(vec![table("staff", vec![col("id", "bigint", false), renamed])]), &actual, &[]);
+        assert_eq!(keys(&changes), ["rename-column:staff.phone_number"]);
+        assert!(matches!(changes[0].safety(), Safety::Held(_)), "narrower and NOT NULL: not a plain rename");
+        match &changes[0] {
+            Change::RenameColumn { from, .. } => assert_eq!(from.sql_type, "varchar(20)", "the old definition travels with it"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn identity_changes_are_detected_and_held() {
+        let have = table("t", vec![col("id", "bigint", false)]);
+        let mut want = have.clone();
+        want.columns[0].auto_increment = true;
+        let changes = diff(&model(vec![want]), &model(vec![have]), &[]);
+        assert_eq!(keys(&changes), ["alter-column:t.id"]);
+        assert!(matches!(changes[0].safety(), Safety::Held(_)));
+    }
+
+    #[test]
+    fn foreign_keys_of_new_tables_are_marked() {
+        let mut shift = table("shift", vec![col("id", "bigint", false), col("staff_id", "bigint", false)]);
+        shift.foreign_keys.insert("f".into(), ForeignKey { name: "f".into(), columns: vec!["staff_id".into()], ref_table: "staff".into(), ref_columns: vec!["id".into()], on_delete: None });
+        let changes = diff(&model(vec![shift]), &model(vec![]), &[]);
+        assert!(matches!(&changes[1], Change::AddForeignKey { new_table: true, .. }));
     }
 
     #[test]

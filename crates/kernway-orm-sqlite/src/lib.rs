@@ -46,6 +46,8 @@ mod ffi;
 mod oneshot;
 mod raw;
 mod worker;
+// Declarative schema support (KEP-0009).
+pub mod schema;
 
 pub use config::{Change, ChangeKind, FunctionBody, JournalMode, Location, OpenMode, ScalarFunction, SqliteConfig, Synchronous};
 pub use changeset::{Applied, ChangeFormat, ChangeOp, Changeset, OnConflict};
