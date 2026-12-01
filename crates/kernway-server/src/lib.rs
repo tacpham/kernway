@@ -67,6 +67,8 @@ pub mod extract;
 pub mod middleware;
 /// `Multipart` — a `multipart/form-data` request body (RFC 7578).
 pub mod multipart;
+// Per-core load shedding: ConcurrencyLimit.
+pub mod overload;
 /// Rate limiting — a per-client token bucket returning `429`.
 pub mod rate_limit;
 pub mod router;
@@ -102,6 +104,7 @@ pub use app::serve_file;
 pub use compression::Compression;
 pub use cors::Cors;
 pub use deadline::{Deadline, RequestTimeout};
+pub use overload::ConcurrencyLimit;
 pub use cross_origin::{Corp, CrossOriginIsolation};
 pub use csrf::CsrfProtection;
 pub use kernway_security::SecurityHeaders;

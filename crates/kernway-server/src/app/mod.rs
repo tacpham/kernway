@@ -154,6 +154,7 @@ pub struct AppBuilder {
     shards: Option<usize>,
     keep_alive: KeepAliveConfig,
     drain: Duration,
+    max_connections: Option<usize>,
     /// The application config; loaded from disk + env at `build` if not provided.
     config: Option<Config>,
     /// Deferred typed-config bean registrations, run once the config is resolved.
@@ -188,6 +189,7 @@ impl AppBuilder {
             shards: None,
             keep_alive: KeepAliveConfig::default(),
             drain: rt_net::DEFAULT_DRAIN_TIMEOUT,
+            max_connections: None,
             config: None,
             config_beans: Vec::new(),
             panic_handler: None,
@@ -274,6 +276,16 @@ impl AppBuilder {
     /// gives 30s before `SIGKILL`), or the drain is cut off by a kill anyway.
     pub fn drain_timeout(mut self, timeout: Duration) -> Self {
         self.drain = timeout;
+        self
+    }
+
+    /// Serve at most `max` connections per shard at once. At the limit a shard stops
+    /// accepting until one closes; new connections wait in the kernel backlog, so an
+    /// overloaded core pushes back instead of taking on work it cannot finish. Pair with
+    /// [`ConcurrencyLimit`](crate::ConcurrencyLimit) to shed requests on open
+    /// connections.
+    pub fn max_connections_per_shard(mut self, max: usize) -> Self {
+        self.max_connections = Some(max);
         self
     }
 
@@ -458,6 +470,7 @@ impl AppBuilder {
             shards: self.shards,
             keep_alive: self.keep_alive,
             drain: self.drain,
+            max_connections: self.max_connections,
             shutdown: Shutdown::new(),
             router: Arc::new(self.router),
             context: Arc::new(self.context),
@@ -568,6 +581,7 @@ pub struct KernwayApp {
     shards: Option<usize>,
     keep_alive: KeepAliveConfig,
     drain: Duration,
+    max_connections: Option<usize>,
     shutdown: Shutdown,
     router: Arc<Router>,
     context: Arc<AppContext>,
@@ -649,6 +663,9 @@ impl KernwayApp {
         let mut config = ShardConfig::new(addr).drain_timeout(self.drain);
         if let Some(shards) = self.shards {
             config = config.shards(shards);
+        }
+        if let Some(max) = self.max_connections {
+            config = config.max_connections(max);
         }
 
         println!("🚀  Kernway listening on http://{addr}");

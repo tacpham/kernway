@@ -4,6 +4,7 @@ use std::cell::Cell;
 use std::future::Future;
 use std::io;
 use std::net::{SocketAddr, TcpListener};
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use rt_core::{Executor, Shutdown};
@@ -29,6 +30,11 @@ pub struct ShardConfig {
     /// How long a shard waits for in-flight connections after it stops
     /// accepting. See [`run_shards_with_shutdown`].
     pub drain_timeout: Duration,
+    /// Most connections one shard serves at once; `None` = no limit. At the limit
+    /// the shard stops accepting until one closes — the kernel keeps queueing in
+    /// this shard's backlog (and refuses once that is full), so an overloaded core
+    /// pushes back on its clients instead of taking on work it cannot finish.
+    pub max_connections: Option<usize>,
 }
 
 /// Default grace period for in-flight connections.
@@ -57,6 +63,7 @@ impl ShardConfig {
             pin_threads: true,
             nodelay: true,
             drain_timeout: DEFAULT_DRAIN_TIMEOUT,
+            max_connections: None,
         }
     }
 
@@ -75,6 +82,13 @@ impl ShardConfig {
     /// Turn thread pinning on or off.
     pub fn pin_threads(mut self, pin: bool) -> Self {
         self.pin_threads = pin;
+        self
+    }
+
+    /// Serve at most `max` connections per shard at once (see
+    /// [`ShardConfig::max_connections`](struct@ShardConfig)).
+    pub fn max_connections(mut self, max: usize) -> Self {
+        self.max_connections = Some(max.max(1));
         self
     }
 
@@ -323,13 +337,43 @@ where
         // before the first accept, so shard-local tasks exist by the time the
         // first connection could need them.
         init(index);
-        while let Some(accepted) = rt_core::until_shutdown(&shutdown, listener.accept()).await {
+        // Connections this shard is serving. Shard-local: every task touching it
+        // runs on this thread, so a `Cell` — no atomics.
+        let open = Rc::new(Cell::new(0usize));
+        let mut saturated_since: Option<Instant> = None;
+        loop {
+            if let Some(max) = config.max_connections {
+                if open.get() >= max {
+                    let due = match saturated_since {
+                        Some(t) => t.elapsed() >= SATURATION_LOG_EVERY,
+                        None => true,
+                    };
+                    if due {
+                        kernway_log::warn!(
+                            target: "rt_net",
+                            "shard {index} at its connection limit ({max}); new connections wait in the backlog"
+                        );
+                        saturated_since = Some(Instant::now());
+                    }
+                    if rt_core::until_shutdown(&shutdown, slot_free(&open, max)).await.is_none() {
+                        break;
+                    }
+                }
+            }
+            let Some(accepted) = rt_core::until_shutdown(&shutdown, listener.accept()).await else {
+                break;
+            };
             let (stream, _peer) = accepted?;
             if config.nodelay {
                 let _ = stream.set_nodelay(true);
             }
             // One task per connection, on this shard — never migrated.
-            rt_core::spawn(handler(stream));
+            let served = Open::new(&open);
+            let connection = handler(stream);
+            rt_core::spawn(async move {
+                let _served = served;
+                connection.await;
+            });
         }
         // Close the listening socket before draining: a client that connects
         // now must be refused outright, not accepted by a server on its way out.
@@ -345,6 +389,33 @@ where
         }
         Ok(())
     })?
+}
+
+/// While saturated, warn at most this often per shard.
+const SATURATION_LOG_EVERY: Duration = Duration::from_secs(10);
+
+/// One open connection, counted while it lives.
+struct Open(Rc<Cell<usize>>);
+
+impl Open {
+    fn new(open: &Rc<Cell<usize>>) -> Self {
+        open.set(open.get() + 1);
+        Self(Rc::clone(open))
+    }
+}
+
+impl Drop for Open {
+    fn drop(&mut self) {
+        self.0.set(self.0.get() - 1);
+    }
+}
+
+/// Resolve once fewer than `max` connections are open. Polled only while the
+/// shard is saturated — nothing on the normal accept path.
+async fn slot_free(open: &Cell<usize>, max: usize) {
+    while open.get() >= max {
+        rt_core::sleep(DRAIN_POLL_INTERVAL).await;
+    }
 }
 
 /// Wait for this shard's connection tasks to finish, up to `timeout`.
@@ -539,6 +610,57 @@ mod tests {
         seen.sort();
         let expected: Vec<_> = (0..shards).map(|core| (core, 100 + core)).collect();
         assert_eq!(seen, expected);
+
+        shutdown.trigger();
+        server.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn at_the_connection_limit_new_connections_wait_until_one_closes() {
+        use std::io::{Read, Write as _};
+
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = probe.local_addr().unwrap();
+        drop(probe);
+        let config = ShardConfig::new(addr).shards(1).pin_threads(false).max_connections(1);
+        let shutdown = Shutdown::new();
+        // Each connection: greet, then hold until the client closes.
+        let server = {
+            let shutdown = shutdown.clone();
+            std::thread::spawn(move || {
+                run_shards_with_shutdown(config, shutdown, |mut stream| async move {
+                    let _ = stream.write_all(b"hi").await;
+                    let mut buf = [0u8; 16];
+                    while matches!(stream.read(&mut buf).await, Ok(n) if n > 0) {}
+                })
+            })
+        };
+        let connect = || {
+            for _ in 0..500 {
+                if let Ok(s) = std::net::TcpStream::connect(addr) {
+                    return s;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            panic!("server never came up");
+        };
+        let greeted = |s: &mut std::net::TcpStream, within: Duration| {
+            s.set_read_timeout(Some(within)).unwrap();
+            let mut buf = [0u8; 2];
+            s.read_exact(&mut buf).is_ok()
+        };
+
+        let mut first = connect();
+        assert!(greeted(&mut first, Duration::from_secs(5)), "first connection served");
+        // The kernel completes the handshake (backlog), but the shard does not
+        // take the connection while the first is open.
+        let mut second = connect();
+        assert!(!greeted(&mut second, Duration::from_millis(300)), "second must wait at the limit");
+        first.shutdown(std::net::Shutdown::Both).unwrap();
+        drop(first);
+        assert!(greeted(&mut second, Duration::from_secs(5)), "second served once a slot freed");
+        second.write_all(b"x").ok();
+        drop(second);
 
         shutdown.trigger();
         server.join().unwrap().unwrap();
