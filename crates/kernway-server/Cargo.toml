@@ -16,6 +16,7 @@ serde_json       = { workspace = true }    # TestClient JSON bodies
 kernway-log      = { workspace = true }   # access logs + startup warnings
 kernway-config   = { workspace = true }   # auto-load config, bind + logging from it
 kernway-scheduler = { workspace = true }  # scheduled jobs on shard 0 (KEP-0012)
+kernway-events   = { workspace = true }   # application events (KEP-0013)
 kernway-security = { workspace = true }   # SecurityContext for #[require_role]
 kernway-compress = { workspace = true, optional = true } # dynamic response compression (feature)
 kernway-metrics  = { workspace = true, optional = true } # Prometheus /metrics + request metrics (feature)

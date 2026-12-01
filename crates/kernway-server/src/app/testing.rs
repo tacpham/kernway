@@ -443,6 +443,35 @@ mod tests {
     }
 
     #[test]
+    fn handlers_publish_application_events_through_the_bean() {
+        use std::rc::Rc;
+        use std::sync::atomic::{AtomicU32, Ordering};
+        struct Paid(u32);
+        let total = Arc::new(AtomicU32::new(0));
+        let t = Arc::clone(&total);
+        let app = KernwayApp::builder()
+            .on("tally", move |e: Rc<Paid>| {
+                let t = Arc::clone(&t);
+                async move {
+                    t.fetch_add(e.0, Ordering::SeqCst);
+                    Ok(())
+                }
+            })
+            .post("/pay", |_req: Request, scope: &RequestScope| {
+                let bus = scope.get::<crate::EventBus>().expect("the bus is a bean");
+                async move {
+                    bus.publish(Paid(25)).await.map_err(|e| e.to_string()).unwrap();
+                    Response::new(StatusCode::OK)
+                }
+            })
+            .build();
+        let client = app.test_client();
+        assert_eq!(client.post("/pay").send().status, StatusCode::OK);
+        assert_eq!(client.post("/pay").send().status, StatusCode::OK);
+        assert_eq!(total.load(Ordering::SeqCst), 50, "listener ran before the handler answered");
+    }
+
+    #[test]
     fn form_encoding_escapes_reserved_bytes() {
         assert_eq!(form_encode("a b&c=d/é"), "a+b%26c%3Dd%2F%C3%A9");
     }
