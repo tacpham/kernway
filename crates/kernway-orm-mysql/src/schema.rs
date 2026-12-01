@@ -221,7 +221,7 @@ impl SchemaConn for Conn {
         SqlConn::query_rows(self, "SELECT RELEASE_LOCK(CONCAT(DATABASE(), '.kw_schema'))", &[]).await.map(|_| ())
     }
 
-    fn render(change: &Change) -> Vec<String> {
+    fn render(change: &Change, _desired: &SchemaModel, _actual: &SchemaModel) -> Vec<String> {
         match change {
             Change::CreateTable(t) => {
                 let mut parts: Vec<String> = t.columns.iter().map(column_def).collect();
@@ -231,11 +231,11 @@ impl SchemaConn for Conn {
                 vec![format!("CREATE TABLE {} (\n  {}\n)", q(&t.name), parts.join(",\n  "))]
             }
             Change::AddColumn { table, column } => vec![format!("ALTER TABLE {} ADD COLUMN {}", q(table), column_def(column))],
-            Change::RenameColumn { table, from, to } => vec![format!("ALTER TABLE {} CHANGE COLUMN {} {}", q(table), q(from), column_def(to))],
+            Change::RenameColumn { table, from, to } => vec![format!("ALTER TABLE {} CHANGE COLUMN {} {}", q(table), q(&from.name), column_def(to))],
             Change::AlterColumn { table, to, .. } => vec![format!("ALTER TABLE {} MODIFY COLUMN {}", q(table), column_def(to))],
             Change::CreateIndex { table, index } => vec![create_index(table, index)],
             Change::RecreateIndex { table, index } => vec![format!("DROP INDEX {} ON {}", q(&index.name), q(table)), create_index(table, index)],
-            Change::AddForeignKey { table, fk } => vec![format!("ALTER TABLE {} ADD {}", q(table), fk_def(fk))],
+            Change::AddForeignKey { table, fk, .. } => vec![format!("ALTER TABLE {} ADD {}", q(table), fk_def(fk))],
             Change::RecreateForeignKey { table, fk } => vec![
                 format!("ALTER TABLE {} DROP FOREIGN KEY {}", q(table), q(&fk.name)),
                 format!("ALTER TABLE {} ADD {}", q(table), fk_def(fk)),
@@ -284,12 +284,12 @@ mod tests {
     #[test]
     fn changes_render_to_mysql() {
         let c = Column { name: "pin".into(), sql_type: "varchar(8)".into(), nullable: true, ..Column::default() };
-        assert_eq!(<Conn as SchemaConn>::render(&Change::AddColumn { table: "staff".into(), column: c.clone() }), ["ALTER TABLE `staff` ADD COLUMN `pin` varchar(8) NULL"]);
+        assert_eq!(<Conn as SchemaConn>::render(&Change::AddColumn { table: "staff".into(), column: c.clone() }, &SchemaModel::default(), &SchemaModel::default()), ["ALTER TABLE `staff` ADD COLUMN `pin` varchar(8) NULL"]);
         assert_eq!(
-            <Conn as SchemaConn>::render(&Change::RenameColumn { table: "staff".into(), from: "code".into(), to: c }),
+            <Conn as SchemaConn>::render(&Change::RenameColumn { table: "staff".into(), from: Column { name: "code".into(), ..c.clone() }, to: c }, &SchemaModel::default(), &SchemaModel::default()),
             ["ALTER TABLE `staff` CHANGE COLUMN `code` `pin` varchar(8) NULL"]
         );
         let idx = Index { name: "ix".into(), columns: vec!["a".into(), "b".into()], unique: true };
-        assert_eq!(<Conn as SchemaConn>::render(&Change::RecreateIndex { table: "t".into(), index: idx }), ["DROP INDEX `ix` ON `t`", "CREATE UNIQUE INDEX `ix` ON `t` (`a`, `b`)"]);
+        assert_eq!(<Conn as SchemaConn>::render(&Change::RecreateIndex { table: "t".into(), index: idx }, &SchemaModel::default(), &SchemaModel::default()), ["DROP INDEX `ix` ON `t`", "CREATE UNIQUE INDEX `ix` ON `t` (`a`, `b`)"]);
     }
 }
