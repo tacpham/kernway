@@ -7,11 +7,12 @@
 //! than parsing HTTP dates; `HttpOnly`/`SameSite` are irrelevant to a programmatic
 //! client and ignored.
 
-use std::sync::Mutex;
+use rt_core::state::Snapshot;
 
 use crate::Url;
 
 /// One stored cookie.
+#[derive(Clone)]
 struct Cookie {
     name: String,
     value: String,
@@ -27,15 +28,17 @@ struct Cookie {
     secure: bool,
 }
 
-/// A jar of cookies, shared across requests (and cores) behind a `Mutex`.
+/// A jar of cookies, shared across requests (and cores). A [`Snapshot`] (KEP-0010):
+/// building a request's `Cookie` header reads the jar without a lock; a response's
+/// `Set-Cookie` publishes a new copy.
 pub(crate) struct CookieJar {
-    cookies: Mutex<Vec<Cookie>>,
+    cookies: Snapshot<Vec<Cookie>>,
 }
 
 impl CookieJar {
     pub(crate) fn new() -> Self {
         Self {
-            cookies: Mutex::new(Vec::new()),
+            cookies: Snapshot::new(Vec::new()),
         }
     }
 
@@ -46,34 +49,41 @@ impl CookieJar {
         url: &Url,
         now: u64,
     ) {
-        let mut jar = self.cookies.lock().unwrap();
-        for raw in set_cookies {
-            let Some(cookie) = parse_set_cookie(raw, url, now) else {
-                continue;
-            };
-            // A cookie is identified by (name, domain, path); a new one replaces it.
-            jar.retain(|c| {
-                !(c.name == cookie.name && c.domain == cookie.domain && c.path == cookie.path)
-            });
-            // An already-expired cookie is a deletion — do not re-add it.
-            if cookie.expires.is_none_or(|e| e > now) {
-                jar.push(cookie);
-            }
+        let parsed: Vec<Cookie> = set_cookies
+            .filter_map(|raw| parse_set_cookie(raw, url, now))
+            .collect();
+        if parsed.is_empty() {
+            return; // most responses set nothing: no copy, no publish
         }
+        self.cookies.update(|current| {
+            let mut jar = current.clone();
+            for cookie in parsed {
+                // A cookie is identified by (name, domain, path); a new one replaces it.
+                jar.retain(|c| {
+                    !(c.name == cookie.name && c.domain == cookie.domain && c.path == cookie.path)
+                });
+                // An already-expired cookie is a deletion — do not re-add it.
+                if cookie.expires.is_none_or(|e| e > now) {
+                    jar.push(cookie);
+                }
+            }
+            jar
+        });
     }
 
     /// The `Cookie` header value for a request to `url` (empty if nothing matches).
     pub(crate) fn header_for(&self, url: &Url, now: u64) -> String {
         let host = url.host.to_ascii_lowercase();
-        let jar = self.cookies.lock().unwrap();
-        jar.iter()
-            .filter(|c| c.expires.is_none_or(|e| e > now))
-            .filter(|c| !c.secure || url.scheme == "https")
-            .filter(|c| domain_match(&c.domain, c.host_only, &host))
-            .filter(|c| path_match(&c.path, &url.path_and_query))
-            .map(|c| format!("{}={}", c.name, c.value))
-            .collect::<Vec<_>>()
-            .join("; ")
+        self.cookies.with(|jar| {
+            jar.iter()
+                .filter(|c| c.expires.is_none_or(|e| e > now))
+                .filter(|c| !c.secure || url.scheme == "https")
+                .filter(|c| domain_match(&c.domain, c.host_only, &host))
+                .filter(|c| path_match(&c.path, &url.path_and_query))
+                .map(|c| format!("{}={}", c.name, c.value))
+                .collect::<Vec<_>>()
+                .join("; ")
+        })
     }
 }
 

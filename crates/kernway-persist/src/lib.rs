@@ -157,7 +157,8 @@ enum Cmd {
 /// A handle to a durable store. Cheap to share behind an `Arc`; `append`/`checkpoint`
 /// hand work to the writer thread and return a [`Durable`] to await.
 pub struct Persister {
-    tx: Mutex<Sender<Cmd>>,
+    /// `Sender` is `Sync`: every core sends on it directly, no lock in between.
+    tx: Sender<Cmd>,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -203,7 +204,7 @@ impl Persister {
 
         Ok((
             Persister {
-                tx: Mutex::new(tx),
+                tx,
                 handle: Some(handle),
             },
             Loaded { snapshot, records },
@@ -233,7 +234,7 @@ impl Persister {
     fn dispatch(&self, make: impl FnOnce(Ack) -> Cmd) -> Durable {
         let shared = Arc::new(Mutex::new(Shared::default()));
         let ack = Ack(Arc::clone(&shared));
-        if self.tx.lock().unwrap().send(make(ack)).is_err() {
+        if self.tx.send(make(ack)).is_err() {
             // The writer is gone; complete the future with an error rather than hang.
             shared.lock().unwrap().done = Some(Err(PersistError("persist writer stopped".into())));
         }
@@ -245,7 +246,7 @@ impl Drop for Persister {
     fn drop(&mut self) {
         // Ask the writer to flush and stop, then wait for it — so a dropped Persister
         // guarantees everything buffered is on disk.
-        let _ = self.tx.lock().unwrap().send(Cmd::Shutdown);
+        let _ = self.tx.send(Cmd::Shutdown);
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
