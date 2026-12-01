@@ -125,6 +125,8 @@ pub use cors::Cors;
 pub use deadline::{Deadline, RequestTimeout};
 pub use overload::ConcurrencyLimit;
 pub use trace::{TraceContext, Tracing};
+// Scheduled jobs (KEP-0012).
+pub use kernway_scheduler::{Cron, CronSchedule, JobLock, MemoryJobLock, Scheduler, Zone};
 pub use cross_origin::{Corp, CrossOriginIsolation};
 pub use csrf::CsrfProtection;
 pub use kernway_security::SecurityHeaders;

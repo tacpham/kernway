@@ -38,6 +38,7 @@ members = [
     "crates/kernway-kafka",
     "crates/kernway-openapi",
     "crates/kernway-sse",
+    "crates/kernway-scheduler",
     "crates/kernway-log",
     "crates/kernway-config",
     "crates/kernway-validation",
@@ -171,6 +172,7 @@ kernway-kafka        = { path = "crates/kernway-kafka" }
 kernway-orm-mongodb  = { path = "crates/kernway-orm-mongodb" }
 kernway-openapi      = { path = "crates/kernway-openapi" }
 kernway-sse          = { path = "crates/kernway-sse" }
+kernway-scheduler    = { path = "crates/kernway-scheduler" }
 kernway-log          = { path = "crates/kernway-log" }
 kernway-config       = { path = "crates/kernway-config" }
 kernway-validation   = { path = "crates/kernway-validation" }
