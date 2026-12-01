@@ -845,6 +845,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "kernway-events"
+version = "0.1.0"
+dependencies = [
+ "kernway-log",
+ "rt-core",
+]
+
+[[package]]
 name = "kernway-htmx"
 version = "0.1.0"
 dependencies = [
@@ -1204,6 +1212,7 @@ dependencies = [
  "kernway-compress",
  "kernway-config",
  "kernway-core",
+ "kernway-events",
  "kernway-http",
  "kernway-log",
  "kernway-metrics",

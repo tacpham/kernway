@@ -85,6 +85,7 @@ to keep.
 | [0010](0010-shard-local-state.md) | Shard-local state — no contended shared state on the request path | Draft |
 | [0011](0011-request-deadlines.md) | Request deadlines — cancel by drop, an explicit Deadline in the request scope | Draft |
 | [0012](0012-scheduled-jobs.md) | Scheduled jobs — one shard runs them, cron in a real time zone, a lease across instances | Draft |
+| [0013](0013-application-events.md) | Application events — typed listeners on the publisher's shard; after-commit is after the await | Draft |
 
 ## The first two are different from the rest
 

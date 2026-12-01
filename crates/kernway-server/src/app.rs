@@ -124,6 +124,8 @@ pub struct AppBuilder {
     shard_init: Option<ShardInit>,
     /// Scheduled jobs, run on shard 0 (KEP-0012).
     scheduler: kernway_scheduler::Scheduler,
+    /// Application event listeners (KEP-0013); the bus becomes a bean at `build`.
+    events: Option<kernway_events::EventBusBuilder>,
 }
 
 /// A deferred typed-config bean registration, run once the config is resolved.
@@ -166,6 +168,7 @@ impl AppBuilder {
             panic_handler: None,
             shard_init: None,
             scheduler: kernway_scheduler::Scheduler::new(),
+            events: Some(kernway_events::EventBus::builder()),
         }
     }
 
@@ -232,6 +235,20 @@ impl AppBuilder {
         Fut: std::future::Future<Output = Result<(), String>> + 'static,
     {
         self.scheduler = self.scheduler.every(name, period, job);
+        self
+    }
+
+    /// Listen for application events of type `E` ([KEP-0013]). The bus is registered as
+    /// a bean: a handler publishes with `scope.get::<EventBus>()?.publish(event).await`.
+    ///
+    /// [KEP-0013]: https://github.com/tacpham/kernway/blob/main/docs/kep/0013-application-events.md
+    pub fn on<E, F, Fut>(mut self, name: &str, listener: F) -> Self
+    where
+        E: 'static,
+        F: Fn(std::rc::Rc<E>) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = Result<(), String>> + 'static,
+    {
+        self.events = self.events.take().map(|b| b.on(name, listener));
         self
     }
 
@@ -556,6 +573,10 @@ impl AppBuilder {
             register(&config, &mut self.context);
         }
         let _ = self.context.register_instance::<Config>(Arc::new(config));
+        // The application event bus (empty if no listener was added), as a bean.
+        if let Some(events) = self.events.take() {
+            let _ = self.context.register_instance::<kernway_events::EventBus>(Arc::new(events.build()));
+        }
         for apply in std::mem::take(&mut self.overrides) {
             apply(&mut self.context);
         }
