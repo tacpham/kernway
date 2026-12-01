@@ -278,11 +278,19 @@ and tables listed in `kernway.schema.ignore-tables`.
 
 ### Rendering
 
-Each dialect renders a `Change` to its own syntax: MySQL `MODIFY COLUMN`, PostgreSQL
-`ALTER COLUMN … TYPE`, SQL Server `ALTER COLUMN`, Oracle `MODIFY (…)`. SQLite cannot
-alter most of a column in place, so its renderer uses the documented table rebuild
-(create new, copy, drop, rename) inside one transaction — the reason SQLite's renderer
-is the largest.
+Each dialect renders changes to its own syntax: MySQL `MODIFY COLUMN`, PostgreSQL
+`ALTER COLUMN … TYPE … USING`, SQL Server `ALTER COLUMN`, Oracle `MODIFY (…)`. A driver
+renders a whole plan (`render_all`) and sees both the desired and the actual model, so an
+engine that cannot alter in place can rebuild instead: SQLite groups every change to one
+table into the documented rebuild (create the new shape, copy the shared columns, drop,
+rename, recreate indexes, then `foreign_key_check`), switching `foreign_keys` off for the
+run through a `before_transaction` hook — the pragma is a no-op inside a transaction, and
+with it on the `DROP` of the old table would cascade to the rows that reference it. A
+held-back change is never slipped into a rebuild.
+
+A rename hint carries the column's old definition: a rename that also narrows the type
+or adds `NOT NULL` is classed like that alteration (held), not as a plain rename. A
+change to whether the database generates a column (identity / auto-increment) is held.
 
 ### The lock
 
