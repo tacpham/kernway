@@ -168,7 +168,8 @@ impl Column {
 pub(crate) const STMT_CACHE_SIZE: usize = 20;
 
 /// A parsed cursor kept for re-execution: its id and (queries) the result
-/// columns as defined — the server neither re-parses nor re-describes it.
+/// columns as defined. Should the server re-parse it (the cursor invalidated
+/// meanwhile), it describes it again and keeps the define.
 #[derive(Debug, Clone)]
 pub(crate) struct CachedStmt {
     pub(crate) cursor_id: u16,
@@ -809,7 +810,14 @@ fn parse_response(
             msg::END_OF_RESPONSE => break,
             msg::DESCRIBE_INFO => {
                 r.skip_bytes()?;
-                out.columns = Some(parse_describe(&mut r, fv)?);
+                let mut described = parse_describe(&mut r, fv)?;
+                // A cached cursor the server re-parsed (invalidated by a
+                // grant or DDL meanwhile) is described again, but its define
+                // stands: the values still arrive as defined.
+                if columns.is_some_and(|known| known.iter().any(|c| c.wire_type != 0)) {
+                    apply_define(&mut described);
+                }
+                out.columns = Some(described);
             }
             msg::ROW_HEADER => {
                 r.u8()?; // flags

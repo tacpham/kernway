@@ -166,3 +166,35 @@ fn in_out_clob_and_blob() {
         assert_eq!(r.out[0], Value::Str(String::new()));
     });
 }
+
+/// A cached query whose cursor the server invalidated (here by a GRANT on its
+/// table, as AQ administration or any DDL elsewhere can do) is re-parsed and
+/// described again on its next execution, while its LOB columns still arrive
+/// as defined (LONG / LONG RAW). The values after them must stay aligned.
+#[test]
+fn a_cached_lob_query_survives_the_server_describing_it_again() {
+    let Some(cfg) = cfg() else { return eprintln!("skip: KERNWAY_ORACLE_HOST not set") };
+    run(async move {
+        let mut c = Conn::connect(&cfg).await.unwrap();
+        let _ = c.execute("drop table kw_redescribe purge", &[]).await;
+        c.execute("create table kw_redescribe (id number, b blob, c clob, t raw(8))", &[]).await.unwrap();
+        c.execute(
+            "insert into kw_redescribe values (1, hextoraw('00FF01'), 'Việt ✓', hextoraw('0A0B'))",
+            &[],
+        )
+        .await
+        .unwrap();
+        let sql = "select b, c, t, id from kw_redescribe where id = :1";
+        let expect = vec![Value::Raw(vec![0, 0xFF, 1]), Value::Str("Việt ✓".into()), Value::Raw(vec![0x0A, 0x0B])];
+        for round in 0..3 {
+            let r = c.execute(sql, &[Bind::from(1i64)]).await.unwrap_or_else(|e| panic!("round {round}: {e}"));
+            assert_eq!(r.rows.len(), 1, "round {round}");
+            assert_eq!(r.rows[0][..3], expect[..], "round {round}");
+            assert_eq!(num(&r.rows[0][3]), 1, "round {round}");
+            // Invalidate the cached cursor on the server.
+            c.execute("grant select on kw_redescribe to public", &[]).await.unwrap();
+            c.execute("revoke select on kw_redescribe from public", &[]).await.unwrap();
+        }
+        c.execute("drop table kw_redescribe purge", &[]).await.unwrap();
+    });
+}
