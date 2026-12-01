@@ -253,10 +253,14 @@ reproduction above.
 
 A rule nobody checks erodes. Two checks:
 
-- **A contention bench per migrated component**, run on 1 and N threads in CI's bench
-  job, failing when the N-thread time exceeds 2× the 1-thread time.
-- **A review checklist item** in `CONTRIBUTING`: a new `Mutex`/`RwLock` in a non-test
-  file of a framework crate states in a comment why it is off the request path.
+- **A contention bench per migrated component** (`rt-core`, `kernway-security`,
+  `kernway-server` and `kernway-cache-memory` each have `benches/contention.rs` or
+  `benches/state.rs`), printing ns/op at 1…N threads. Run before a release and on any PR
+  touching that state; a row that climbs with threads is a regression. Not yet gated in
+  CI — see Unresolved questions.
+- **A checklist item in the pull-request template**: a new `Mutex`/`RwLock`/shared
+  atomic in a framework crate's non-test code either says, in a comment next to it, why
+  it is off the request path, or uses these primitives.
 
 ## Drawbacks
 
