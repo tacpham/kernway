@@ -167,6 +167,8 @@ pub struct AppBuilder {
     panic_handler: Option<PanicFn>,
     /// Run once on every shard as it starts (`on_shard_start`).
     shard_init: Option<ShardInit>,
+    /// Scheduled jobs, run on shard 0 (KEP-0012).
+    scheduler: kernway_scheduler::Scheduler,
 }
 
 /// A deferred typed-config bean registration, run once the config is resolved.
@@ -201,6 +203,7 @@ impl AppBuilder {
             config_beans: Vec::new(),
             panic_handler: None,
             shard_init: None,
+            scheduler: kernway_scheduler::Scheduler::new(),
         }
     }
 
@@ -238,6 +241,41 @@ impl AppBuilder {
         F: Fn(usize) + Send + Sync + 'static,
     {
         self.shard_init = Some(Arc::new(init));
+        self
+    }
+
+    /// Run `job` on a cron schedule in a time zone ([KEP-0012]): once per process — the
+    /// scheduler runs on shard 0, never once per core.
+    ///
+    /// ```rust,ignore
+    /// .schedule("close-day", Cron::parse("0 2 * * *")?.in_zone(Zone::named("America/Phoenix")?), || async { close_day().await })
+    /// ```
+    ///
+    /// [KEP-0012]: https://github.com/tacpham/kernway/blob/main/docs/kep/0012-scheduled-jobs.md
+    pub fn schedule<F, Fut>(mut self, name: &str, schedule: kernway_scheduler::CronSchedule, job: F) -> Self
+    where
+        F: Fn() -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = Result<(), String>> + 'static,
+    {
+        self.scheduler = self.scheduler.cron(name, schedule, job);
+        self
+    }
+
+    /// Run `job` every `period` (fixed rate, aligned to the Unix epoch), once per
+    /// process.
+    pub fn every<F, Fut>(mut self, name: &str, period: Duration, job: F) -> Self
+    where
+        F: Fn() -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = Result<(), String>> + 'static,
+    {
+        self.scheduler = self.scheduler.every(name, period, job);
+        self
+    }
+
+    /// Share scheduled-job occurrences across instances through `lock`, so each runs on
+    /// one instance only (ShedLock's role).
+    pub fn job_lock(mut self, lock: Arc<dyn kernway_scheduler::JobLock>) -> Self {
+        self.scheduler = self.scheduler.with_lock(lock);
         self
     }
 
@@ -529,6 +567,7 @@ impl AppBuilder {
             file_chunk: self.file_chunk,
             upload: Arc::new(self.upload),
             shard_init: self.shard_init,
+            scheduler: std::mem::take(&mut self.scheduler),
         }
     }
 }
@@ -640,6 +679,7 @@ pub struct KernwayApp {
     file_chunk: usize,
     upload: Arc<UploadConfig>,
     shard_init: Option<ShardInit>,
+    scheduler: kernway_scheduler::Scheduler,
 }
 
 impl KernwayApp {
@@ -731,7 +771,15 @@ impl KernwayApp {
         let shutdown = self.shutdown.clone();
 
         let shard_init = self.shard_init.clone();
+        // The scheduler runs on shard 0 only: one per process, not one per core.
+        let scheduler = Arc::new(std::sync::Mutex::new((!self.scheduler.is_empty()).then(|| self.scheduler.clone())));
+        let scheduler_stop = self.shutdown.clone();
         let init = move |index: usize| {
+            if index == 0 {
+                if let Some(jobs) = scheduler.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() {
+                    rt_core::spawn(jobs.run(scheduler_stop.clone()));
+                }
+            }
             if let Some(init) = &shard_init {
                 init(index);
             }

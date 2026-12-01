@@ -1169,6 +1169,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "kernway-scheduler"
+version = "0.1.0"
+dependencies = [
+ "kernway-log",
+ "rt-core",
+]
+
+[[package]]
 name = "kernway-security"
 version = "0.1.0"
 dependencies = [
@@ -1199,6 +1207,7 @@ dependencies = [
  "kernway-http",
  "kernway-log",
  "kernway-metrics",
+ "kernway-scheduler",
  "kernway-security",
  "kernway-static",
  "kernway-validation",
