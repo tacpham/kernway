@@ -79,7 +79,7 @@ pub mod tracking;
 /// `UploadFile` — a large request body streamed to a temp file.
 pub mod upload;
 
-pub use app::{AppBuilder, Controller, KeepAliveConfig, KernwayApp};
+pub use app::{AppBuilder, Controller, KeepAliveConfig, KernwayApp, TestClient, TestRequest, TestResponse};
 pub use middleware::{Middleware, Next};
 pub use router::Router;
 // The async handler/middleware future type (KEP-0006).

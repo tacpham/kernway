@@ -1207,6 +1207,7 @@ dependencies = [
  "rt-core",
  "rt-net",
  "serde",
+ "serde_json",
  "thiserror",
 ]
 

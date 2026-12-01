@@ -731,6 +731,8 @@ impl KernwayApp {
 mod connection;
 mod panic;
 mod static_files;
+mod testing;
+pub use testing::{TestClient, TestRequest, TestResponse};
 
 use connection::*;
 use panic::*;
