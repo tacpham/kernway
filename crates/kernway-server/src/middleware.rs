@@ -76,8 +76,10 @@ impl Middleware for RequestIdMiddleware {
             req.headers.insert("x-request-id", &id);
             // Establish the MDC context: every log emitted while the rest of the
             // chain and the handler run — however deep — carries req=<id>.
-            let context = kernway_log::Context::new().with("req", id.clone());
-            let mut resp = kernway_log::scope(context, next.run(req, scope)).await;
+            let context = kernway_log::Context::inherit().with("req", id.clone());
+            // Create the rest of the chain inside the scope, so inner layers that extend
+            // the context (`Context::inherit`) see this request id.
+            let mut resp = kernway_log::scope(context, Box::pin(async move { next.run(req, scope).await })).await;
             resp.headers.insert("x-request-id", &id);
             resp
         })
@@ -98,7 +100,7 @@ pub struct LoggingMiddleware {
 
 impl Default for LoggingMiddleware {
     fn default() -> Self {
-        Self { quiet: vec!["/health".to_string()] }
+        Self { quiet: vec!["/health".to_string(), "/ready".to_string()] }
     }
 }
 
