@@ -93,6 +93,16 @@ pub(crate) struct ClientInner {
     in_flight: RefCell<HashMap<Address, u64>>,
     /// Command monitoring listeners.
     command_listeners: RefCell<Vec<CommandListener>>,
+    /// Stops the server monitors at once: triggered by [`Client::shutdown`] and when
+    /// the last `Client` is dropped, so a closed client leaves no monitor socket
+    /// behind waiting for its next heartbeat.
+    stop: rt_core::Shutdown,
+}
+
+impl Drop for ClientInner {
+    fn drop(&mut self) {
+        self.stop.trigger();
+    }
 }
 
 /// A command-monitoring listener.
@@ -258,6 +268,7 @@ impl Client {
             srv_checked: Cell::new(Some(Instant::now())),
             in_flight: RefCell::new(HashMap::new()),
             command_listeners: RefCell::new(Vec::new()),
+            stop: rt_core::Shutdown::new(),
         });
         let client = Client { inner };
         if client.inner.options.load_balanced {
@@ -289,7 +300,12 @@ impl Client {
 
     fn start_monitor(&self, address: Address) {
         let weak = Rc::downgrade(&self.inner);
-        rt_core::spawn(monitor(weak, address));
+        let stop = self.inner.stop.clone();
+        rt_core::spawn(async move {
+            // Ends at the next poll once the client is shut down or gone, dropping the
+            // monitor's connection with it.
+            let _ = rt_core::until_shutdown(&stop, monitor(weak, address)).await;
+        });
     }
 
     fn pool(&self, address: &Address) -> Rc<ServerPool> {
@@ -986,12 +1002,17 @@ impl Client {
         Ok(r.get_array("databases").map(|a| a.iter().filter_map(|d| d.as_document().cloned()).collect()).unwrap_or_default())
     }
 
-    /// End the pooled server sessions on the server (best effort).
+    /// Close the client: end the pooled server sessions on the server (best effort),
+    /// stop the server monitors and drop the idle pooled connections. Every clone of
+    /// this client is closed; dropping the last clone does the same without the
+    /// `endSessions` round trip.
     pub async fn shutdown(&self) {
         let ids: Vec<Bson> = self.inner.sessions.borrow_mut().drain(..).map(|s| Bson::Document(s.id)).collect();
         if !ids.is_empty() && self.inner.topology.borrow().supports_sessions() {
             let _ = self.run_command_with("admin", Document::new().with("endSessions", Bson::Array(ids)), &ReadPreference::new(ReadMode::PrimaryPreferred)).await;
         }
+        self.inner.stop.trigger();
+        self.inner.pools.borrow_mut().clear();
     }
 }
 
