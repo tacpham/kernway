@@ -38,14 +38,16 @@ mod cookie;
 /// driver shares it.
 pub use kernway_tls as tls;
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fmt;
 use std::io::ErrorKind;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::ops::Range;
-use std::sync::{Arc, Mutex, OnceLock};
-use std::thread::{self, ThreadId};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
+
+use rt_core::state::PerShard;
 
 use rt_net::AsyncTcpStream;
 
@@ -116,25 +118,24 @@ struct Idle {
     since_ms: u64,
 }
 
-/// A pool of idle keep-alive connections. The `Mutex` is held only to pop/push a
-/// connection, never across a request's `.await`, so a slow request never blocks
-/// another core at the lock.
+/// A pool of idle keep-alive connections.
 ///
 /// **Per-shard, not shared across cores.** A socket is registered on the reactor of the
 /// shard (thread) that created it; its readiness events are delivered there and nowhere
 /// else. Reusing a pooled connection on a *different* shard would park the waiter on a
 /// reactor that never owns the socket, so the read is never woken (it dies at the request
-/// timeout) — the source of intermittent, shard-dependent failures. Keying the bucket by
-/// the owning `ThreadId` keeps each connection on its home shard.
+/// timeout) — the source of intermittent, shard-dependent failures. So each shard keeps
+/// its own idle connections in a [`PerShard`] (KEP-0010): taking or returning one
+/// touches no lock and no memory another core uses.
 struct ConnPool {
-    idle: Mutex<HashMap<(ThreadId, Origin), Vec<Idle>>>,
+    idle: PerShard<RefCell<HashMap<Origin, Vec<Idle>>>>,
     max_per_origin: usize,
 }
 
 impl ConnPool {
     fn new(max_per_origin: usize) -> Self {
         Self {
-            idle: Mutex::new(HashMap::new()),
+            idle: PerShard::new(|| RefCell::new(HashMap::new())),
             max_per_origin,
         }
     }
@@ -142,9 +143,9 @@ impl ConnPool {
     /// Take a fresh-enough idle connection for `origin` **on the current shard**,
     /// discarding any that have sat too long (a server would have closed them).
     fn take(&self, origin: &Origin, now_ms: u64) -> Option<Conn> {
-        let key = (thread::current().id(), origin.clone());
-        let mut map = self.idle.lock().unwrap();
-        let bucket = map.get_mut(&key)?;
+        let idle = self.idle.get();
+        let mut map = idle.borrow_mut();
+        let bucket = map.get_mut(origin)?;
         while let Some(mut entry) = bucket.pop() {
             if now_ms.saturating_sub(entry.since_ms) < POOL_IDLE_TIMEOUT_MS && entry.conn.is_idle_open() {
                 return Some(entry.conn);
@@ -160,9 +161,9 @@ impl ConnPool {
         if self.max_per_origin == 0 {
             return;
         }
-        let key = (thread::current().id(), origin);
-        let mut map = self.idle.lock().unwrap();
-        let bucket = map.entry(key).or_default();
+        let idle = self.idle.get();
+        let mut map = idle.borrow_mut();
+        let bucket = map.entry(origin).or_default();
         if bucket.len() < self.max_per_origin {
             bucket.push(Idle {
                 conn,
@@ -2232,14 +2233,8 @@ mod tests {
             .unwrap()
             .unwrap();
 
-        let pooled: usize = client
-            .pool
-            .idle
-            .lock()
-            .unwrap()
-            .values()
-            .map(Vec::len)
-            .sum();
+        // The request ran on this thread (`block_on`), so its pool is this shard's.
+        let pooled: usize = client.pool.idle.get().borrow().values().map(Vec::len).sum();
         assert_eq!(pooled, 0, "a partially-read connection must not be pooled");
         server.join().unwrap();
     }

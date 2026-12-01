@@ -37,10 +37,10 @@ pub mod resp;
 mod sentinel;
 pub mod stream;
 
-use std::collections::HashMap;
+use std::cell::RefCell;
 use std::net::SocketAddr;
-use std::sync::Mutex;
-use std::thread::{self, ThreadId};
+
+use rt_core::state::PerShard;
 
 pub use cache::RedisCache;
 pub use cluster::{key_slot, ClusterClient, Shard};
@@ -60,22 +60,22 @@ const DEFAULT_MAX_IDLE: usize = 16;
 ///
 /// A Kernway task is pinned to its core, but a `SessionStore` bean is one instance
 /// shared by every core, so it needs `&self` access to connections. The pool keeps
-/// idle connections and hands one out per command. The `Mutex` is held only to pop or
-/// push a connection — **never across the `.await`** of the command itself — so a slow
-/// Redis round trip never blocks another core at the lock.
+/// idle connections and hands one out per command.
 ///
 /// **Per-shard, not shared across cores.** A socket is registered on the reactor of the
 /// shard (thread) that dialled it; its readiness events are delivered there and nowhere
 /// else. Reusing a pooled connection on a *different* shard would park the waiter on a
 /// reactor that never owns the socket, so the read is never woken (it dies at the request
-/// timeout) — the source of intermittent, shard-dependent hangs. Keying the idle bucket by
-/// the owning [`ThreadId`] keeps each connection on its home shard. (Mirrors the same fix
-/// in `kernway-http-client`.)
+/// timeout) — the source of intermittent, shard-dependent hangs. So each shard keeps its
+/// own idle list in a [`PerShard`] ([KEP-0010]): a checkout touches no lock and no memory
+/// another core uses. (Mirrors the same design in `kernway-http-client`.)
+///
+/// [KEP-0010]: https://github.com/tacpham/kernway/blob/main/docs/kep/0010-shard-local-state.md
 pub struct Pool {
     /// How every connection is opened and set up.
     options: Options,
-    /// Idle connections bucketed by the shard (thread) that owns them — never cross-shard.
-    idle: Mutex<HashMap<ThreadId, Vec<Connection>>>,
+    /// Idle connections of the shard (thread) that owns them — never cross-shard.
+    idle: PerShard<RefCell<Vec<Connection>>>,
     max_idle: usize,
 }
 
@@ -91,7 +91,7 @@ impl Pool {
     /// protocol, timeouts — see [`Options`]).
     #[must_use]
     pub fn from_options(options: Options) -> Self {
-        Self { options, idle: Mutex::new(HashMap::new()), max_idle: DEFAULT_MAX_IDLE }
+        Self { options, idle: PerShard::new(|| RefCell::new(Vec::new())), max_idle: DEFAULT_MAX_IDLE }
     }
 
     /// A pool from a URL (`redis://`, `rediss://`, `redis+unix://` — see
@@ -129,15 +129,9 @@ impl Pool {
     }
 
     /// Check a connection out — an idle one **owned by the current shard** if there is any,
-    /// else a fresh dial (authenticated if the pool carries credentials). The lock is
-    /// released before any dial or handshake happens.
+    /// else a fresh dial (authenticated if the pool carries credentials).
     pub async fn checkout(&self) -> Result<Connection, RedisError> {
-        let idle = self
-            .idle
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get_mut(&thread::current().id())
-            .and_then(|bucket| bucket.pop());
+        let idle = self.idle.get().borrow_mut().pop();
         if let Some(conn) = idle {
             return Ok(conn);
         }
@@ -151,8 +145,8 @@ impl Pool {
         if conn.is_broken() || conn.is_subscribed() {
             return;
         }
-        let mut map = self.idle.lock().unwrap_or_else(|e| e.into_inner());
-        let bucket = map.entry(thread::current().id()).or_default();
+        let idle = self.idle.get();
+        let mut bucket = idle.borrow_mut();
         if bucket.len() < self.max_idle {
             bucket.push(conn);
         }
