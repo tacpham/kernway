@@ -55,6 +55,8 @@ pub mod compression;
 pub mod metrics;
 /// CORS — cross-origin resource sharing middleware (Spring's `cors()`).
 pub mod cors;
+// Request deadlines: RequestTimeout + Deadline (KEP-0011).
+pub mod deadline;
 /// Cross-origin isolation (COOP/COEP/CORP) for `SharedArrayBuffer` / threaded wasm.
 pub mod cross_origin;
 /// CSRF protection for every state-changing request.
@@ -99,6 +101,7 @@ pub use app::serve_file;
 #[cfg(feature = "compression")]
 pub use compression::Compression;
 pub use cors::Cors;
+pub use deadline::{Deadline, RequestTimeout};
 pub use cross_origin::{Corp, CrossOriginIsolation};
 pub use csrf::CsrfProtection;
 pub use kernway_security::SecurityHeaders;
