@@ -83,6 +83,7 @@ to keep.
 | [0007](0007-configuration.md) | Configuration — layered properties, profiles, and typed access | Accepted |
 | [0008](0008-request-body.md) | A request body that can be buffered, spooled to disk, or multipart | Draft |
 | [0010](0010-shard-local-state.md) | Shard-local state — no contended shared state on the request path | Draft |
+| [0011](0011-request-deadlines.md) | Request deadlines — cancel by drop, an explicit Deadline in the request scope | Draft |
 
 ## The first two are different from the rest
 
