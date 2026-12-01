@@ -7,10 +7,13 @@ license.workspace = true
 
 [dependencies]
 kernway-cache-core = { path = "../kernway-cache-core" }
-
-[dev-dependencies]
-# Drives the async-cache tests on a real executor.
+# Shard-local state (KEP-0010): the lock-free map and per-core counters.
 rt-core = { path = "../rt-core" }
+
+# Every core reading at once (KEP-0010).
+[[bench]]
+name    = "contention"
+harness = false
 
 [lints]
 workspace = true

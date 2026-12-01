@@ -46,6 +46,11 @@ kernway-core = { workspace = true }
 # our own router against (KEP-0000 §2, the per-core loop). Never a real dep.
 matchit   = "0.8"
 
+# The rate limiter with every core checking at once (KEP-0010).
+[[bench]]
+name    = "contention"
+harness = false
+
 [[bench]]
 name    = "routing"
 harness = false
