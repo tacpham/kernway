@@ -82,7 +82,7 @@ to keep.
 | [0006](0006-async-handlers.md) | Async handlers — a handler that can await | Accepted |
 | [0007](0007-configuration.md) | Configuration — layered properties, profiles, and typed access | Accepted |
 | [0008](0008-request-body.md) | A request body that can be buffered, spooled to disk, or multipart | Draft |
-| [0009](0009-schema-migrations.md) | Schema migrations — versioned SQL, embedded at build time, applied async at startup | Draft |
+| [0009](0009-declarative-schema.md) | Declarative schema — one desired-state file, diffed and applied at startup | Draft |
 
 ## The first two are different from the rest
 
