@@ -16,7 +16,9 @@
 //! right-to-left — the address a spoofer cannot push past the real proxy hops.
 
 use std::net::{IpAddr, SocketAddr};
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
+
+use rt_core::state::Snapshot;
 
 use crate::csrf::CsrfToken;
 
@@ -325,10 +327,18 @@ pub enum BanRuleView {
 /// A **shared, runtime-mutable** ban list — the handle an admin uses to ban and
 /// **unban** while the server runs. `Clone` is cheap (an `Arc`); give one clone to
 /// the `BanFilter` middleware and register another as a bean so an admin handler can
-/// `ban_ip`/`unban_ip`. Reads (per request) take a read lock; ban/unban take a brief
-/// write lock — bans change rarely, so the lock is effectively uncontended.
-#[derive(Clone, Default)]
-pub struct Bans(Arc<RwLock<BanList>>);
+/// `ban_ip`/`unban_ip`. The list is a [`Snapshot`] (KEP-0010): a per-request check
+/// costs one atomic load while the list is unchanged — no lock, nothing written that
+/// another core reads — and a ban or unban is visible to every shard as soon as it
+/// returns.
+#[derive(Clone)]
+pub struct Bans(Arc<Snapshot<BanList>>);
+
+impl Default for Bans {
+    fn default() -> Self {
+        Self::with(BanList::default())
+    }
+}
 
 impl Bans {
     /// An empty, shared ban list.
@@ -340,82 +350,91 @@ impl Bans {
     /// A shared ban list seeded with a static [`BanList`].
     #[must_use]
     pub fn with(list: BanList) -> Self {
-        Self(Arc::new(RwLock::new(list)))
+        Self(Arc::new(Snapshot::new(list)))
+    }
+
+    /// Change the list: copy, edit, publish (bans change rarely; reads never wait).
+    fn edit(&self, f: impl FnOnce(&mut BanList)) {
+        self.0.update(|current| {
+            let mut next = current.clone();
+            f(&mut next);
+            next
+        });
     }
 
     /// Ban an IP at runtime.
     pub fn ban_ip(&self, ip: IpAddr) {
-        self.0.write().unwrap().add_ip(ip);
+        self.edit(|l| l.add_ip(ip));
     }
 
     /// Unban an IP at runtime.
     pub fn unban_ip(&self, ip: IpAddr) {
-        self.0.write().unwrap().remove_ip(ip);
+        self.edit(|l| l.remove_ip(ip));
     }
 
     /// Ban a subnet at runtime.
     pub fn ban_subnet(&self, cidr: &str) {
-        self.0.write().unwrap().add_subnet(cidr);
+        self.edit(|l| l.add_subnet(cidr));
     }
 
     /// Unban a subnet at runtime.
     pub fn unban_subnet(&self, cidr: &str) {
-        self.0.write().unwrap().remove_subnet(cidr);
+        self.edit(|l| l.remove_subnet(cidr));
     }
 
     /// Ban an exact User-Agent at runtime.
     pub fn ban_user_agent_exact(&self, agent: &str) {
-        self.0.write().unwrap().add_user_agent_exact(agent);
+        self.edit(|l| l.add_user_agent_exact(agent));
     }
 
     /// Ban any User-Agent containing `phrase` (case-insensitive) at runtime.
     pub fn ban_user_agent_containing(&self, phrase: &str) {
-        self.0.write().unwrap().add_user_agent_containing(phrase);
+        self.edit(|l| l.add_user_agent_containing(phrase));
     }
 
     /// Unban a User-Agent-contains rule at runtime.
     pub fn unban_user_agent_containing(&self, phrase: &str) {
-        self.0.write().unwrap().remove_user_agent_containing(phrase);
+        self.edit(|l| l.remove_user_agent_containing(phrase));
     }
 
     /// Unban an exact-User-Agent rule at runtime.
     pub fn unban_user_agent_exact(&self, agent: &str) {
-        self.0.write().unwrap().remove_user_agent_exact(agent);
+        self.edit(|l| l.remove_user_agent_exact(agent));
     }
 
     /// Ban a principal (e.g. an email) at runtime — blocks that identity even on a
     /// still-valid session.
     pub fn ban_user(&self, user: &str) {
-        self.0.write().unwrap().add_user(user);
+        self.edit(|l| l.add_user(user));
     }
 
     /// Unban a principal at runtime.
     pub fn unban_user(&self, user: &str) {
-        self.0.write().unwrap().remove_user(user);
+        self.edit(|l| l.remove_user(user));
     }
 
     /// Drop every ban.
     pub fn clear(&self) {
-        self.0.write().unwrap().clear();
+        self.edit(|l| l.clear());
     }
 
     /// Whether a request with this `ip`/`user_agent` is currently banned.
     #[must_use]
     pub fn is_banned(&self, ip: Option<IpAddr>, user_agent: Option<&str>) -> bool {
-        self.0.read().unwrap().is_banned(ip, user_agent)
+        self.0.with(|l| l.is_banned(ip, user_agent))
     }
 
     /// Whether the principal `user` is currently banned (checked per request in
     /// addition to [`is_banned`](Self::is_banned), so a ban applies to a live session).
     #[must_use]
     pub fn is_user_banned(&self, user: &str) -> bool {
-        self.0.read().unwrap().is_user_banned(user)
+        self.0.with(|l| l.is_user_banned(user))
     }
 
     /// A snapshot of every current rule (for a durable backend's checkpoint).
     #[must_use]
     pub fn rules(&self) -> Vec<BanRuleView> {
-        self.0.read().unwrap().rules()
+        self.0.with(BanList::rules)
     }
 }
 

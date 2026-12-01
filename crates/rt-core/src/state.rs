@@ -394,6 +394,25 @@ where
         if let Some(r) = self.with(&key, |v| (f.take().expect("f runs once"))(v)) {
             return r;
         }
+        self.with_or_insert_locked(
+            key,
+            make.take().expect("make runs once"),
+            f.take().expect("f runs once"),
+        )
+    }
+
+    /// [`with_or_insert`](Self::with_or_insert) that always consults the key's
+    /// stripe, skipping this shard's index — for a writer whose cached entry
+    /// told it the entry was retired (see [`retain`](Self::retain)) and that
+    /// must see what replaced it.
+    pub fn with_or_insert_locked<R>(
+        &self,
+        key: K,
+        make: impl FnOnce() -> V,
+        f: impl FnOnce(&V) -> R,
+    ) -> R {
+        let mut make = Some(make);
+        let mut f = Some(f);
         let entry = {
             let mut stripe = lock(self.stripe(&key));
             Arc::clone(stripe.entry(key.clone()).or_insert_with(|| {
@@ -446,6 +465,12 @@ where
 
     /// Keep only the entries for which `keep` returns true, one stripe at a
     /// time (for TTL sweeps and idle eviction). Returns how many were removed.
+    ///
+    /// A writer may be updating a value in place (through its own lock or
+    /// atomics) while `keep` judges it. To never lose such a write, retire the
+    /// value inside `keep` under that same lock (a `dead` flag, a sentinel)
+    /// and have the writer, on finding it retired, retry through
+    /// [`with_or_insert_locked`](Self::with_or_insert_locked).
     pub fn retain(&self, mut keep: impl FnMut(&K, &V) -> bool) -> usize {
         let mut removed = 0;
         for stripe in self.stripes.iter() {
@@ -459,6 +484,15 @@ where
             });
         }
         removed
+    }
+
+    /// Visit every entry, one stripe at a time (not for the request path).
+    pub fn for_each(&self, mut f: impl FnMut(&K, &V)) {
+        for stripe in self.stripes.iter() {
+            for (k, e) in lock(&stripe.0).iter() {
+                f(k, &e.value);
+            }
+        }
     }
 
     /// Remove every entry.
@@ -668,6 +702,32 @@ mod tests {
             }
         });
         assert_eq!(m.with(&7, |n| n.load(Ordering::Relaxed)), Some(8000));
+    }
+
+    #[test]
+    fn for_each_visits_every_entry() {
+        let m: SharedMap<u32, u32> = SharedMap::with_stripes(4);
+        for k in 0..20 {
+            m.insert(k, k * 2);
+        }
+        let mut sum = 0;
+        m.for_each(|_, v| sum += v);
+        assert_eq!(sum, (0..20).map(|k| k * 2).sum::<u32>());
+    }
+
+    #[test]
+    fn a_retired_entry_is_replaced_through_the_locked_path() {
+        use std::sync::atomic::AtomicU64;
+        const DEAD: u64 = u64::MAX;
+        let m: SharedMap<u32, AtomicU64> = SharedMap::new();
+        m.with_or_insert(1, || AtomicU64::new(5), |_| ());
+        // A sweep retires the value under its own atomic, then removes it.
+        m.retain(|_, v| v.compare_exchange(5, DEAD, Ordering::SeqCst, Ordering::SeqCst).is_err());
+        // A writer holding the old entry sees DEAD and retries on the stripe.
+        let wrote = m.with(&1, |v| v.load(Ordering::SeqCst) != DEAD && v.compare_exchange(5, 9, Ordering::SeqCst, Ordering::SeqCst).is_ok());
+        assert_ne!(wrote, Some(true));
+        m.with_or_insert_locked(1, || AtomicU64::new(9), |_| ());
+        assert_eq!(m.with(&1, |v| v.load(Ordering::SeqCst)), Some(9));
     }
 
     #[test]

@@ -11,9 +11,7 @@ kernway-security    = { workspace = true, features = ["jwks"] } # sha256/base64u
 getrandom  = "0.2"                                # random code_verifier + state
 serde      = { workspace = true }
 serde_json = { workspace = true }
-
-[dev-dependencies]
-rt-core = { workspace = true }
+rt-core    = { workspace = true }                 # Snapshot for the cached JWKS (KEP-0010)
 
 [lints]
 workspace = true

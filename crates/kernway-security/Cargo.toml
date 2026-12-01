@@ -9,6 +9,8 @@ repository.workspace = true
 homepage.workspace   = true
 
 [dependencies]
+# Shard-local state (KEP-0010): the in-memory stores' maps and snapshots.
+rt-core = { workspace = true }
 kernway-core = { workspace = true } # Request/Response/Layer integration
 kernway-log  = { workspace = true } # store-error warnings on the auth path
 # SHA-256 / HMAC / PBKDF2 (ring) and base64 — the workspace's one implementation.
@@ -78,8 +80,6 @@ aead = ["dep:ring"]
 
 [dev-dependencies]
 criterion = { workspace = true }
-# Drives the async Redis integration test's futures to completion.
-rt-core = { workspace = true }
 
 # Weighs the cost of making SessionStore async (a boxed future per call) against
 # the sync call and against the HMAC verify the auth path pays regardless —
@@ -87,6 +87,12 @@ rt-core = { workspace = true }
 [[bench]]
 name    = "session_store"
 harness = false
+
+# The per-request stores with every core asking at once (KEP-0010).
+[[bench]]
+name    = "contention"
+harness = false
+required-features = ["presence"]
 
 [[bench]]
 name              = "presence"

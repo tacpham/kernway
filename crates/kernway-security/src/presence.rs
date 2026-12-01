@@ -14,11 +14,14 @@
 //! by last-beat timestamp — shared across instances. Errors reuse the session
 //! [`StoreError`](crate::session::StoreError).
 
+use std::cell::Cell;
 use std::collections::HashMap;
-use std::sync::RwLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use kernway_core::layer::BoxFuture;
+use rt_core::state::SharedMap;
 
 use crate::session::StoreError;
 
@@ -36,11 +39,20 @@ pub trait Presence: Send + Sync {
     fn count(&self, now: u64) -> BoxFuture<'_, Result<usize, StoreError>>;
 }
 
-/// In-memory presence: `user -> last-beat`. For a single instance; a heartbeat is a
-/// map write, and reads prune anything past the window as they go.
+/// A retired beat: a sweep found it stale and is removing it. A heartbeat that meets
+/// it retries on the map's locked path and lands in the fresh entry.
+const RETIRED: u64 = u64::MAX;
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// In-memory presence: `user -> last-beat`. For a single instance. The map is a
+/// [`SharedMap`] (KEP-0010) and each beat an atomic, so a heartbeat from a known user
+/// takes no lock; reads prune anything past the window as they go.
 pub struct InMemoryPresence {
     window_secs: u64,
-    beats: RwLock<HashMap<String, u64>>,
+    beats: SharedMap<String, AtomicU64>,
 }
 
 impl InMemoryPresence {
@@ -50,8 +62,30 @@ impl InMemoryPresence {
     pub fn new(window: Duration) -> Self {
         Self {
             window_secs: window.as_secs(),
-            beats: RwLock::new(HashMap::new()),
+            beats: SharedMap::new(),
         }
+    }
+
+    /// Drop beats older than `since`, retiring each atomically so a concurrent
+    /// heartbeat is never lost.
+    fn prune(&self, since: u64) {
+        self.beats.retain(|_, beat| {
+            let mut seen = beat.load(Ordering::SeqCst);
+            loop {
+                if seen != RETIRED && seen >= since {
+                    return true;
+                }
+                match beat.compare_exchange(seen, RETIRED, Ordering::SeqCst, Ordering::SeqCst) {
+                    Ok(_) => return false,
+                    Err(now) => seen = now,
+                }
+            }
+        });
+    }
+
+    fn live(beat: &AtomicU64, since: u64) -> bool {
+        let at = beat.load(Ordering::SeqCst);
+        at != RETIRED && at >= since
     }
 
     /// The oldest beat that still counts as online at `now`.
@@ -64,7 +98,20 @@ impl Presence for InMemoryPresence {
     fn heartbeat(&self, user: &str, now: u64) -> BoxFuture<'_, Result<(), StoreError>> {
         let user = user.to_string();
         Box::pin(async move {
-            self.beats.write().unwrap().insert(user, now);
+            // Store `now` unless a sweep retired the beat meanwhile.
+            let set = |beat: &AtomicU64| {
+                let mut at = beat.load(Ordering::SeqCst);
+                while at != RETIRED {
+                    match beat.compare_exchange_weak(at, now, Ordering::SeqCst, Ordering::SeqCst) {
+                        Ok(_) => return true,
+                        Err(seen) => at = seen,
+                    }
+                }
+                false
+            };
+            if !self.beats.with_or_insert(user.clone(), || AtomicU64::new(now), set) {
+                self.beats.with_or_insert_locked(user, || AtomicU64::new(now), set);
+            }
             Ok(())
         })
     }
@@ -72,9 +119,13 @@ impl Presence for InMemoryPresence {
     fn online(&self, now: u64) -> BoxFuture<'_, Result<Vec<String>, StoreError>> {
         Box::pin(async move {
             let since = self.since(now);
-            let mut beats = self.beats.write().unwrap();
-            beats.retain(|_, last| *last >= since); // prune stale as we read
-            let mut users: Vec<String> = beats.keys().cloned().collect();
+            self.prune(since); // prune stale as we read
+            let mut users = Vec::new();
+            self.beats.for_each(|user, beat| {
+                if Self::live(beat, since) {
+                    users.push(user.clone());
+                }
+            });
             users.sort();
             Ok(users)
         })
@@ -84,25 +135,16 @@ impl Presence for InMemoryPresence {
         let user = user.to_string();
         Box::pin(async move {
             let since = self.since(now);
-            Ok(self
-                .beats
-                .read()
-                .unwrap()
-                .get(&user)
-                .is_some_and(|last| *last >= since))
+            Ok(self.beats.with(user.as_str(), |beat| Self::live(beat, since)).unwrap_or(false))
         })
     }
 
     fn count(&self, now: u64) -> BoxFuture<'_, Result<usize, StoreError>> {
         Box::pin(async move {
             let since = self.since(now);
-            Ok(self
-                .beats
-                .read()
-                .unwrap()
-                .values()
-                .filter(|last| **last >= since)
-                .count())
+            let mut n = 0;
+            self.beats.for_each(|_, beat| n += usize::from(Self::live(beat, since)));
+            Ok(n)
         })
     }
 }
@@ -172,9 +214,20 @@ type Devices = HashMap<String, (u64, String)>;
 /// In-memory per-user/device presence: `user -> (device -> (last-beat, meta))`. For a
 /// single instance; heartbeats are map writes, and reads prune anything past the window
 /// (empty users included) as they go.
+///
+/// The map is a [`SharedMap`] (KEP-0010) with each user's devices behind their own
+/// lock, so two users' heartbeats never wait on each other.
 pub struct InMemoryUserPresence {
     window_secs: u64,
-    users: RwLock<HashMap<String, Devices>>,
+    users: SharedMap<String, Mutex<UserDevices>>,
+}
+
+/// One user's devices; `retired` once a sweep removed the user (a heartbeat that
+/// meets it retries on the map's locked path).
+#[derive(Default)]
+struct UserDevices {
+    retired: bool,
+    devices: Devices,
 }
 
 impl InMemoryUserPresence {
@@ -182,7 +235,7 @@ impl InMemoryUserPresence {
     /// last beat, and a user for as long as any of their devices is.
     #[must_use]
     pub fn new(window: Duration) -> Self {
-        Self { window_secs: window.as_secs(), users: RwLock::new(HashMap::new()) }
+        Self { window_secs: window.as_secs(), users: SharedMap::new() }
     }
 
     fn since(&self, now: u64) -> u64 {
@@ -192,9 +245,12 @@ impl InMemoryUserPresence {
     /// Prune devices (then now-empty users) whose last beat fell outside the window.
     fn prune(&self, now: u64) {
         let since = self.since(now);
-        let mut users = self.users.write().unwrap();
-        users.values_mut().for_each(|devices| devices.retain(|_, (last, _)| *last >= since));
-        users.retain(|_, devices| !devices.is_empty());
+        self.users.retain(|_, user| {
+            let mut user = lock(user);
+            user.devices.retain(|_, (last, _)| *last >= since);
+            user.retired = user.devices.is_empty();
+            !user.retired
+        });
     }
 }
 
@@ -202,7 +258,20 @@ impl UserPresence for InMemoryUserPresence {
     fn heartbeat(&self, user: &str, device: &str, meta: &str, now: u64) -> BoxFuture<'_, Result<(), StoreError>> {
         let (user, device, meta) = (user.to_string(), device.to_string(), meta.to_string());
         Box::pin(async move {
-            self.users.write().unwrap().entry(user).or_default().insert(device, (now, meta));
+            let pending = Cell::new(Some((device, meta)));
+            let beat = |user: &Mutex<UserDevices>| {
+                let mut user = lock(user);
+                if user.retired {
+                    return false;
+                }
+                if let Some((device, meta)) = pending.take() {
+                    user.devices.insert(device, (now, meta));
+                }
+                true
+            };
+            if !self.users.with_or_insert(user.clone(), Mutex::default, beat) {
+                self.users.with_or_insert_locked(user, Mutex::default, beat);
+            }
             Ok(())
         })
     }
@@ -210,13 +279,8 @@ impl UserPresence for InMemoryUserPresence {
     fn forget(&self, user: &str, device: &str) -> BoxFuture<'_, Result<(), StoreError>> {
         let (user, device) = (user.to_string(), device.to_string());
         Box::pin(async move {
-            let mut users = self.users.write().unwrap();
-            if let Some(devices) = users.get_mut(&user) {
-                devices.remove(&device);
-                if devices.is_empty() {
-                    users.remove(&user);
-                }
-            }
+            // A user left with no devices is dropped by the next prune (every read prunes).
+            self.users.with(user.as_str(), |u| lock(u).devices.remove(&device));
             Ok(())
         })
     }
@@ -224,7 +288,7 @@ impl UserPresence for InMemoryUserPresence {
     fn count(&self, now: u64) -> BoxFuture<'_, Result<usize, StoreError>> {
         Box::pin(async move {
             self.prune(now);
-            Ok(self.users.read().unwrap().len())
+            Ok(self.users.len())
         })
     }
 
@@ -232,7 +296,7 @@ impl UserPresence for InMemoryUserPresence {
         let user = user.to_string();
         Box::pin(async move {
             self.prune(now);
-            Ok(self.users.read().unwrap().get(&user).map_or(0, HashMap::len))
+            Ok(self.users.with(user.as_str(), |u| lock(u).devices.len()).unwrap_or(0))
         })
     }
 
@@ -240,20 +304,20 @@ impl UserPresence for InMemoryUserPresence {
         let user = user.to_string();
         Box::pin(async move {
             self.prune(now);
-            Ok(self.users.read().unwrap().contains_key(&user))
+            Ok(self.users.contains_key(user.as_str()))
         })
     }
 
     fn online(&self, now: u64) -> BoxFuture<'_, Result<Vec<OnlineUser>, StoreError>> {
         Box::pin(async move {
             self.prune(now);
-            let mut list: Vec<OnlineUser> = self
-                .users
-                .read()
-                .unwrap()
-                .iter()
-                .map(|(user, devices)| OnlineUser { user: user.clone(), devices: devices.len() })
-                .collect();
+            let mut list = Vec::new();
+            self.users.for_each(|user, u| {
+                let u = lock(u);
+                if !u.devices.is_empty() {
+                    list.push(OnlineUser { user: user.clone(), devices: u.devices.len() });
+                }
+            });
             list.sort_by(|a, b| a.user.cmp(&b.user));
             Ok(list)
         })
@@ -262,20 +326,17 @@ impl UserPresence for InMemoryUserPresence {
     fn sessions(&self, now: u64) -> BoxFuture<'_, Result<Vec<DeviceSession>, StoreError>> {
         Box::pin(async move {
             self.prune(now);
-            let mut list: Vec<DeviceSession> = self
-                .users
-                .read()
-                .unwrap()
-                .iter()
-                .flat_map(|(user, devices)| {
-                    devices.iter().map(move |(device, (last, meta))| DeviceSession {
+            let mut list = Vec::new();
+            self.users.for_each(|user, u| {
+                for (device, (last, meta)) in &lock(u).devices {
+                    list.push(DeviceSession {
                         user: user.clone(),
                         device: device.clone(),
                         meta: meta.clone(),
                         last_seen: *last,
-                    })
-                })
-                .collect();
+                    });
+                }
+            });
             list.sort_by(|a, b| a.user.cmp(&b.user).then_with(|| a.device.cmp(&b.device)));
             Ok(list)
         })
@@ -617,6 +678,60 @@ mod tests {
                 p.heartbeat("kw-presence-alice", 0).await.unwrap();
                 let _ = p.online(u64::MAX).await; // prunes the 0-scored member
             });
+        }
+    }
+
+    /// Sweeps racing heartbeats never lose a beat: every device that beat at the
+    /// current time is online afterwards, on every user, however the prunes
+    /// interleaved (KEP-0010 retire-and-retry).
+    #[test]
+    fn concurrent_prunes_never_lose_a_fresh_heartbeat() {
+        let presence = InMemoryUserPresence::new(Duration::from_secs(10));
+        let beats = InMemoryPresence::new(Duration::from_secs(10));
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let lost = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            // A sweeper pruning at a time that makes the round-0 beats stale.
+            s.spawn(|| {
+                while !stop.load(Ordering::Relaxed) {
+                    let _ = block(presence.count(1_000));
+                    let _ = block(beats.online(1_000));
+                }
+            });
+            let writers: Vec<_> = (0..4)
+                .map(|t| {
+                    let (presence, beats, lost) = (&presence, &beats, &lost);
+                    s.spawn(move || {
+                        for round in 0..5_000u64 {
+                            // Each thread owns its users, so a lost write is never
+                            // papered over by another thread's later beat.
+                            let user = format!("t{t}u{}", round % 4);
+                            // Old beat (stale at 1000), then a fresh one.
+                            block(presence.heartbeat(&user, "old", "", 1)).unwrap();
+                            block(presence.heartbeat(&user, &format!("d{t}"), "", 1_000)).unwrap();
+                            block(beats.heartbeat(&user, 1)).unwrap();
+                            block(beats.heartbeat(&user, 1_000)).unwrap();
+                            // Fresh at 1000 and nobody else writes this user: it
+                            // must be online right now, whatever the sweeper did.
+                            let lost_user = !block(presence.is_online(&user, 1_000)).unwrap();
+                            let lost_beat = !block(beats.is_online(&user, 1_000)).unwrap();
+                            if lost_user || lost_beat {
+                                lost.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                    })
+                })
+                .collect();
+            for w in writers {
+                w.join().unwrap();
+            }
+            stop.store(true, Ordering::Relaxed);
+        });
+        assert_eq!(lost.load(Ordering::Relaxed), 0, "fresh heartbeats lost to a concurrent prune");
+        for u in 0..16 {
+            let user = format!("t{}u{}", u / 4, u % 4);
+            assert!(block(presence.is_online(&user, 1_000)).unwrap(), "{user} lost from user presence");
+            assert!(block(beats.is_online(&user, 1_000)).unwrap(), "{user} lost from presence");
         }
     }
 }

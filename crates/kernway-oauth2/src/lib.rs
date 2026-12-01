@@ -29,7 +29,9 @@
 
 #![forbid(unsafe_code)]
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+
+use rt_core::state::Snapshot;
 
 use kernway_http_client::{percent_encode, HttpClient, HttpError, Method, Request, Url};
 use kernway_security::hash::sha256;
@@ -330,7 +332,9 @@ impl From<HttpError> for OAuth2Error {
 pub struct JwksClient {
     jwks_url: String,
     http: HttpClient,
-    cache: Mutex<Option<Arc<Jwks>>>,
+    /// The keys last fetched — a [`Snapshot`] (KEP-0010), so verifying a token reads
+    /// them for one atomic load, with no lock shared across cores.
+    cache: Snapshot<Option<Arc<Jwks>>>,
 }
 
 impl JwksClient {
@@ -340,7 +344,7 @@ impl JwksClient {
         Self {
             jwks_url: jwks_url.into(),
             http: HttpClient::new(),
-            cache: Mutex::new(None),
+            cache: Snapshot::new(None),
         }
     }
 
@@ -352,16 +356,13 @@ impl JwksClient {
         now: u64,
         validation: &Validation,
     ) -> Result<Claims, OAuth2Error> {
-        // Bind the cached value to a statement so the MutexGuard temporary drops here,
-        // BEFORE the `.await` below — holding it across `self.fetch()` (which re-locks
-        // the same mutex to cache the fetched keys) would self-deadlock.
-        let cached = self.cache.lock().unwrap().clone();
-        let jwks = match cached {
-            Some(jwks) => jwks,
-            None => self.fetch().await?,
+        let cached = self.cache.with(|keys| keys.as_ref().map(|jwks| jwks.verify(token, now, validation)));
+        let verified = match cached {
+            Some(verified) => verified,
+            None => self.fetch().await?.verify(token, now, validation),
         };
 
-        match jwks.verify(token, now, validation) {
+        match verified {
             Err(JwtError::UnknownKey) => {
                 // The issuer may have rotated keys — refresh once and retry.
                 let fresh = self.fetch().await?;
@@ -380,7 +381,7 @@ impl JwksClient {
             return Err(OAuth2Error::Status(response.status, response.text()));
         }
         let jwks = Arc::new(Jwks::from_json(&response.body).map_err(OAuth2Error::Jwt)?);
-        *self.cache.lock().unwrap() = Some(Arc::clone(&jwks));
+        self.cache.set(Some(Arc::clone(&jwks)));
         Ok(jwks)
     }
 }

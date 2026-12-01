@@ -14,12 +14,13 @@
 //! their own. Two backends, same shape as the session and presence stores:
 //! [`InMemoryActivity`] and (feature = `redis`) [`RedisActivity`].
 
-use std::collections::HashMap;
+use std::cell::Cell;
 use std::net::IpAddr;
-use std::sync::RwLock;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use kernway_core::layer::BoxFuture;
+use rt_core::state::SharedMap;
 
 use crate::session::StoreError;
 
@@ -56,11 +57,24 @@ pub trait Activity: Send + Sync {
     fn count(&self, now: u64) -> BoxFuture<'_, Result<usize, StoreError>>;
 }
 
-/// In-memory activity: `id -> latest ActiveVisitor`. For a single instance; a record
-/// is a map write, and reads prune anything past the window as they go.
+/// In-memory activity: `id -> latest ActiveVisitor`. For a single instance. The map
+/// is a [`SharedMap`] (KEP-0010) with each visitor behind its own lock, so recording a
+/// known visitor never waits on another visitor; reads prune anything past the window
+/// as they go.
 pub struct InMemoryActivity {
     window_secs: u64,
-    visitors: RwLock<HashMap<String, ActiveVisitor>>,
+    visitors: SharedMap<String, Mutex<Visit>>,
+}
+
+/// One visitor's latest request; `retired` once a sweep removed it (a record that
+/// meets it retries on the map's locked path).
+struct Visit {
+    retired: bool,
+    visitor: ActiveVisitor,
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl InMemoryActivity {
@@ -70,7 +84,7 @@ impl InMemoryActivity {
     pub fn new(window: Duration) -> Self {
         Self {
             window_secs: window.as_secs(),
-            visitors: RwLock::new(HashMap::new()),
+            visitors: SharedMap::new(),
         }
     }
 
@@ -84,17 +98,31 @@ impl InMemoryActivity {
     #[cfg(feature = "persist")]
     #[must_use]
     pub fn snapshot(&self) -> Vec<ActiveVisitor> {
-        self.visitors.read().unwrap().values().cloned().collect()
+        let mut all = Vec::new();
+        self.visitors.for_each(|_, v| all.push(lock(v).visitor.clone()));
+        all
     }
 }
 
 impl Activity for InMemoryActivity {
     fn record(&self, visitor: ActiveVisitor) -> BoxFuture<'_, Result<(), StoreError>> {
         Box::pin(async move {
-            self.visitors
-                .write()
-                .unwrap()
-                .insert(visitor.id.clone(), visitor);
+            let id = visitor.id.clone();
+            let pending = Cell::new(Some(visitor));
+            let fresh = || Mutex::new(Visit { retired: false, visitor: pending.take().expect("one visitor") });
+            let update = |v: &Mutex<Visit>| {
+                let mut v = lock(v);
+                if v.retired {
+                    return false;
+                }
+                if let Some(visitor) = pending.take() {
+                    v.visitor = visitor;
+                }
+                true
+            };
+            if !self.visitors.with_or_insert(id.clone(), fresh, update) {
+                self.visitors.with_or_insert_locked(id, fresh, update);
+            }
             Ok(())
         })
     }
@@ -102,9 +130,19 @@ impl Activity for InMemoryActivity {
     fn active(&self, now: u64) -> BoxFuture<'_, Result<Vec<ActiveVisitor>, StoreError>> {
         Box::pin(async move {
             let since = self.since(now);
-            let mut visitors = self.visitors.write().unwrap();
-            visitors.retain(|_, v| v.last_seen >= since); // prune stale as we read
-            let mut live: Vec<ActiveVisitor> = visitors.values().cloned().collect();
+            self.visitors.retain(|_, v| {
+                // prune stale as we read
+                let mut v = lock(v);
+                v.retired = v.visitor.last_seen < since;
+                !v.retired
+            });
+            let mut live = Vec::new();
+            self.visitors.for_each(|_, v| {
+                let v = lock(v);
+                if !v.retired {
+                    live.push(v.visitor.clone());
+                }
+            });
             live.sort_by(|a, b| b.last_seen.cmp(&a.last_seen).then_with(|| a.id.cmp(&b.id)));
             Ok(live)
         })
@@ -113,13 +151,12 @@ impl Activity for InMemoryActivity {
     fn count(&self, now: u64) -> BoxFuture<'_, Result<usize, StoreError>> {
         Box::pin(async move {
             let since = self.since(now);
-            Ok(self
-                .visitors
-                .read()
-                .unwrap()
-                .values()
-                .filter(|v| v.last_seen >= since)
-                .count())
+            let mut n = 0;
+            self.visitors.for_each(|_, v| {
+                let v = lock(v);
+                n += usize::from(!v.retired && v.visitor.last_seen >= since);
+            });
+            Ok(n)
         })
     }
 }
