@@ -361,3 +361,45 @@ fn socks5_proxy_prose_tests() {
         }
     });
 }
+
+/// Tasks spawned on this executor that are still alive.
+fn live_tasks() -> usize {
+    rt_core::try_handle().expect("inside the executor").task_count()
+}
+
+/// Wait up to `within` for the live task count to fall to `target`.
+async fn tasks_fall_to(target: usize, within: Duration) -> bool {
+    let deadline = Instant::now() + within;
+    while live_tasks() > target {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        rt_core::sleep(Duration::from_millis(1)).await;
+    }
+    true
+}
+
+/// A closed client leaves no monitor (and no monitor socket) behind: the monitors stop
+/// at their next poll when the client is shut down or its last clone dropped — not
+/// after the next heartbeat wait (50 ms polls) — so a thread that closes its client
+/// and ends has nothing left to tear down.
+#[test]
+fn closing_a_client_stops_its_monitors_at_once() {
+    let Some(url) = env("KERNWAY_MONGO_URL") else { return };
+    block(async move {
+        let before = live_tasks();
+        // Dropping the last clone.
+        let client = Client::connect(&url).await.unwrap();
+        client.ping().await.unwrap();
+        assert!(live_tasks() > before, "a monitor is running");
+        drop(client);
+        assert!(tasks_fall_to(before, Duration::from_millis(15)).await, "monitors still alive {} ms after drop", 15);
+        // Explicit shutdown, with a clone still held.
+        let client = Client::connect(&url).await.unwrap();
+        let clone = client.clone();
+        client.ping().await.unwrap();
+        client.shutdown().await;
+        assert!(tasks_fall_to(before, Duration::from_millis(15)).await, "monitors still alive after shutdown");
+        drop(clone);
+    });
+}
