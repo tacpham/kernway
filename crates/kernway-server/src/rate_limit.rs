@@ -48,9 +48,8 @@
 //! kernway.ratelimit.trusted-proxies = 10.0.0.1,10.0.0.2
 //! ```
 
-use std::collections::HashMap;
 use std::net::IpAddr;
-use std::sync::RwLock;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
 
 use di_core::RequestScope;
@@ -61,6 +60,7 @@ use kernway_core::request::Request;
 use kernway_core::response::Response;
 use kernway_security::tracking::client_ip;
 use kernway_security::Bans;
+use rt_core::state::SharedMap;
 
 use crate::middleware::{Middleware, Next};
 
@@ -75,26 +75,66 @@ pub const DEFAULT_REQUESTS: u32 = 100;
 /// Default period (seconds) for [`RateLimit::from_config`].
 pub const DEFAULT_PERIOD_SECS: u64 = 60;
 
-/// One client's bucket: how many tokens are left, when it was last refilled, and how
-/// many times it has been throttled (for the auto-ban escalation).
+/// Sweep idle buckets at most this often.
+const SWEEP_EVERY_MS: u64 = 60_000;
+
+/// A bucket a sweep is removing; a request that meets it retries on the map.
+const RETIRED: u64 = u64::MAX;
+
+/// One client's bucket, as GCRA (the "generic cell rate algorithm" — a token bucket
+/// expressed as one timestamp): `tat` is the *theoretical arrival time*, in
+/// microseconds, at which the bucket would be full again. One atomic, so a request
+/// updates it with a compare-and-swap; only shards serving this client touch it.
+#[derive(Default)]
 struct Bucket {
-    tokens: f64,
-    last_ms: u64,
-    violations: u32,
+    tat: AtomicU64,
+    /// Times this client has been throttled (for the auto-ban escalation).
+    violations: AtomicU32,
 }
 
-struct State {
-    buckets: HashMap<IpAddr, Bucket>,
-    seen: u64,
+enum Take {
+    Allowed,
+    /// Throttled; the client's violation count so far.
+    Denied(u32),
+    Retired,
+}
+
+impl Bucket {
+    /// Take one token at `now` (µs): allowed while the bucket is no more than
+    /// `tolerance` behind, each request pushing `tat` on by `interval`. A denial only
+    /// reads `tat`; it counts a violation only when `count` (an auto-ban is set).
+    fn take(&self, now: u64, interval: u64, tolerance: u64, count: bool) -> Take {
+        let mut tat = self.tat.load(Ordering::SeqCst);
+        loop {
+            if tat == RETIRED {
+                return Take::Retired;
+            }
+            let from = tat.max(now);
+            if from - now > tolerance {
+                let violations = if count { self.violations.fetch_add(1, Ordering::Relaxed) + 1 } else { 0 };
+                return Take::Denied(violations);
+            }
+            match self.tat.compare_exchange_weak(tat, from + interval, Ordering::SeqCst, Ordering::SeqCst) {
+                Ok(_) => return Take::Allowed,
+                Err(seen) => tat = seen,
+            }
+        }
+    }
 }
 
 /// A per-IP token-bucket rate limiter. Requests over the rate get `429` with a
 /// `Retry-After`.
+///
+/// The limit is exact across every shard — one bucket per client however its
+/// connections spread over cores — and checking it takes no lock: the buckets live in a
+/// [`SharedMap`] and each is a single atomic (KEP-0010).
 pub struct RateLimit {
     capacity: f64,
     refill_per_sec: f64,
     trusted: Vec<IpAddr>,
-    state: RwLock<State>,
+    buckets: SharedMap<IpAddr, Bucket>,
+    /// When the next idle sweep is due (ms); read by every request, written once a minute.
+    next_sweep_ms: AtomicU64,
     /// Optional escalation: `(violations, ban list)` — after this many throttled
     /// requests, add the client IP to the ban list so it is blocked outright.
     ban: Option<(u32, Bans)>,
@@ -111,10 +151,8 @@ impl RateLimit {
             capacity,
             refill_per_sec,
             trusted: Vec::new(),
-            state: RwLock::new(State {
-                buckets: HashMap::new(),
-                seen: 0,
-            }),
+            buckets: SharedMap::new(),
+            next_sweep_ms: AtomicU64::new(0),
             ban: None,
         }
     }
@@ -217,45 +255,75 @@ impl RateLimit {
         self
     }
 
+    /// Whether `ip` may make one more request now, consuming a token if so — the check
+    /// the middleware runs, usable directly to limit things that are not HTTP requests
+    /// (WebSocket messages, login attempts over another transport).
+    pub fn allow(&self, ip: IpAddr) -> bool {
+        self.allow_at(ip, now_ms())
+    }
+
     /// Whether a request from `ip` is allowed at `now_ms`, consuming a token if so.
     /// The core logic, taking the clock explicitly so it is deterministically testable.
     fn allow_at(&self, ip: IpAddr, now_ms: u64) -> bool {
-        let mut state = self.state.write().unwrap();
+        self.sweep_if_due(now_ms);
 
-        // Occasionally evict idle buckets so the map does not grow without bound.
-        state.seen = state.seen.wrapping_add(1);
-        if state.seen.is_multiple_of(4096) {
-            state
-                .buckets
-                .retain(|_, b| now_ms.saturating_sub(b.last_ms) < IDLE_EVICT_MS);
-        }
+        // GCRA in microseconds: one token every `interval`; a full bucket lets
+        // `capacity` requests through at once, i.e. `tat` may run `capacity - 1`
+        // intervals ahead of now.
+        let interval = (1_000_000.0 / self.refill_per_sec).max(1.0) as u64;
+        let tolerance = ((self.capacity - 1.0).max(0.0) * interval as f64) as u64;
+        let now = now_ms.saturating_mul(1000);
+        let count = self.ban.is_some();
+        let take = |b: &Bucket| b.take(now, interval, tolerance, count);
 
-        let capacity = self.capacity;
-        let refill = self.refill_per_sec;
-        let bucket = state.buckets.entry(ip).or_insert(Bucket {
-            tokens: capacity,
-            last_ms: now_ms,
-            violations: 0,
-        });
-
-        // Refill for the elapsed time, capped at capacity.
-        let elapsed_secs = now_ms.saturating_sub(bucket.last_ms) as f64 / 1000.0;
-        bucket.tokens = (bucket.tokens + elapsed_secs * refill).min(capacity);
-        bucket.last_ms = now_ms;
-
-        if bucket.tokens >= 1.0 {
-            bucket.tokens -= 1.0;
-            return true;
-        }
-
-        // Throttled. If escalation is configured, count it and ban at the threshold.
-        if let Some((threshold, bans)) = &self.ban {
-            bucket.violations += 1;
-            if bucket.violations >= *threshold {
-                bans.ban_ip(ip); // immediate in-memory ban (a BanFilter enforces it)
+        let outcome = match self.buckets.with_or_insert(ip, Bucket::default, take) {
+            // A sweep was removing this bucket: take from the one that replaces it.
+            Take::Retired => self.buckets.with_or_insert_locked(ip, Bucket::default, take),
+            other => other,
+        };
+        match outcome {
+            Take::Allowed => true,
+            Take::Denied(violations) => {
+                // Throttled. If escalation is configured, ban at the threshold.
+                if let Some((threshold, bans)) = &self.ban {
+                    if violations >= *threshold {
+                        bans.ban_ip(ip); // immediate in-memory ban (a BanFilter enforces it)
+                    }
+                }
+                false
             }
+            Take::Retired => true, // unreachable: a fresh bucket is never retired
         }
-        false
+    }
+
+    /// Drop buckets idle (full again) for [`IDLE_EVICT_MS`], at most once a minute, so
+    /// the map does not grow without bound. One request wins the due sweep; the rest
+    /// only read the due time.
+    fn sweep_if_due(&self, now_ms: u64) {
+        let due = self.next_sweep_ms.load(Ordering::Relaxed);
+        if now_ms < due
+            || self
+                .next_sweep_ms
+                .compare_exchange(due, now_ms + SWEEP_EVERY_MS, Ordering::Relaxed, Ordering::Relaxed)
+                .is_err()
+        {
+            return;
+        }
+        let idle_before = now_ms.saturating_sub(IDLE_EVICT_MS).saturating_mul(1000);
+        self.buckets.retain(|_, b| {
+            // Retire under the bucket's own atomic, so a racing request retries
+            // rather than spending a token in a bucket about to vanish.
+            let mut tat = b.tat.load(Ordering::SeqCst);
+            loop {
+                if tat == RETIRED || tat >= idle_before {
+                    return tat != RETIRED;
+                }
+                match b.tat.compare_exchange(tat, RETIRED, Ordering::SeqCst, Ordering::SeqCst) {
+                    Ok(_) => return false,
+                    Err(seen) => tat = seen,
+                }
+            }
+        });
     }
 }
 
@@ -337,6 +405,44 @@ mod tests {
         assert!(!rl.allow_at(client, 0), "drained");
         assert!(rl.allow_at(client, 1000), "one token refilled after 1s");
         assert!(!rl.allow_at(client, 1000), "but only one");
+    }
+
+    #[test]
+    fn the_limit_is_exact_across_shards() {
+        // One client's connections spread over 8 shards still share one bucket:
+        // exactly `capacity` requests get through, never more.
+        let rl = RateLimit::new(1000, Duration::from_secs(3600));
+        let client = ip("203.0.113.7");
+        let allowed = std::sync::atomic::AtomicU32::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| {
+                    for _ in 0..500 {
+                        if rl.allow_at(client, 5_000) {
+                            allowed.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                });
+            }
+        });
+        assert_eq!(allowed.load(Ordering::Relaxed), 1000);
+    }
+
+    #[test]
+    fn idle_buckets_are_swept_and_busy_ones_kept() {
+        let rl = RateLimit::new(1, Duration::from_secs(1));
+        let (idle, busy) = (ip("10.1.0.1"), ip("10.1.0.2"));
+        assert!(rl.allow_at(idle, 1_000));
+        assert!(rl.allow_at(busy, 1_000));
+        // Six minutes on: `busy` is back, then a sweep falls due.
+        let later = 1_000 + IDLE_EVICT_MS + 60_000;
+        assert!(rl.allow_at(busy, later - 1));
+        rl.next_sweep_ms.store(0, Ordering::Relaxed);
+        rl.sweep_if_due(later);
+        assert!(!rl.buckets.contains_key(&idle), "idle bucket swept");
+        assert!(rl.buckets.contains_key(&busy), "recently used bucket kept");
+        // The swept client starts afresh.
+        assert!(rl.allow_at(idle, later));
     }
 
     #[test]

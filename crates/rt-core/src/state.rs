@@ -446,6 +446,42 @@ where
         }
     }
 
+    /// Insert `value` under `key` unless an entry exists that `keep` says to
+    /// keep (e.g. one that has not expired). The check and the insert happen
+    /// under the key's stripe lock. Returns `None` when the existing entry was
+    /// kept, else `Some(replaced)` — whether an entry was replaced.
+    pub fn insert_unless(&self, key: K, value: V, keep: impl FnOnce(&V) -> bool) -> Option<bool> {
+        let mut stripe = lock(self.stripe(&key));
+        if stripe.get(&key).is_some_and(|e| keep(&e.value)) {
+            return None;
+        }
+        let entry = Arc::new(Entry { value, removed: AtomicBool::new(false) });
+        let old = stripe.insert(key, entry);
+        let replaced = old.is_some();
+        if let Some(old) = old {
+            old.mark_removed();
+        }
+        Some(replaced)
+    }
+
+    /// Remove `key` only if its current value satisfies `pred` (e.g. it has
+    /// expired) — so a value someone else just replaced is left alone.
+    /// Returns whether it removed.
+    pub fn remove_if<Q>(&self, key: &Q, pred: impl FnOnce(&V) -> bool) -> bool
+    where
+        K: std::borrow::Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        let mut stripe = lock(self.stripe(key));
+        if !stripe.get(key).is_some_and(|e| pred(&e.value)) {
+            return false;
+        }
+        if let Some(old) = stripe.remove(key) {
+            old.mark_removed();
+        }
+        true
+    }
+
     /// Remove `key`. Every shard stops seeing it once this returns. Returns
     /// whether it was present.
     pub fn remove<Q>(&self, key: &Q) -> bool
@@ -527,6 +563,89 @@ impl<K: 'static, V: 'static> fmt::Debug for SharedMap<K, V> {
         f.debug_struct("SharedMap")
             .field("stripes", &self.stripes.len())
             .finish_non_exhaustive()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Counter
+// ---------------------------------------------------------------------------
+
+static NEXT_COUNTER_SLOT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+thread_local! {
+    /// This thread's slot in every [`Counter`], assigned on first use.
+    static COUNTER_SLOT: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
+}
+
+fn counter_slot() -> usize {
+    COUNTER_SLOT
+        .try_with(|slot| {
+            if slot.get() == usize::MAX {
+                slot.set(NEXT_COUNTER_SLOT.fetch_add(1, Ordering::Relaxed));
+            }
+            slot.get()
+        })
+        .unwrap_or(0)
+}
+
+/// A counter many shards add to at once, summed only when read — hit/miss
+/// counts, request totals.
+///
+/// Each thread adds to its own padded slot (threads beyond the slot count
+/// share, still correctly — every add is atomic), so an increment never pulls
+/// a cache line another core is writing. [`sum`](Self::sum) adds the slots up.
+///
+/// ```
+/// use rt_core::state::Counter;
+///
+/// let hits = Counter::new();
+/// std::thread::scope(|s| {
+///     for _ in 0..4 {
+///         s.spawn(|| (0..1000).for_each(|_| hits.add(1)));
+///     }
+/// });
+/// assert_eq!(hits.sum(), 4000);
+/// ```
+pub struct Counter {
+    slots: Box<[Padded<AtomicU64>]>,
+}
+
+impl Counter {
+    /// A zeroed counter with a slot per core (rounded up to a power of two).
+    pub fn new() -> Self {
+        let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+        Self { slots: (0..cores.next_power_of_two()).map(|_| Padded(AtomicU64::new(0))).collect() }
+    }
+
+    /// Add `n`.
+    #[inline]
+    pub fn add(&self, n: u64) {
+        let i = counter_slot() & (self.slots.len() - 1);
+        self.slots[i].0.fetch_add(n, Ordering::Relaxed);
+    }
+
+    /// The total so far.
+    pub fn sum(&self) -> u64 {
+        self.slots.iter().map(|s| s.0.load(Ordering::Relaxed)).fold(0, u64::wrapping_add)
+    }
+
+    /// Reset to zero (not atomic with concurrent adds).
+    pub fn reset(&self) {
+        for slot in self.slots.iter() {
+            slot.0.store(0, Ordering::Relaxed);
+        }
+    }
+}
+
+impl Default for Counter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl fmt::Debug for Counter {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Counter").field("sum", &self.sum()).finish()
     }
 }
 
@@ -702,6 +821,18 @@ mod tests {
             }
         });
         assert_eq!(m.with(&7, |n| n.load(Ordering::Relaxed)), Some(8000));
+    }
+
+    #[test]
+    fn insert_unless_and_remove_if_are_conditional() {
+        let m: SharedMap<u32, u32> = SharedMap::new();
+        assert_eq!(m.insert_unless(1, 10, |_| true), Some(false), "absent: inserted");
+        assert_eq!(m.insert_unless(1, 11, |old| *old == 10), None, "kept the existing value");
+        assert_eq!(m.insert_unless(1, 12, |old| *old == 99), Some(true), "replaced a value not worth keeping");
+        assert_eq!(m.get_cloned(&1), Some(12));
+        assert!(!m.remove_if(&1, |v| *v == 10), "predicate false: left alone");
+        assert!(m.remove_if(&1, |v| *v == 12));
+        assert_eq!(m.get_cloned(&1), None);
     }
 
     #[test]

@@ -1,4 +1,4 @@
-//! In-memory cache implementation backed by a HashMap with TTL support.
+//! In-memory cache implementation with TTL support, shared across cores without a shared lock (KEP-0010).
 //!
 //! Use for testing and development. Not suitable for production:
 //! - Data is lost on restart
@@ -8,19 +8,17 @@
 //! For production, use `kernway-cache-redis` (requires Redis server).
 
 use kernway_cache_core::{
-    cache::{Cache, CacheEntry},
+    cache::Cache,
     error::CacheError,
     singleflight::{AsyncSingleFlight, SingleFlight},
     stats::CacheStats,
     ttl::Ttl,
 };
+use rt_core::state::{Counter, SharedMap};
 use std::{
-    collections::HashMap,
     hash::Hash,
-    sync::{
-        atomic::{AtomicU64, Ordering},
-        Mutex,
-    },
+    sync::atomic::{AtomicU64, AtomicUsize, Ordering},
+    time::Instant,
 };
 
 thread_local! {
@@ -54,32 +52,166 @@ fn jitter_rand() -> u64 {
 /// (cache penetration) cannot grow the negative set without limit.
 const NEGATIVE_CAPACITY: usize = 10_000;
 
-/// Trim a TTL-keyed store to `cap`: drop expired entries first, then evict the
-/// least-recently-used (oldest `last_access`) until within the cap. Shared by the
-/// value store and the negative store.
-fn evict_to_cap<K2, V2>(store: &mut HashMap<K2, CacheEntry<V2>>, cap: usize)
-where
-    K2: Eq + Hash + Clone,
-{
-    if store.len() <= cap {
-        return;
+/// One cached value. `last_access` (milliseconds since the store's epoch) is an
+/// atomic, so a hit records recency without replacing the entry — and only when
+/// the millisecond moved, so a hot key read by every core is written at most once
+/// a millisecond.
+struct Slot<V> {
+    value: V,
+    created_at: Instant,
+    ttl: Ttl,
+    last_access: AtomicU64,
+}
+
+impl<V> Slot<V> {
+    fn is_expired(&self) -> bool {
+        self.ttl.as_duration().is_some_and(|d| self.created_at.elapsed() >= d)
     }
-    store.retain(|_, entry| !entry.is_expired());
-    while store.len() > cap {
-        let Some(victim) = store
-            .iter()
-            .min_by_key(|(_, entry)| entry.last_access)
-            .map(|(key, _)| key.clone())
-        else {
-            break;
-        };
-        store.remove(&victim);
+
+    fn touch(&self, now_ms: u64) {
+        if self.last_access.load(Ordering::Relaxed) < now_ms {
+            self.last_access.store(now_ms, Ordering::Relaxed);
+        }
+    }
+}
+
+/// A TTL + LRU store over a [`SharedMap`] (KEP-0010): a hit takes no lock and
+/// writes no memory shared with other cores (beyond the entry's own recency stamp);
+/// puts and evictions lock one stripe.
+struct Store<K: 'static, V: 'static> {
+    map: SharedMap<K, Slot<V>>,
+    /// Live entries (expired ones included until swept) — kept alongside the map so
+    /// the capacity check does not lock every stripe.
+    len: AtomicUsize,
+    epoch: Instant,
+}
+
+enum Lookup<T> {
+    Hit(T),
+    Miss,
+}
+
+impl<K, V> Store<K, V>
+where
+    K: Eq + Hash + Clone + Send + Sync + 'static,
+    V: Send + Sync + 'static,
+{
+    fn new() -> Self {
+        Self { map: SharedMap::new(), len: AtomicUsize::new(0), epoch: Instant::now() }
+    }
+
+    fn now_ms(&self) -> u64 {
+        u64::try_from(self.epoch.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    fn slot(&self, value: V, ttl: Ttl) -> Slot<V> {
+        Slot { value, created_at: Instant::now(), ttl, last_access: AtomicU64::new(self.now_ms()) }
+    }
+
+    /// Read `key` through `read`, recording recency; an expired entry is removed and
+    /// reads as a miss.
+    fn get<T>(&self, key: &K, read: impl FnOnce(&V) -> T) -> Lookup<T> {
+        let now = self.now_ms();
+        let found = self.map.with(key, |slot| {
+            if slot.is_expired() {
+                None
+            } else {
+                slot.touch(now);
+                Some(read(&slot.value))
+            }
+        });
+        match found {
+            Some(Some(value)) => Lookup::Hit(value),
+            Some(None) => {
+                self.remove_if(key, Slot::is_expired);
+                Lookup::Miss
+            }
+            None => Lookup::Miss,
+        }
+    }
+
+    fn contains(&self, key: &K) -> bool {
+        matches!(self.get(key, |_| ()), Lookup::Hit(()))
+    }
+
+    fn put(&self, key: K, value: V, ttl: Ttl) {
+        if !self.map.insert(key, self.slot(value, ttl)) {
+            self.len.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Insert unless a live entry exists; returns whether it inserted.
+    fn put_if_absent(&self, key: K, value: V, ttl: Ttl) -> bool {
+        match self.map.insert_unless(key, self.slot(value, ttl), |old| !old.is_expired()) {
+            None => false,
+            Some(replaced) => {
+                if !replaced {
+                    self.len.fetch_add(1, Ordering::Relaxed);
+                }
+                true
+            }
+        }
+    }
+
+    fn remove(&self, key: &K) {
+        if self.map.remove(key) {
+            self.len.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+
+    fn remove_if(&self, key: &K, pred: impl FnOnce(&Slot<V>) -> bool) {
+        if self.map.remove_if(key, pred) {
+            self.len.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+
+    fn retain(&self, keep: impl FnMut(&K, &Slot<V>) -> bool) {
+        let removed = self.map.retain(keep);
+        self.len.fetch_sub(removed, Ordering::Relaxed);
+    }
+
+    fn purge_expired(&self) {
+        self.retain(|_, slot| !slot.is_expired());
+    }
+
+    fn clear(&self) {
+        self.retain(|_, _| false);
+    }
+
+    fn len(&self) -> usize {
+        self.len.load(Ordering::Relaxed)
+    }
+
+    /// Trim to `cap`: drop expired entries first, then the least-recently-used
+    /// (oldest `last_access`) until within the cap.
+    fn evict_to_cap(&self, cap: usize) {
+        if self.len() <= cap {
+            return;
+        }
+        self.purge_expired();
+        while self.len() > cap {
+            let mut victim: Option<(u64, K)> = None;
+            self.map.for_each(|key, slot| {
+                let at = slot.last_access.load(Ordering::Relaxed);
+                if victim.as_ref().is_none_or(|(oldest, _)| at < *oldest) {
+                    victim = Some((at, key.clone()));
+                }
+            });
+            let Some((_, key)) = victim else { break };
+            self.remove(&key);
+        }
     }
 }
 
 /// In-memory cache with TTL eviction.
 ///
-/// Thread-safe via `Mutex`. Expired entries are removed lazily on access.
+/// Shared by every core without a shared lock: entries live in a
+/// [`SharedMap`] and the hit/miss counters in per-core
+/// slots ([KEP-0010]), so a hit costs a hash lookup and a clone of the value, not a
+/// trip through a lock every other core is queued on. Expired entries are removed
+/// lazily on access; LRU recency is tracked to the millisecond.
+///
+/// [KEP-0010]: https://github.com/tacpham/kernway/blob/main/docs/kep/0010-shard-local-state.md
 ///
 /// # Example
 /// ```rust
@@ -90,13 +222,13 @@ where
 /// cache.put("key".to_string(), "value".to_string(), Ttl::seconds(60)).unwrap();
 /// assert_eq!(cache.get(&"key".to_string()).unwrap(), Some("value".to_string()));
 /// ```
-pub struct InMemoryCache<K, V> {
-    store: Mutex<HashMap<K, CacheEntry<V>>>,
+pub struct InMemoryCache<K: 'static, V: 'static> {
+    store: Store<K, V>,
     /// Max live entries; `None` = unbounded. Over the cap, `put` evicts (expired
-    /// first, then arbitrary) so the cache cannot grow without limit.
+    /// first, then least-recently-used) so the cache cannot grow without limit.
     capacity: Option<usize>,
-    hits: AtomicU64,
-    misses: AtomicU64,
+    hits: Counter,
+    misses: Counter,
     /// Per-key coalescing so a stampede of concurrent misses runs the loader once.
     flight: SingleFlight<K>,
     /// Async counterpart of `flight`, for [`AsyncCache::get_or_load`] with an
@@ -110,12 +242,12 @@ pub struct InMemoryCache<K, V> {
     /// lookup of a missing key (cache penetration) does not hit the source every
     /// time. Bounded by [`NEGATIVE_CAPACITY`]. Only consulted by
     /// [`get_or_load_optional`](Self::get_or_load_optional).
-    negatives: Mutex<HashMap<K, CacheEntry<()>>>,
+    negatives: Store<K, ()>,
 }
 
 impl<K, V> InMemoryCache<K, V>
 where
-    K: Eq + Hash + Send + Sync + 'static,
+    K: Eq + Hash + Clone + Send + Sync + 'static,
     V: Clone + Send + Sync + 'static,
 {
     /// Create a new empty, **unbounded** in-memory cache (grows until entries
@@ -123,31 +255,23 @@ where
     /// (e.g. cached images) so memory stays bounded.
     pub fn new() -> Self {
         Self {
-            store: Mutex::new(HashMap::new()),
+            store: Store::new(),
             capacity: None,
-            hits: AtomicU64::new(0),
-            misses: AtomicU64::new(0),
+            hits: Counter::new(),
+            misses: Counter::new(),
             flight: SingleFlight::new(),
             async_flight: AsyncSingleFlight::new(),
             jitter: 0.0,
-            negatives: Mutex::new(HashMap::new()),
+            negatives: Store::new(),
         }
     }
 
     /// A cache bounded to at most `max_entries` live entries. When full, `put`
-    /// drops expired entries first, then evicts arbitrary ones to stay within the
-    /// cap — so the memory footprint is bounded (`max_entries` × value size).
+    /// drops expired entries first, then evicts the least-recently-used ones to stay
+    /// within the cap — so the memory footprint is bounded (`max_entries` × value
+    /// size).
     pub fn with_capacity(max_entries: usize) -> Self {
-        Self {
-            store: Mutex::new(HashMap::new()),
-            capacity: Some(max_entries.max(1)),
-            hits: AtomicU64::new(0),
-            misses: AtomicU64::new(0),
-            flight: SingleFlight::new(),
-            async_flight: AsyncSingleFlight::new(),
-            jitter: 0.0,
-            negatives: Mutex::new(HashMap::new()),
-        }
+        Self { capacity: Some(max_entries.max(1)), ..Self::new() }
     }
 
     /// Spread entry expiry by ±`fraction` (clamped to `[0, 1]`) so a batch of keys
@@ -177,47 +301,18 @@ where
         }
     }
 
-    /// Remove all expired entries from the store.
-    fn purge_expired(store: &mut HashMap<K, CacheEntry<V>>) {
-        store.retain(|_, entry| !entry.is_expired());
-    }
-
-    /// Lock the store, recovering from mutex poisoning instead of panicking.
-    /// A cache holds no cross-call invariant that a thread panicking mid-op
-    /// could corrupt, so one bad thread must not disable the whole cache
-    /// (the previous `.lock().unwrap()` turned a single panic into a
-    /// cache-wide poison-panic chain).
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<K, CacheEntry<V>>> {
-        self.store
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-
     /// The read used by `get_or_load`'s single-flight: returns the fresh value
     /// (counting a hit) or `None`. Unlike [`get`](Cache::get), a miss is **not**
     /// counted here — the coalescing path peeks more than once per logical
     /// request, so counting every peek as a miss would inflate the miss rate.
     fn peek_hit(&self, key: &K) -> Option<V> {
-        let mut store = self.lock();
-        match store.get_mut(key) {
-            Some(entry) if !entry.is_expired() => {
-                entry.touch(); // recency for LRU
-                self.hits.fetch_add(1, Ordering::Relaxed);
-                Some(entry.value.clone())
+        match self.store.get(key, V::clone) {
+            Lookup::Hit(value) => {
+                self.hits.add(1);
+                Some(value)
             }
-            Some(_) => {
-                store.remove(key);
-                None
-            }
-            None => None,
+            Lookup::Miss => None,
         }
-    }
-
-    /// Lock the negative set, recovering from poisoning (same rationale as `lock`).
-    fn lock_negatives(&self) -> std::sync::MutexGuard<'_, HashMap<K, CacheEntry<()>>> {
-        self.negatives
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     /// Single-flight peek for [`get_or_load_optional`](Self::get_or_load_optional):
@@ -225,44 +320,24 @@ where
     /// `None` on a real miss. Positive store is checked first, so a present value
     /// always shadows a lingering negative.
     fn peek_optional(&self, key: &K) -> Option<Option<V>> {
-        {
-            let mut store = self.lock();
-            match store.get_mut(key) {
-                Some(entry) if !entry.is_expired() => {
-                    entry.touch();
-                    self.hits.fetch_add(1, Ordering::Relaxed);
-                    return Some(Some(entry.value.clone()));
-                }
-                Some(_) => {
-                    store.remove(key);
-                }
-                None => {}
-            }
+        if let Some(value) = self.peek_hit(key) {
+            return Some(Some(value));
         }
-        let mut neg = self.lock_negatives();
-        match neg.get(key) {
-            Some(entry) if !entry.is_expired() => {
-                self.hits.fetch_add(1, Ordering::Relaxed);
+        match self.negatives.get(key, |()| ()) {
+            Lookup::Hit(()) => {
+                self.hits.add(1);
                 Some(None)
             }
-            Some(_) => {
-                neg.remove(key);
-                None
-            }
-            None => None,
+            Lookup::Miss => None,
         }
     }
 
     /// Record that `key` is absent in the source, kept for `negative_ttl` and
     /// bounded by [`NEGATIVE_CAPACITY`].
-    fn put_negative(&self, key: K, negative_ttl: Ttl)
-    where
-        K: Clone,
-    {
+    fn put_negative(&self, key: K, negative_ttl: Ttl) {
         let ttl = self.jittered(negative_ttl);
-        let mut neg = self.lock_negatives();
-        neg.insert(key, CacheEntry::new((), ttl));
-        evict_to_cap(&mut neg, NEGATIVE_CAPACITY);
+        self.negatives.put(key, (), ttl);
+        self.negatives.evict_to_cap(NEGATIVE_CAPACITY);
     }
 
     /// Get-or-compute that also caches **absence** — the guard against cache
@@ -281,7 +356,6 @@ where
     ) -> Result<Option<V>, CacheError>
     where
         F: FnOnce() -> Result<Option<V>, CacheError>,
-        K: Clone,
     {
         self.flight.run(
             &key,
@@ -302,7 +376,7 @@ where
 
 impl<K, V> Default for InMemoryCache<K, V>
 where
-    K: Eq + Hash + Send + Sync + 'static,
+    K: Eq + Hash + Clone + Send + Sync + 'static,
     V: Clone + Send + Sync + 'static,
 {
     fn default() -> Self {
@@ -316,20 +390,13 @@ where
     V: Clone + Send + Sync + 'static,
 {
     fn get(&self, key: &K) -> Result<Option<V>, CacheError> {
-        let mut store = self.lock();
-        match store.get_mut(key) {
-            Some(entry) if !entry.is_expired() => {
-                entry.touch(); // recency for LRU
-                self.hits.fetch_add(1, Ordering::Relaxed);
-                Ok(Some(entry.value.clone()))
+        match self.store.get(key, V::clone) {
+            Lookup::Hit(value) => {
+                self.hits.add(1);
+                Ok(Some(value))
             }
-            Some(_) => {
-                store.remove(key);
-                self.misses.fetch_add(1, Ordering::Relaxed);
-                Ok(None)
-            }
-            None => {
-                self.misses.fetch_add(1, Ordering::Relaxed);
+            Lookup::Miss => {
+                self.misses.add(1);
                 Ok(None)
             }
         }
@@ -337,59 +404,37 @@ where
 
     fn put(&self, key: K, value: V, ttl: Ttl) -> Result<(), CacheError> {
         let ttl = self.jittered(ttl);
-        let mut store = self.lock();
-        store.insert(key, CacheEntry::new(value, ttl));
-        // Enforce the capacity bound: drop expired entries first, then evict
-        // arbitrary entries until within the cap — so memory cannot grow without
+        self.store.put(key, value, ttl);
+        // Enforce the capacity bound: drop expired entries first, then evict the
+        // least-recently-used until within the cap — so memory cannot grow without
         // limit (the [`with_capacity`] contract).
         if let Some(cap) = self.capacity {
-            evict_to_cap(&mut store, cap);
+            self.store.evict_to_cap(cap);
         }
         Ok(())
     }
 
     fn put_if_absent(&self, key: K, value: V, ttl: Ttl) -> Result<bool, CacheError> {
-        let mut store = self.lock();
-        if let Some(entry) = store.get(&key) {
-            if entry.is_expired() {
-                store.remove(&key);
-            }
-        }
-        match store.entry(key) {
-            std::collections::hash_map::Entry::Occupied(_) => Ok(false),
-            std::collections::hash_map::Entry::Vacant(slot) => {
-                slot.insert(CacheEntry::new(value, ttl));
-                Ok(true)
-            }
-        }
+        Ok(self.store.put_if_absent(key, value, ttl))
     }
 
     fn evict(&self, key: &K) -> Result<(), CacheError> {
-        self.lock().remove(key);
+        self.store.remove(key);
         Ok(())
     }
 
     fn clear(&self) -> Result<(), CacheError> {
-        self.lock().clear();
+        self.store.clear();
         Ok(())
     }
 
     fn contains(&self, key: &K) -> Result<bool, CacheError> {
-        let mut store = self.lock();
-        Ok(match store.get(key) {
-            Some(e) if !e.is_expired() => true,
-            Some(_) => {
-                store.remove(key);
-                false
-            }
-            None => false,
-        })
+        Ok(self.store.contains(key))
     }
 
     fn size(&self) -> Result<usize, CacheError> {
-        let mut store = self.lock();
-        Self::purge_expired(&mut store);
-        Ok(store.len())
+        self.store.purge_expired();
+        Ok(self.store.len())
     }
 
     /// Get-or-compute with **single-flight**: when several callers miss the same
@@ -414,11 +459,10 @@ where
     }
 
     fn stats(&self) -> CacheStats {
-        let store = self.lock();
         CacheStats {
-            hits: self.hits.load(Ordering::Relaxed),
-            misses: self.misses.load(Ordering::Relaxed),
-            entries: store.len(),
+            hits: self.hits.sum(),
+            misses: self.misses.sum(),
+            entries: self.store.len(),
         }
     }
 }

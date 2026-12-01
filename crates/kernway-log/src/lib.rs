@@ -278,10 +278,11 @@ fn current() -> Option<Arc<Context>> {
 /// this so a slow or stalled destination (a full stderr pipe, a slow log-mount, a wedged
 /// disk) can't stall logging.
 ///
-/// This matters because [`Logger::emit`] holds the sink `Mutex` across the write: a single
-/// blocking write would otherwise back up every other thread's log call — and since the
-/// server emits an **access log per request**, that stalls the whole request path. With
-/// this wrapper the lock is held only for the microseconds of a channel send.
+/// This matters because the server emits an **access log per request**: a single blocking
+/// write would otherwise back up every other thread's log call and stall the whole request
+/// path. A [`Logger`] given a `NonBlocking` sink also skips its sink lock entirely — each
+/// line is one send on the (thread-safe) channel, so no core waits on another to log
+/// (KEP-0010).
 ///
 /// ```no_run
 /// use kernway_log::{Logger, Filter, Format, Level, NonBlocking};
@@ -402,7 +403,15 @@ impl Write for RotatingFile {
 pub struct Logger {
     filter: Filter,
     format: Format,
-    sink: Mutex<Box<dyn Write + Send>>,
+    sink: Sink,
+}
+
+/// Where formatted lines go.
+enum Sink {
+    /// Any `Write`, serialised by a lock (one `write_all` per line under it).
+    Locked(Mutex<Box<dyn Write + Send>>),
+    /// A [`NonBlocking`] queue: each line is one send, no lock shared by cores.
+    Queue(mpsc::Sender<Vec<u8>>),
 }
 
 impl Logger {
@@ -412,14 +421,21 @@ impl Logger {
         Self {
             filter,
             format,
-            sink: Mutex::new(Box::new(std::io::stderr())),
+            sink: Sink::Locked(Mutex::new(Box::new(std::io::stderr()))),
         }
     }
 
-    /// Send the output somewhere other than stderr (a file, a buffer for tests).
+    /// Send the output somewhere other than stderr (a file, a buffer for tests). A
+    /// [`NonBlocking`] sink is used directly — lines go onto its queue without passing
+    /// through a lock; any other sink is written one whole line at a time under a lock.
     #[must_use]
-    pub fn with_sink(mut self, sink: impl Write + Send + 'static) -> Self {
-        self.sink = Mutex::new(Box::new(sink));
+    pub fn with_sink<W: Write + Send + 'static>(mut self, sink: W) -> Self {
+        let mut slot = Some(sink);
+        let any: &mut dyn std::any::Any = &mut slot;
+        self.sink = match any.downcast_mut::<Option<NonBlocking>>() {
+            Some(queue) => Sink::Queue(queue.take().expect("set above").tx),
+            None => Sink::Locked(Mutex::new(Box::new(slot.take().expect("set above")))),
+        };
         self
     }
 
@@ -433,9 +449,19 @@ impl Logger {
             Format::Pretty => format_pretty(now_millis(), level, target, args),
             Format::Json => format_json(now_millis(), level, target, args),
         };
-        // A poisoned sink lock should not take the process down over a log line.
-        if let Ok(mut sink) = self.sink.lock() {
-            let _ = writeln!(sink, "{line}");
+        // One buffer, one write: a line never interleaves with another core's.
+        let mut bytes = line.into_bytes();
+        bytes.push(b'\n');
+        match &self.sink {
+            Sink::Queue(tx) => {
+                let _ = tx.send(bytes);
+            }
+            // A poisoned sink lock should not take the process down over a log line.
+            Sink::Locked(sink) => {
+                if let Ok(mut sink) = sink.lock() {
+                    let _ = sink.write_all(&bytes);
+                }
+            }
         }
     }
 }
@@ -791,5 +817,47 @@ mod tests {
         );
 
         CURRENT.with(|c| *c.borrow_mut() = None); // do not leak into other tests
+    }
+
+    /// A shared in-memory sink for the non-blocking test.
+    #[derive(Clone, Default)]
+    struct Shared(Arc<Mutex<Vec<u8>>>);
+    impl Write for Shared {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_non_blocking_sink_gets_whole_lines_from_every_thread() {
+        let out = Shared::default();
+        let logger = Logger::new(Filter::new(Level::Info), Format::Pretty).with_sink(NonBlocking::new(out.clone()));
+        assert!(matches!(logger.sink, Sink::Queue(_)), "NonBlocking bypasses the sink lock");
+        std::thread::scope(|s| {
+            for t in 0..4 {
+                let logger = &logger;
+                s.spawn(move || {
+                    for i in 0..100 {
+                        logger.emit(Level::Info, "app", format_args!("thread {t} line {i}"));
+                    }
+                });
+            }
+        });
+        // The writer thread drains asynchronously.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let text = String::from_utf8(out.0.lock().unwrap().clone()).unwrap();
+            let lines: Vec<&str> = text.lines().collect();
+            if lines.len() == 400 {
+                assert!(lines.iter().all(|l| l.contains("thread ") && l.contains(" line ")), "a line was torn");
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "only {} of 400 lines arrived", lines.len());
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
     }
 }
