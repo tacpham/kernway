@@ -8,11 +8,11 @@
 //! when an account provider is set — check `active`/`expire`/`version`. Any failure
 //! is anonymous, and the session is evicted on the way out.
 
-use std::collections::HashMap;
-use std::sync::RwLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use kernway_core::layer::BoxFuture;
+use rt_core::state::{SharedMap, Snapshot};
 
 use crate::csrf::CsrfToken;
 use crate::token::{Claims, TokenCodec};
@@ -87,7 +87,7 @@ impl std::error::Error for StoreError {}
 ///
 /// Every method is **async** ([KEP-0004]/[KEP-0006]): a Redis or SQL backend awaits
 /// its network call without blocking a core, and the in-memory backend wraps its
-/// `RwLock` read in a ready future (~21 ns, measured — see `benches/session_store`).
+/// lock-free map read in a ready future (measured — see `benches/session_store`).
 /// The returned futures borrow `&self` and are awaited within `authenticate`'s own
 /// frame, so they need only be `Send`, not `'static`.
 ///
@@ -122,11 +122,36 @@ pub trait SessionStore: Send + Sync {
     fn len(&self) -> BoxFuture<'_, Result<usize, StoreError>>;
 }
 
-/// In-memory registry: a read-mostly `RwLock<HashMap>`. The per-request path is a
-/// read; login/logout are the rare writes.
+/// In-memory registry: a [`SharedMap`] (KEP-0010). The per-request lookup takes no
+/// lock and writes no shared memory; login/logout are the rare writes, and a logout is
+/// visible to every shard as soon as it returns. `last_seen` is an atomic on the entry,
+/// so advancing it does not replace the session.
 #[derive(Default)]
 pub struct MemorySessionStore {
-    inner: RwLock<HashMap<String, SessionRecord>>,
+    inner: SharedMap<String, Stored>,
+}
+
+/// One registered session; `last_seen` advances in place.
+struct Stored {
+    user: String,
+    created: u64,
+    last_seen: AtomicU64,
+    meta: String,
+}
+
+impl Stored {
+    fn new(record: SessionRecord) -> Self {
+        Self { user: record.user, created: record.created, last_seen: AtomicU64::new(record.last_seen), meta: record.meta }
+    }
+
+    fn record(&self) -> SessionRecord {
+        SessionRecord {
+            user: self.user.clone(),
+            created: self.created,
+            last_seen: self.last_seen.load(Ordering::Relaxed),
+            meta: self.meta.clone(),
+        }
+    }
 }
 
 impl MemorySessionStore {
@@ -139,17 +164,13 @@ impl MemorySessionStore {
     /// whole registry at a checkpoint.
     #[must_use]
     pub fn snapshot(&self) -> Vec<(String, SessionRecord)> {
-        self.inner
-            .read()
-            .unwrap()
-            .iter()
-            .map(|(sid, r)| (sid.clone(), r.clone()))
-            .collect()
+        let mut all = Vec::new();
+        self.inner.for_each(|sid, s| all.push((sid.clone(), s.record())));
+        all
     }
 }
 
-// A read/write on an uncontended in-process `RwLock` resolves immediately; each
-// method does its work synchronously and hands back a ready future, so the async
+// Each method does its work synchronously and hands back a ready future, so the async
 // trait costs the in-memory store only the box (measured ~21 ns — negligible next
 // to the auth path's HMAC verify; see `benches/session_store`). Args are copied to
 // owned values before the block so the future borrows only `&self`.
@@ -160,34 +181,32 @@ impl SessionStore for MemorySessionStore {
     fn insert(&self, sid: &str, record: SessionRecord) -> BoxFuture<'_, Result<(), StoreError>> {
         let sid = sid.to_string();
         Box::pin(async move {
-            self.inner.write().unwrap().insert(sid, record);
+            self.inner.insert(sid, Stored::new(record));
             Ok(())
         })
     }
     fn get(&self, sid: &str) -> BoxFuture<'_, Result<Option<SessionRecord>, StoreError>> {
         let sid = sid.to_string();
-        Box::pin(async move { Ok(self.inner.read().unwrap().get(&sid).cloned()) })
+        Box::pin(async move { Ok(self.inner.with(sid.as_str(), Stored::record)) })
     }
     fn touch(&self, sid: &str, at: u64) -> BoxFuture<'_, Result<(), StoreError>> {
         let sid = sid.to_string();
         Box::pin(async move {
-            if let Some(r) = self.inner.write().unwrap().get_mut(&sid) {
-                r.last_seen = at;
-            }
+            self.inner.with(sid.as_str(), |s| s.last_seen.fetch_max(at, Ordering::Relaxed));
             Ok(())
         })
     }
     fn remove(&self, sid: &str) -> BoxFuture<'_, Result<(), StoreError>> {
         let sid = sid.to_string();
         Box::pin(async move {
-            self.inner.write().unwrap().remove(&sid);
+            self.inner.remove(sid.as_str());
             Ok(())
         })
     }
     fn remove_user(&self, user: &str) -> BoxFuture<'_, Result<(), StoreError>> {
         let user = user.to_string();
         Box::pin(async move {
-            self.inner.write().unwrap().retain(|_, r| r.user != user);
+            self.inner.retain(|_, s| s.user != user);
             Ok(())
         })
     }
@@ -197,18 +216,17 @@ impl SessionStore for MemorySessionStore {
     ) -> BoxFuture<'_, Result<Vec<(String, SessionRecord)>, StoreError>> {
         let user = user.to_string();
         Box::pin(async move {
-            Ok(self
-                .inner
-                .read()
-                .unwrap()
-                .iter()
-                .filter(|(_, r)| r.user == user)
-                .map(|(sid, r)| (sid.clone(), r.clone()))
-                .collect())
+            let mut mine = Vec::new();
+            self.inner.for_each(|sid, s| {
+                if s.user == user {
+                    mine.push((sid.clone(), s.record()));
+                }
+            });
+            Ok(mine)
         })
     }
     fn len(&self) -> BoxFuture<'_, Result<usize, StoreError>> {
-        Box::pin(async move { Ok(self.inner.read().unwrap().len()) })
+        Box::pin(async move { Ok(self.inner.len()) })
     }
 }
 
@@ -288,7 +306,7 @@ impl From<StoreError> for LoginError {
 pub struct SessionManager {
     store: Box<dyn SessionStore>,
     codec: TokenCodec,
-    config: RwLock<SessionConfig>,
+    config: Snapshot<SessionConfig>,
     accounts: Option<Box<dyn AccountStatus>>,
 }
 
@@ -302,7 +320,7 @@ impl SessionManager {
         Self {
             store,
             codec: TokenCodec::new(key),
-            config: RwLock::new(config),
+            config: Snapshot::new(config),
             accounts: None,
         }
     }
@@ -316,7 +334,11 @@ impl SessionManager {
 
     /// Update the live config; the change applies to the next `authenticate`.
     pub fn reconfigure(&self, f: impl FnOnce(&mut SessionConfig)) {
-        f(&mut self.config.write().unwrap());
+        self.config.update(|current| {
+            let mut next = current.clone();
+            f(&mut next);
+            next
+        });
     }
 
     /// Log a user in: register a session and return a signed token to set as a
@@ -338,12 +360,8 @@ impl SessionManager {
         meta: impl Into<String>,
         at: u64,
     ) -> Result<String, LoginError> {
-        // Copy the config values out and drop the guard before any `.await` — a
-        // lock guard must never be held across a suspend point.
-        let (max_sessions, token_ttl) = {
-            let cfg = self.config.read().unwrap();
-            (cfg.max_sessions, cfg.token_ttl.as_secs())
-        };
+        // Copy the config values out before any `.await`.
+        let (max_sessions, token_ttl) = self.config.with(|cfg| (cfg.max_sessions, cfg.token_ttl.as_secs()));
         if let Some(max) = max_sessions {
             // A store error here is a real login failure (`?` → LoginError::Store).
             if self.store.len().await? >= max {
@@ -410,13 +428,8 @@ impl SessionManager {
         };
 
         // Copy the live timeouts out and drop the guard before any `.await`.
-        let (absolute_timeout, idle_timeout) = {
-            let cfg = self.config.read().unwrap();
-            (
-                cfg.absolute_timeout.as_secs(),
-                cfg.idle_timeout.map(|d| d.as_secs()),
-            )
-        };
+        let (absolute_timeout, idle_timeout) =
+            self.config.with(|cfg| (cfg.absolute_timeout.as_secs(), cfg.idle_timeout.map(|d| d.as_secs())));
         // Timeouts, enforced against the *current* config. The eviction remove is
         // best-effort — the decision is already "anonymous" regardless.
         if at > record.created.saturating_add(absolute_timeout) {
@@ -496,11 +509,12 @@ impl SessionManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
     use std::future::Future;
     use std::task::{Context, Poll, Waker};
 
     /// Drive a manager/store future to its result. Over `MemorySessionStore` every
-    /// future is immediately ready (an uncontended `RwLock` op), so a single poll
+    /// future is immediately ready (an in-memory map op), so a single poll
     /// with a noop waker completes it — no runtime needed in these unit tests.
     fn block<T>(fut: impl Future<Output = T>) -> T {
         let mut fut = Box::pin(fut);
