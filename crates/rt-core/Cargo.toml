@@ -23,6 +23,10 @@ criterion = { workspace = true }
 name    = "executor"
 harness = false
 
+[[bench]]
+name    = "state"
+harness = false
+
 [lints]
 workspace = true
 

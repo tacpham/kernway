@@ -196,7 +196,10 @@ mod tests {
                         running.fetch_add(1, Ordering::SeqCst);
                         let deadline = std::time::Instant::now() + Duration::from_secs(10);
                         while running.load(Ordering::SeqCst) < 4 {
-                            assert!(std::time::Instant::now() < deadline, "jobs appear to be serialised");
+                            assert!(
+                                std::time::Instant::now() < deadline,
+                                "jobs appear to be serialised"
+                            );
                             std::thread::sleep(Duration::from_millis(1));
                         }
                         i
@@ -204,7 +207,10 @@ mod tests {
                 })
                 .collect();
             for job in jobs {
-                assert!(job.await.is_some(), "a job failed (serialised: it timed out waiting for the others)");
+                assert!(
+                    job.await.is_some(),
+                    "a job failed (serialised: it timed out waiting for the others)"
+                );
             }
         })
         .unwrap();
