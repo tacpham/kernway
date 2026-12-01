@@ -48,6 +48,8 @@ pub mod pool;
 #[cfg(feature = "postgres")]
 pub mod protocol;
 #[cfg(feature = "postgres")]
+pub mod schema;
+#[cfg(feature = "postgres")]
 pub mod types;
 
 #[cfg(feature = "postgres")]

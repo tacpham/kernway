@@ -37,10 +37,34 @@ pub trait SchemaConn: SqlConn {
     /// Release the lock taken by [`acquire_schema_lock`](Self::acquire_schema_lock).
     fn release_schema_lock(&mut self) -> impl Future<Output = Result<(), OrmError>>;
 
-    /// The statements that apply `change`, in order.
-    fn render(change: &Change) -> Vec<String>
+    /// The statements that apply `change`, in order. `desired` and `actual` are the
+    /// whole schemas the change was diffed from, for engines that must rebuild a table
+    /// to alter it.
+    fn render(change: &Change, desired: &SchemaModel, actual: &SchemaModel) -> Vec<String>
     where
         Self: Sized;
+
+    /// The statements for a whole plan, in order. Defaults to [`render`](Self::render)
+    /// per change; an engine that applies several changes to one table at once (SQLite's
+    /// table rebuild) overrides it to group them.
+    fn render_all(changes: &[Change], desired: &SchemaModel, actual: &SchemaModel) -> Vec<String>
+    where
+        Self: Sized,
+    {
+        changes.iter().flat_map(|c| Self::render(c, desired, actual)).collect()
+    }
+
+    /// Session settings to run on the work connection *before* the apply transaction
+    /// begins, for a plan of `changes` (SQLite switches `foreign_keys` off for a table
+    /// rebuild — the pragma is a no-op inside a transaction). Default: none. The work
+    /// connection is the runner's own and is closed after the run.
+    fn before_transaction(changes: &[Change], desired: &SchemaModel, actual: &SchemaModel) -> Vec<String>
+    where
+        Self: Sized,
+    {
+        let _ = (changes, desired, actual);
+        Vec::new()
+    }
 
     /// Whether DDL runs inside a transaction (rolled back as a whole on failure).
     fn transactional_ddl() -> bool
@@ -214,12 +238,10 @@ impl SchemaSync {
         for change in diff(&desired.model, actual, &ignore) {
             match change.safety() {
                 Safety::Held(why) if !self.allow.iter().any(|k| *k == change.key()) => plan.held.push((change, why)),
-                _ => {
-                    plan.statements.extend(S::render(&change));
-                    plan.apply.push(change);
-                }
+                _ => plan.apply.push(change),
             }
         }
+        plan.statements = S::render_all(&plan.apply, &desired.model, actual);
         plan
     }
 
@@ -257,6 +279,9 @@ impl SchemaSync {
             return Ok(Report { applied: Vec::new(), held: plan.held });
         }
         let started = Instant::now();
+        for statement in <C::Sql as SchemaConn>::before_transaction(&plan.apply, &desired.model, &actual) {
+            work.execute(&statement, &[]).await?;
+        }
         let transactional = <C::Sql as SchemaConn>::transactional_ddl();
         if transactional {
             work.begin().await?;
