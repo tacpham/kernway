@@ -5,13 +5,13 @@
 
 | | |
 |---|---|
-| generated | 2026-11-30 13:16 UTC |
+| generated | 2026-12-01 01:06 UTC |
 | server | MongoDB 8.0.38 |
 | image | mongo:8.0 |
 | container | kernway-mongo |
-| driver commit | 07a2426 on feat/mongodb-mapreduce-socks5 |
+| driver commit | 323fc00 on docs/acceptance-after-codec |
 | rustc | rustc 1.100.0 (0ef1bc386 2026-11-09) |
-| command | `cargo test -p kernway-orm-mongodb  --lib --tests -- --test-threads=1 --nocapture  --skip unix_domain_socket; unix_domain_socket inside kernway-mongo; CI run 46411650686 (Linux / macOS / Windows)` |
+| command | `cargo test -p kernway-orm-mongodb  --lib --tests -- --test-threads=1 --nocapture  --skip unix_domain_socket; unix_domain_socket inside kernway-mongo; CI run 46513806457 (Linux / macOS / Windows)` |
 
 ## Verdict: implemented features **PASSED** · completeness **57/70** — NOT complete
 
@@ -303,47 +303,47 @@
 | `uo_srv` | PASS | yes |
 | `uo_tls` | PASS | yes |
 | `unix_domain_socket` | PASS | yes |
-| `ci::nats_ubuntu_latest` | PASS | no |
-| `ci::s3_windows_latest` | PASS | no |
-| `ci::rabbitmq_ubuntu_latest` | PASS | no |
-| `ci::oracle_live_ubuntu_latest` | PASS | no |
-| `ci::security_ubuntu_latest` | PASS | no |
-| `ci::nats_macos_latest` | PASS | no |
-| `ci::postgres_macos_latest` | PASS | no |
-| `ci::drivers_macos_latest` | PASS | no |
-| `ci::drivers_ubuntu_latest` | PASS | no |
-| `ci::s3_ubuntu_latest` | PASS | no |
-| `ci::mariadb_ubuntu_latest` | PASS | no |
-| `ci::kafka_windows_latest` | PASS | no |
-| `ci::kafka_macos_latest` | PASS | no |
-| `ci::redis_macos_latest` | PASS | no |
-| `ci::rabbitmq_windows_latest` | PASS | no |
 | `ci::rabbitmq_macos_latest` | PASS | no |
-| `ci::postgres_windows_latest` | PASS | no |
-| `ci::redis_ubuntu_latest` | PASS | no |
-| `ci::kafka_ubuntu_latest` | PASS | no |
-| `ci::mongodb_macos_latest` | PASS | yes |
-| `ci::mongodb_windows_latest` | PASS | yes |
-| `ci::redis_windows_latest` | PASS | no |
-| `ci::postgres_ubuntu_latest` | PASS | no |
-| `ci::valkey_ubuntu_latest` | PASS | no |
-| `ci::mongodb_ubuntu_latest` | PASS | yes |
-| `ci::nats_windows_latest` | PASS | no |
 | `ci::meilisearch_macos_latest` | PASS | no |
-| `ci::meilisearch_windows_latest` | PASS | no |
-| `ci::mssql_live_ubuntu_latest` | PASS | no |
-| `ci::drivers_windows_latest` | PASS | no |
-| `ci::ws_windows_latest` | PASS | no |
-| `ci::http_client_ubuntu_latest` | PASS | no |
-| `ci::ssh_macos_latest` | PASS | no |
-| `ci::ssh_windows_latest` | PASS | no |
-| `ci::s3_macos_latest` | PASS | no |
-| `ci::ws_ubuntu_latest` | PASS | no |
-| `ci::ws_macos_latest` | PASS | no |
-| `ci::security_macos_latest` | PASS | no |
-| `ci::ssh_ubuntu_latest` | PASS | no |
-| `ci::http_client_windows_latest` | PASS | no |
 | `ci::http_client_macos_latest` | PASS | no |
-| `ci::security_windows_latest` | PASS | no |
+| `ci::mssql_live_ubuntu_latest` | PASS | no |
+| `ci::security_macos_latest` | PASS | no |
+| `ci::rabbitmq_windows_latest` | PASS | no |
+| `ci::redis_windows_latest` | PASS | no |
+| `ci::drivers_windows_latest` | PASS | no |
+| `ci::mariadb_ubuntu_latest` | PASS | no |
+| `ci::s3_windows_latest` | PASS | no |
+| `ci::mongodb_windows_latest` | PASS | yes |
+| `ci::kafka_windows_latest` | PASS | no |
+| `ci::ws_macos_latest` | PASS | no |
+| `ci::redis_macos_latest` | PASS | no |
+| `ci::s3_ubuntu_latest` | PASS | no |
+| `ci::drivers_macos_latest` | PASS | no |
+| `ci::postgres_ubuntu_latest` | PASS | no |
+| `ci::mongodb_ubuntu_latest` | PASS | yes |
+| `ci::http_client_ubuntu_latest` | PASS | no |
+| `ci::ssh_ubuntu_latest` | PASS | no |
+| `ci::redis_ubuntu_latest` | PASS | no |
+| `ci::kafka_macos_latest` | PASS | no |
+| `ci::ws_windows_latest` | PASS | no |
+| `ci::nats_ubuntu_latest` | PASS | no |
+| `ci::postgres_macos_latest` | PASS | no |
+| `ci::kafka_ubuntu_latest` | PASS | no |
+| `ci::drivers_ubuntu_latest` | PASS | no |
+| `ci::ws_ubuntu_latest` | PASS | no |
+| `ci::ssh_windows_latest` | PASS | no |
+| `ci::postgres_windows_latest` | PASS | no |
+| `ci::mongodb_macos_latest` | PASS | yes |
 | `ci::meilisearch_ubuntu_latest` | PASS | no |
+| `ci::valkey_ubuntu_latest` | PASS | no |
+| `ci::http_client_windows_latest` | PASS | no |
+| `ci::nats_windows_latest` | PASS | no |
+| `ci::s3_macos_latest` | PASS | no |
+| `ci::security_windows_latest` | PASS | no |
+| `ci::security_ubuntu_latest` | PASS | no |
+| `ci::ssh_macos_latest` | PASS | no |
+| `ci::nats_macos_latest` | PASS | no |
+| `ci::meilisearch_windows_latest` | PASS | no |
+| `ci::oracle_live_ubuntu_latest` | PASS | no |
+| `ci::rabbitmq_ubuntu_latest` | PASS | no |
 

@@ -5,20 +5,20 @@
 
 | | |
 |---|---|
-| generated | 2026-11-30 04:21 UTC |
+| generated | 2026-11-30 23:46 UTC |
 | server | Kernway server (this commit) + v=7.4.12 |
 | image | redis:7.4-alpine |
 | container | kernway-security-redis |
-| driver commit | d375d30 on test/rfc7520-jose |
+| driver commit | 323fc00 on docs/acceptance-after-codec |
 | rustc | rustc 1.100.0 (0ef1bc386 2026-11-09) |
-| command | `cargo test -p kernway-server -p kernway-security -p kernway-http --all-features --lib --tests -- --test-threads=1 --nocapture --include-ignored ; CI run 46349344686 (Linux / macOS / Windows)` |
+| command | `cargo test -p kernway-server -p kernway-security -p kernway-http --all-features --lib --tests -- --test-threads=1 --nocapture --include-ignored ; CI run 46513806457 (Linux / macOS / Windows)` |
 
-## Verdict: implemented features **PASSED** · completeness **37/43** — NOT complete
+## Verdict: implemented features **PASSED** · completeness **41/49** — NOT complete
 
 - *Implemented features* passes only if every test ran and passed (no skips) in this run.
 - *Completeness* counts 🚧 gaps (listed below) against the full feature catalog.
-- Features verified: **37 / 43** (6 not implemented yet, 0 failing; 0 not applicable to Web security).
-- Tests run: 363 — 363 passed, 0 failed, 0 skipped (a skip is a failure here: the environment was incomplete), 0 ignored.
+- Features verified: **41 / 49** (8 not implemented yet, 0 failing; 1 not applicable to Web security).
+- Tests run: 375 — 375 passed, 0 failed, 0 skipped (a skip is a failure here: the environment was incomplete), 0 ignored.
 - A feature is ✅ only when every test listed as its evidence ran and passed in this run.
 
 ## Request smuggling
@@ -101,8 +101,15 @@
 | RFC 7797 unencoded payload (b64 false, crit) byte-identical; RFC 7638 JWK thumbprint | ✅ PASS | `the_rfc_7797_unencoded_payload_example`<br>`the_rfc_7638_thumbprint_example` |
 | Refusals: an algorithm not allowed, a wrong key, an RSA key as an HMAC secret, unknown or malformed crit, overlapping headers, strict base64url | ✅ PASS | `refusals`<br>`jose::tests::strict_base64url` |
 | ES512 (ECDSA P-521) | 🚧 GAP | ring has no P-521; refused as unsupported (RFC 7520 4.3 and the second signature of 4.8) |
-| JWE (RFC 7516): RFC 7520 §5 examples — RSA1_5, RSA-OAEP, PBES2, ECDH-ES, AES key wrap, AES-GCM key wrap, dir; A128CBC-HS256 / AES-GCM content encryption; compression | 🚧 GAP | not implemented (AES key wrap and AES-CBC are not in ring) |
-| Nested JWT (a JWS inside a JWE, RFC 7520 §6) | 🚧 GAP | needs JWE |
+| JWE (RFC 7516): the RFC 7520 §5 examples with PBES2, AES key wrap, AES-GCM key wrap and dir — A128CBC-HS256 / A128GCM content, AAD, protected-specific and content-only headers, several recipients — each serialization parsed back and decrypted; the reproducible ones encrypted again byte-identically | ✅ PASS | `rfc_7520_jwe_examples` |
+| JWE algorithms dir, A128KW / A192KW / A256KW, A128GCMKW / A256GCMKW, PBES2-HS256+A128KW / -HS384+A192KW / -HS512+A256KW; content A128CBC-HS256 / A192CBC-HS384 / A256CBC-HS512 (RFC 7518 Appendix B) and A128GCM / A256GCM; every pair round-trips in each serialization | ✅ PASS | `every_algorithm_round_trips`<br>`jose::jwe::tests::rfc_7518_appendix_b`<br>`several_recipients_share_one_content_key` |
+| JWE refusals: any altered key, header, IV, ciphertext, tag or AAD is one DecryptionFailed (the CBC MAC checked before the padding); algorithms not allowed; keys that do not fit; crit; unprotected zip; a PBES2 count above the bound; malformed serializations | ✅ PASS | `any_alteration_fails_the_same_way`<br>`only_allowed_algorithms_and_fitting_keys_are_used`<br>`headers_are_checked_before_decryption`<br>`serializations_are_validated`<br>`jose::jwe::tests::names_round_trip_and_unsupported_ones_are_refused` |
+| JWE compression (zip DEF): RFC 7520 5.9 decrypted, output inflation bounded | ✅ PASS | `rfc_7520_jwe_examples`<br>`compressed_content_inflates_within_bounds` |
+| JWE compression byte-identical to RFC 7520 5.9 | ➖ N/A | DEFLATE output is not canonical — the example was compressed by zlib, flate2 here is miniz_oxide (same length, other bytes); everything else in 5.9 matches and it decrypts |
+| JWE RSA1_5 / RSA-OAEP / RSA-OAEP-256 key encryption (RFC 7520 5.1, 5.2, first recipient of 5.13) | 🚧 GAP | ring does not decrypt RSA; refused as unsupported |
+| JWE ECDH-ES key agreement (RFC 7520 5.4, 5.5, second recipient of 5.13) | 🚧 GAP | ring agrees only with ephemeral keys, so a recipient's static key cannot be used; refused as unsupported |
+| JWE A192GCM / A192GCMKW | 🚧 GAP | ring has no 192-bit AES-GCM; refused as unsupported |
+| Nested JWT (a JWS inside a JWE, RFC 7520 §6) | 🚧 GAP | the example encrypts with RSA-OAEP (see above) |
 
 ## Authentication
 
@@ -206,6 +213,8 @@
 | `hash::tests::sha256_empty` | PASS | no |
 | `hash::tests::sha256_exactly_one_block_after_padding` | PASS | no |
 | `hash::tests::sha256_two_block` | PASS | no |
+| `jose::jwe::tests::names_round_trip_and_unsupported_ones_are_refused` | PASS | yes |
+| `jose::jwe::tests::rfc_7518_appendix_b` | PASS | yes |
 | `jose::tests::strict_base64url` | PASS | yes |
 | `jwt::tests::a_critical_extension_is_refused` | PASS | yes |
 | `jwt::tests::a_jwks_verifies_the_algorithms_it_is_told_to` | PASS | yes |
@@ -312,6 +321,14 @@
 | `the_rfc_7520_keys_parse` | PASS | yes |
 | `the_rfc_7638_thumbprint_example` | PASS | yes |
 | `the_rfc_7797_unencoded_payload_example` | PASS | yes |
+| `any_alteration_fails_the_same_way` | PASS | yes |
+| `compressed_content_inflates_within_bounds` | PASS | yes |
+| `every_algorithm_round_trips` | PASS | yes |
+| `headers_are_checked_before_decryption` | PASS | yes |
+| `only_allowed_algorithms_and_fitting_keys_are_used` | PASS | yes |
+| `rfc_7520_jwe_examples` | PASS | yes |
+| `serializations_are_validated` | PASS | yes |
+| `several_recipients_share_one_content_key` | PASS | yes |
 | `login_flow_in_memory` | PASS | no |
 | `redis::login_flow_redis` | PASS | yes |
 | `redis::logout_user_over_redis` | PASS | yes |
@@ -361,6 +378,7 @@
 | `app::tests::an_explicit_options_route_wins_over_the_automatic_answer` | PASS | no |
 | `app::tests::an_upload_over_the_ceiling_is_refused_with_413` | PASS | yes |
 | `app::tests::config_drives_the_address_and_registers_beans` | PASS | no |
+| `app::tests::metrics_counts_requests_and_serves_them` | PASS | no |
 | `app::tests::middleware_wraps_the_handler` | PASS | no |
 | `app::tests::on_panic_customises_the_panic_response` | PASS | no |
 | `app::tests::options_odd_paths_match_exactly_what_get_would` | PASS | no |
@@ -401,6 +419,7 @@
 | `cross_origin::tests::builder_options_change_the_values` | PASS | no |
 | `cross_origin::tests::handler_set_headers_are_neither_overridden_nor_duplicated` | PASS | yes |
 | `cross_origin::tests::path_filter_limits_where_headers_are_added` | PASS | no |
+| `metrics::tests::status_classes` | PASS | no |
 | `middleware::tests::logging_middleware_passes_through` | PASS | no |
 | `middleware::tests::request_id_middleware_adds_header` | PASS | no |
 | `multipart::tests::a_file_part_spools_and_persists` | PASS | no |
@@ -463,47 +482,47 @@
 | `request_smuggling_vectors_are_refused_and_nothing_behind_them_runs` | PASS | yes |
 | `security_headers_are_on_every_response` | PASS | yes |
 | `static_files_never_leave_their_root` | PASS | yes |
-| `ci::kafka_ubuntu_latest` | PASS | no |
-| `ci::rabbitmq_ubuntu_latest` | PASS | no |
-| `ci::meilisearch_macos_latest` | PASS | no |
-| `ci::drivers_ubuntu_latest` | PASS | no |
-| `ci::rabbitmq_windows_latest` | PASS | no |
-| `ci::mssql_live_ubuntu_latest` | PASS | no |
-| `ci::http_client_windows_latest` | PASS | no |
-| `ci::redis_macos_latest` | PASS | no |
-| `ci::kafka_windows_latest` | PASS | no |
-| `ci::redis_windows_latest` | PASS | no |
-| `ci::kafka_macos_latest` | PASS | no |
-| `ci::ssh_windows_latest` | PASS | no |
-| `ci::redis_ubuntu_latest` | PASS | no |
-| `ci::ws_windows_latest` | PASS | no |
-| `ci::drivers_windows_latest` | PASS | no |
-| `ci::mongodb_windows_latest` | PASS | no |
-| `ci::ssh_macos_latest` | PASS | no |
-| `ci::nats_windows_latest` | PASS | no |
-| `ci::security_windows_latest` | PASS | yes |
-| `ci::postgres_windows_latest` | PASS | no |
-| `ci::meilisearch_windows_latest` | PASS | no |
-| `ci::ws_ubuntu_latest` | PASS | no |
-| `ci::postgres_macos_latest` | PASS | no |
-| `ci::s3_macos_latest` | PASS | no |
-| `ci::meilisearch_ubuntu_latest` | PASS | no |
-| `ci::drivers_macos_latest` | PASS | no |
-| `ci::valkey_ubuntu_latest` | PASS | no |
-| `ci::mariadb_ubuntu_latest` | PASS | no |
-| `ci::http_client_ubuntu_latest` | PASS | no |
-| `ci::nats_macos_latest` | PASS | no |
-| `ci::http_client_macos_latest` | PASS | no |
-| `ci::mongodb_macos_latest` | PASS | no |
-| `ci::ssh_ubuntu_latest` | PASS | no |
-| `ci::security_macos_latest` | PASS | yes |
-| `ci::postgres_ubuntu_latest` | PASS | no |
-| `ci::nats_ubuntu_latest` | PASS | no |
-| `ci::s3_ubuntu_latest` | PASS | no |
-| `ci::security_ubuntu_latest` | PASS | yes |
-| `ci::ws_macos_latest` | PASS | no |
 | `ci::rabbitmq_macos_latest` | PASS | no |
-| `ci::oracle_live_ubuntu_latest` | PASS | no |
+| `ci::meilisearch_macos_latest` | PASS | no |
+| `ci::http_client_macos_latest` | PASS | no |
+| `ci::mssql_live_ubuntu_latest` | PASS | no |
+| `ci::security_macos_latest` | PASS | yes |
+| `ci::rabbitmq_windows_latest` | PASS | no |
+| `ci::redis_windows_latest` | PASS | no |
+| `ci::drivers_windows_latest` | PASS | no |
+| `ci::mariadb_ubuntu_latest` | PASS | no |
 | `ci::s3_windows_latest` | PASS | no |
+| `ci::mongodb_windows_latest` | PASS | no |
+| `ci::kafka_windows_latest` | PASS | no |
+| `ci::ws_macos_latest` | PASS | no |
+| `ci::redis_macos_latest` | PASS | no |
+| `ci::s3_ubuntu_latest` | PASS | no |
+| `ci::drivers_macos_latest` | PASS | no |
+| `ci::postgres_ubuntu_latest` | PASS | no |
 | `ci::mongodb_ubuntu_latest` | PASS | no |
+| `ci::http_client_ubuntu_latest` | PASS | no |
+| `ci::ssh_ubuntu_latest` | PASS | no |
+| `ci::redis_ubuntu_latest` | PASS | no |
+| `ci::kafka_macos_latest` | PASS | no |
+| `ci::ws_windows_latest` | PASS | no |
+| `ci::nats_ubuntu_latest` | PASS | no |
+| `ci::postgres_macos_latest` | PASS | no |
+| `ci::kafka_ubuntu_latest` | PASS | no |
+| `ci::drivers_ubuntu_latest` | PASS | no |
+| `ci::ws_ubuntu_latest` | PASS | no |
+| `ci::ssh_windows_latest` | PASS | no |
+| `ci::postgres_windows_latest` | PASS | no |
+| `ci::mongodb_macos_latest` | PASS | no |
+| `ci::meilisearch_ubuntu_latest` | PASS | no |
+| `ci::valkey_ubuntu_latest` | PASS | no |
+| `ci::http_client_windows_latest` | PASS | no |
+| `ci::nats_windows_latest` | PASS | no |
+| `ci::s3_macos_latest` | PASS | no |
+| `ci::security_windows_latest` | PASS | yes |
+| `ci::security_ubuntu_latest` | PASS | yes |
+| `ci::ssh_macos_latest` | PASS | no |
+| `ci::nats_macos_latest` | PASS | no |
+| `ci::meilisearch_windows_latest` | PASS | no |
+| `ci::oracle_live_ubuntu_latest` | PASS | no |
+| `ci::rabbitmq_ubuntu_latest` | PASS | no |
 

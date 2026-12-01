@@ -185,7 +185,7 @@ fn a_cached_lob_query_survives_the_server_describing_it_again() {
         .await
         .unwrap();
         let sql = "select b, c, t, id from kw_redescribe where id = :1";
-        let expect = vec![Value::Raw(vec![0, 0xFF, 1]), Value::Str("Việt ✓".into()), Value::Raw(vec![0x0A, 0x0B])];
+        let expect = [Value::Raw(vec![0, 0xFF, 1]), Value::Str("Việt ✓".into()), Value::Raw(vec![0x0A, 0x0B])];
         for round in 0..3 {
             let r = c.execute(sql, &[Bind::from(1i64)]).await.unwrap_or_else(|e| panic!("round {round}: {e}"));
             assert_eq!(r.rows.len(), 1, "round {round}");

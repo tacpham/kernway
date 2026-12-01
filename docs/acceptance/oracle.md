@@ -5,31 +5,31 @@
 
 | | |
 |---|---|
-| generated | 2026-11-29 08:52 UTC |
+| generated | 2026-12-01 01:37 UTC |
 | server | Oracle AI Database 26ai Free Release 23.26.4.0.0 - Develop, Learn, and Run for Free Version 23.26.4.0.0 |
 | image | gvenzl/oracle-free:23-slim |
 | container | kernway-oracle |
-| driver commit | 2b30a7c on test/sqllogictest |
+| driver commit | 323fc00 on docs/acceptance-after-codec |
 | rustc | rustc 1.100.0 (0ef1bc386 2026-11-09) |
-| command | `cargo test -p kernway-orm-oracle  --lib --tests -- --test-threads=1 --nocapture  ; CI run 46235422826 (Linux / macOS / Windows)` |
+| command | `cargo test -p kernway-orm-oracle  --lib --tests -- --test-threads=1 --nocapture  ; CI run 46513806457 (Linux / macOS / Windows)` |
 
-## Verdict: implemented features **PASSED** · completeness **51/52** — NOT complete
+## Verdict: implemented features **FAILED** · completeness **8/52** — NOT complete
 
 - *Implemented features* passes only if every test ran and passed (no skips) in this run.
 - *Completeness* counts 🚧 gaps (listed below) against the full feature catalog.
-- Features verified: **51 / 52** (1 not implemented yet, 0 failing; 3 not applicable to Oracle).
-- Tests run: 100 — 100 passed, 0 failed, 0 skipped (a skip is a failure here: the environment was incomplete), 0 ignored.
+- Features verified: **8 / 52** (1 not implemented yet, 43 failing; 3 not applicable to Oracle).
+- Tests run: 68 — 67 passed, 1 failed, 0 skipped (a skip is a failure here: the environment was incomplete), 0 ignored.
 - A feature is ✅ only when every test listed as its evidence ran and passed in this run.
 
 ## Connection & security
 
 | Feature | Status | Evidence / note |
 |---|---|---|
-| Login with user / password (O5LOGON, 11g and 12c verifiers) | ✅ PASS | `logs_in_with_user_and_password`<br>`auth_crypto::tests::verifier_11g_matches_the_reference_vectors`<br>`auth_crypto::tests::verifier_12c_matches_the_reference_vectors`<br>`auth_crypto::tests::cbc_padding_always_adds_a_block_on_exact_multiples` |
-| TCPS (TLS) with each certificate check, incl. listener TLS renegotiation | ✅ PASS | `tcps_connections_with_each_certificate_check` |
-| Mutual TLS: client certificate (ssl-cert / ssl-key, or one PEM wallet) presented to a server that requires it (SSL_CLIENT_AUTHENTICATION = TRUE); refused without it | ✅ PASS | `tcps_client_certificate_is_required_and_presented` |
+| Login with user / password (O5LOGON, 11g and 12c verifiers) | ❌ FAIL | `logs_in_with_user_and_password` **NOT RUN**<br>`auth_crypto::tests::verifier_11g_matches_the_reference_vectors`<br>`auth_crypto::tests::verifier_12c_matches_the_reference_vectors`<br>`auth_crypto::tests::cbc_padding_always_adds_a_block_on_exact_multiples` |
+| TCPS (TLS) with each certificate check, incl. listener TLS renegotiation | ❌ FAIL | `tcps_connections_with_each_certificate_check` **NOT RUN** |
+| Mutual TLS: client certificate (ssl-cert / ssl-key, or one PEM wallet) presented to a server that requires it (SSL_CLIENT_AUTHENTICATION = TRUE); refused without it | ❌ FAIL | `tcps_client_certificate_is_required_and_presented` **NOT RUN** |
 | Native network encryption (SQLNET.ENCRYPTION) | ➖ N/A | out of scope for a thin driver (python-oracledb thin does not do it either) — use TCPS / mutual TLS |
-| Proxy authentication (user[target] / ?proxy-user=): the server reports USER = target, PROXY_USER = the connecting user; refused without the grant | ✅ PASS | `proxy_authentication_connects_on_behalf_of_another_user` |
+| Proxy authentication (user[target] / ?proxy-user=): the server reports USER = target, PROXY_USER = the connecting user; refused without the grant | ❌ FAIL | `proxy_authentication_connects_on_behalf_of_another_user` **NOT RUN** |
 | Kerberos authentication | ➖ N/A | out of scope for a thin driver (python-oracledb thin does not do it either) — use password, proxy or certificate authentication |
 
 ## Protocol & encoding
@@ -37,74 +37,74 @@
 | Feature | Status | Evidence / note |
 |---|---|---|
 | NUMBER / DATE / TIMESTAMP / BINARY_DOUBLE encodings checked against the server's own bytes | ✅ PASS | `server_checks::number_encoding_matches_the_servers_own_bytes`<br>`server_checks::dates_timestamps_and_floats_compare_equal_on_the_server` |
-| Queries with binds; fetches in rounds | ✅ PASS | `select_with_binds_and_types`<br>`many_rows_are_fetched_in_rounds` |
+| Queries with binds; fetches in rounds | ❌ FAIL | `select_with_binds_and_types` **NOT RUN**<br>`many_rows_are_fetched_in_rounds` **NOT RUN** |
 | Request bytes match the reference driver's (golden EXECUTE messages) | ✅ PASS | `exec::tests::execute_of_a_query_matches_the_golden_bytes`<br>`exec::tests::execute_of_plsql_with_out_bind_matches_the_golden_bytes` |
 | TTC primitives: universal integers, byte strings, incomplete-response handling | ✅ PASS | `buf::tests::universal_integers_round_trip`<br>`buf::tests::byte_strings_short_long_and_null`<br>`buf::tests::running_out_of_bytes_is_incomplete_not_invalid` |
 | Statement classification and bind discovery (literals, comments, := skipped) | ✅ PASS | `stmt::tests::classifies_by_first_keyword`<br>`stmt::tests::finds_binds_and_skips_literals_comments_and_assignment` |
 | NUMBER / DATE / BINARY_DOUBLE codecs (reference tables, round trips) | ✅ PASS | `value::tests::numbers_encode_like_the_reference_table`<br>`value::tests::numbers_round_trip`<br>`value::tests::dates_and_doubles_round_trip` |
-| DML, commit / rollback, server errors mapped (unique violation names the constraint) | ✅ PASS | `dml_commit_rollback_and_errors`<br>`exec::tests::unique_violation_names_the_constraint` |
-| Statement cache: a repeated SQL / PL/SQL statement re-executes its parsed cursor (20 per session; no re-parse, no re-describe, defines kept) — server parse counter +24 vs +170 without it for 150 executions | ✅ PASS | `repeated_statements_reuse_their_parsed_cursor` |
-| Scrollable cursors: first / last / absolute / relative / next / prior over one open cursor (binds kept, CLOB columns defined), other statements in between; through the driver as shared rows | ✅ PASS | `scrollable_cursor_moves_anywhere_in_the_result`<br>`scrollable_cursor_through_the_driver_returns_shared_rows` |
+| DML, commit / rollback, server errors mapped (unique violation names the constraint) | ❌ FAIL | `dml_commit_rollback_and_errors` **NOT RUN**<br>`exec::tests::unique_violation_names_the_constraint` |
+| Statement cache: a repeated SQL / PL/SQL statement re-executes its parsed cursor (20 per session; no re-parse, no re-describe, defines kept) — server parse counter +24 vs +170 without it for 150 executions | ❌ FAIL | `repeated_statements_reuse_their_parsed_cursor` **NOT RUN** |
+| Scrollable cursors: first / last / absolute / relative / next / prior over one open cursor (binds kept, CLOB columns defined), other statements in between; through the driver as shared rows | ❌ FAIL | `scrollable_cursor_moves_anywhere_in_the_result` **NOT RUN**<br>`scrollable_cursor_through_the_driver_returns_shared_rows` **NOT RUN** |
 
 ## Types
 
 | Feature | Status | Evidence / note |
 |---|---|---|
-| NUMBER typed by precision/scale (Int / Decimal / Float), BINARY_FLOAT/DOUBLE | ✅ PASS | `every_column_type_is_typed_and_matches_the_servers_rendering`<br>`backend::tests::values_are_typed_by_their_column` |
-| VARCHAR2 / NVARCHAR2 / CHAR / RAW | ✅ PASS | `every_column_type_is_typed_and_matches_the_servers_rendering` |
-| DATE, TIMESTAMP(n), WITH TIME ZONE (offset), WITH LOCAL TIME ZONE — equal to TO_CHAR | ✅ PASS | `every_column_type_is_typed_and_matches_the_servers_rendering`<br>`value::tests::timestamp_tz_round_trips_with_offsets_and_day_rollover` |
-| INTERVAL YEAR TO MONTH / DAY TO SECOND — equal to TO_CHAR | ✅ PASS | `every_column_type_is_typed_and_matches_the_servers_rendering`<br>`value::tests::intervals_format_like_to_char` |
-| JSON (OSON decoded) — equal to JSON_SERIALIZE | ✅ PASS | `every_column_type_is_typed_and_matches_the_servers_rendering`<br>`oson::tests::escapes_json_strings`<br>`oson::tests::rejects_garbage` |
-| VECTOR — equal to VECTOR_SERIALIZE | ✅ PASS | `every_column_type_is_typed_and_matches_the_servers_rendering` |
-| BOOLEAN | ✅ PASS | `every_column_type_is_typed_and_matches_the_servers_rendering` |
-| ROWID / UROWID (physical and logical) accepted back by the server | ✅ PASS | `every_column_type_is_typed_and_matches_the_servers_rendering`<br>`logical_rowids_of_index_organized_tables_round_trip` |
-| CLOB / NCLOB / BLOB read and written, 0 B – 1 MB | ✅ PASS | `clob_and_blob_read_and_write` |
-| Nested CURSOR(...) columns: each fetched to the end as a result set (120 rows x their own cursors) | ✅ PASS | `nested_cursor_columns_come_back_as_result_sets` |
-| BFILE columns: the server file read through its locator (open / read / close), byte-exact vs the server's length; a missing file is the server's error | ✅ PASS | `bfile_columns_are_read_from_the_server_file` |
-| Object types (nested), VARRAY / nested tables (of scalars and objects, with NULLs), XMLType (inline and as a CLOB) in query results; LOB / date / BOOLEAN attributes; mapped onto nested structs | ✅ PASS | `objects_collections_and_xmltype_columns_decode` |
-| An object column next to LOB columns (the LOBs redefine every column): still read as an object, the row in step — e.g. SELECT * of an AQ queue table (USER_DATA BLOB, USER_PROP SYS.ANYDATA), also right after a failed statement | ✅ PASS | `objects_next_to_lob_columns_decode`<br>`advanced_queuing_raw_json_and_object_queues` |
-| TIMESTAMP WITH TIME ZONE in a named region: local time, offset at that instant (daylight saving) and IANA region name, computed by the server (region ids from V$TIMEZONE_NAMES); columns and PL/SQL results — beyond python-oracledb thin, which refuses them | ✅ PASS | `timestamps_in_named_regions_come_back_as_the_server_computes_them` |
+| NUMBER typed by precision/scale (Int / Decimal / Float), BINARY_FLOAT/DOUBLE | ❌ FAIL | `every_column_type_is_typed_and_matches_the_servers_rendering` **NOT RUN**<br>`backend::tests::values_are_typed_by_their_column` |
+| VARCHAR2 / NVARCHAR2 / CHAR / RAW | ❌ FAIL | `every_column_type_is_typed_and_matches_the_servers_rendering` **NOT RUN** |
+| DATE, TIMESTAMP(n), WITH TIME ZONE (offset), WITH LOCAL TIME ZONE — equal to TO_CHAR | ❌ FAIL | `every_column_type_is_typed_and_matches_the_servers_rendering` **NOT RUN**<br>`value::tests::timestamp_tz_round_trips_with_offsets_and_day_rollover` |
+| INTERVAL YEAR TO MONTH / DAY TO SECOND — equal to TO_CHAR | ❌ FAIL | `every_column_type_is_typed_and_matches_the_servers_rendering` **NOT RUN**<br>`value::tests::intervals_format_like_to_char` |
+| JSON (OSON decoded) — equal to JSON_SERIALIZE | ❌ FAIL | `every_column_type_is_typed_and_matches_the_servers_rendering` **NOT RUN**<br>`oson::tests::escapes_json_strings`<br>`oson::tests::rejects_garbage` |
+| VECTOR — equal to VECTOR_SERIALIZE | ❌ FAIL | `every_column_type_is_typed_and_matches_the_servers_rendering` **NOT RUN** |
+| BOOLEAN | ❌ FAIL | `every_column_type_is_typed_and_matches_the_servers_rendering` **NOT RUN** |
+| ROWID / UROWID (physical and logical) accepted back by the server | ❌ FAIL | `every_column_type_is_typed_and_matches_the_servers_rendering` **NOT RUN**<br>`logical_rowids_of_index_organized_tables_round_trip` **NOT RUN** |
+| CLOB / NCLOB / BLOB read and written, 0 B – 1 MB | ❌ FAIL | `clob_and_blob_read_and_write` **NOT RUN** |
+| Nested CURSOR(...) columns: each fetched to the end as a result set (120 rows x their own cursors) | ❌ FAIL | `nested_cursor_columns_come_back_as_result_sets` **NOT RUN** |
+| BFILE columns: the server file read through its locator (open / read / close), byte-exact vs the server's length; a missing file is the server's error | ❌ FAIL | `bfile_columns_are_read_from_the_server_file` **NOT RUN** |
+| Object types (nested), VARRAY / nested tables (of scalars and objects, with NULLs), XMLType (inline and as a CLOB) in query results; LOB / date / BOOLEAN attributes; mapped onto nested structs | ❌ FAIL | `objects_collections_and_xmltype_columns_decode` **NOT RUN** |
+| An object column next to LOB columns (the LOBs redefine every column): still read as an object, the row in step — e.g. SELECT * of an AQ queue table (USER_DATA BLOB, USER_PROP SYS.ANYDATA), also right after a failed statement | ❌ FAIL | `objects_next_to_lob_columns_decode` **NOT RUN**<br>`advanced_queuing_raw_json_and_object_queues` |
+| TIMESTAMP WITH TIME ZONE in a named region: local time, offset at that instant (daylight saving) and IANA region name, computed by the server (region ids from V$TIMEZONE_NAMES); columns and PL/SQL results — beyond python-oracledb thin, which refuses them | ❌ FAIL | `timestamps_in_named_regions_come_back_as_the_server_computes_them` **NOT RUN** |
 
 ## ORM (shared layer)
 
 | Feature | Status | Evidence / note |
 |---|---|---|
-| A transaction abandoned half-way (timeout) commits nothing and never hands an open transaction to the next caller | ✅ PASS | `oracle_conforms` |
+| A transaction abandoned half-way (timeout) commits nothing and never hands an open transaction to the next caller | ❌ FAIL | `oracle_conforms` **FAIL** |
 | Cancel / time out a running statement (TNS break and reset, a call timeout) so the server stops working on it | 🚧 GAP | not implemented; a dropped call leaves the statement running on the server (sqllogictest runs Oracle without a record timeout) |
-| Shared conformance suite (CRUD, values, batch, query builder, binary, unique violation, transactions, row locks, raw SQL, joins/aggregates, execute_many failure semantics, server cursors, cancelled transactions) | ✅ PASS | `oracle_conforms` |
-| SQLite's official sqllogictest suite, all 622 scripts as engine `oracle` through the shared runner (5 939 558 records): every result right — 1 478 803 pass, 33 344 are documented Oracle differences (exact NUMBER division; reads after a rejected statement); the other 4.4 million are statements of scripts barely annotated for Oracle that it rejects: the index/ and random/ tables are declared with the type TEXT (ORA-00902, then ORA-00942 for everything on them), AS before a table alias (ORA-03048), stacked unary operators such as `- + 43` (ORA-00936) — listed by ORA code in the report | ✅ PASS | `sqllogictest_suite` |
-| Raw results keep binary columns as their exact bytes (never a lossy UTF-8 copy), report each column's type and binary flag (Outcome::column_info), show bytes as 0x… text, and take the bytes read back as a parameter | ✅ PASS | `oracle_conforms` |
-| Select builder: INNER / LEFT JOIN, WHERE on any joined entity, GROUP BY, COUNT/COUNT DISTINCT/SUM/AVG/MIN/MAX, HAVING, ORDER BY, OFFSET/FETCH, counting groups, entity pairs from a join | ✅ PASS | `oracle_conforms` |
-| Results into any struct / tuple by column name (no entity needed), per-field conversion | ✅ PASS | `oracle_conforms` |
+| Shared conformance suite (CRUD, values, batch, query builder, binary, unique violation, transactions, row locks, raw SQL, joins/aggregates, execute_many failure semantics, server cursors, cancelled transactions) | ❌ FAIL | `oracle_conforms` **FAIL** |
+| SQLite's official sqllogictest suite, all 622 scripts as engine `oracle` through the shared runner (5 939 558 records): every result right — 1 478 803 pass, 33 344 are documented Oracle differences (exact NUMBER division; reads after a rejected statement); the other 4.4 million are statements of scripts barely annotated for Oracle that it rejects: the index/ and random/ tables are declared with the type TEXT (ORA-00902, then ORA-00942 for everything on them), AS before a table alias (ORA-03048), stacked unary operators such as `- + 43` (ORA-00936) — listed by ORA code in the report | ❌ FAIL | `sqllogictest_suite` **NOT RUN** |
+| Raw results keep binary columns as their exact bytes (never a lossy UTF-8 copy), report each column's type and binary flag (Outcome::column_info), show bytes as 0x… text, and take the bytes read back as a parameter | ❌ FAIL | `oracle_conforms` **FAIL** |
+| Select builder: INNER / LEFT JOIN, WHERE on any joined entity, GROUP BY, COUNT/COUNT DISTINCT/SUM/AVG/MIN/MAX, HAVING, ORDER BY, OFFSET/FETCH, counting groups, entity pairs from a join | ❌ FAIL | `oracle_conforms` **FAIL** |
+| Results into any struct / tuple by column name (no entity needed), per-field conversion | ❌ FAIL | `oracle_conforms` **FAIL** |
 
 ## Hand-written SQL
 
 | Feature | Status | Evidence / note |
 |---|---|---|
-| Streaming large results (150k rows); callback errors close the cursor | ✅ PASS | `large_results_stream_and_a_callback_error_stops_cleanly` |
-| Array DML (execute_many, 20k rows in one round trip; same outcome as row by row on a failure part-way) | ✅ PASS | `array_dml_runs_many_rows_in_one_call`<br>`oracle_conforms` |
-| Server-side cursor API: open / fetch batches (FETCH calls) / close, other statements in between, in a transaction | ✅ PASS | `oracle_conforms` |
+| Streaming large results (150k rows); callback errors close the cursor | ❌ FAIL | `large_results_stream_and_a_callback_error_stops_cleanly` **NOT RUN** |
+| Array DML (execute_many, 20k rows in one round trip; same outcome as row by row on a failure part-way) | ❌ FAIL | `array_dml_runs_many_rows_in_one_call` **NOT RUN**<br>`oracle_conforms` **FAIL** |
+| Server-side cursor API: open / fetch batches (FETCH calls) / close, other statements in between, in a transaction | ❌ FAIL | `oracle_conforms` **FAIL** |
 
 ## PL/SQL
 
 | Feature | Status | Evidence / note |
 |---|---|---|
-| Anonymous blocks, procedures and functions with IN / OUT / IN OUT binds | ✅ PASS | `plsql_blocks_procedures_and_functions` |
-| call(): OUT / IN OUT, REF CURSOR OUT, implicit results (DBMS_SQL.RETURN_RESULT), DBMS_OUTPUT (~700 KB) | ✅ PASS | `procedure_calls_return_out_values_cursors_implicit_results_and_output` |
-| REF CURSORs from procedures and functions | ✅ PASS | `ref_cursors_from_procedures_and_functions` |
-| call_function(), package members, named arguments (any order, skipping defaults) | ✅ PASS | `functions_named_arguments_and_every_out_kind` |
-| OUT of every scalar kind: NUMBER, BINARY_DOUBLE, VARCHAR2, RAW, BOOLEAN, DATE, TIMESTAMP, WITH TIME ZONE, INTERVAL YM / DS, cursor | ✅ PASS | `functions_named_arguments_and_every_out_kind`<br>`procedure_calls_return_out_values_cursors_implicit_results_and_output` |
-| Compilation errors reported with line / column / message (not left INVALID silently) | ✅ PASS | `compilation_errors_are_reported_with_their_lines` |
-| Scripts: SQL + PL/SQL units ended by '/', quotes / q'[…]' / comments respected | ✅ PASS | `scripts_run_sql_and_plsql_units_and_stop_at_the_first_error`<br>`backend::tests::scripts_split_on_semicolons_and_slash_lines` |
-| Procedure names / parameter names validated (never SQL) | ✅ PASS | `backend::tests::procedure_names_are_identifiers_only`<br>`procedure_calls_return_out_values_cursors_implicit_results_and_output` |
-| CLOB / BLOB of any size: OUT arguments and function results read through locators, IN values past 32 KB as temporary LOBs, IN OUT; UTF-16 CLOB data incl. surrogates; temporary LOBs freed (checked in v$temporary_lobs) | ✅ PASS | `out_clob_and_blob_of_any_size_come_back_whole`<br>`in_values_past_32k_travel_as_temporary_lobs`<br>`in_out_clob_and_blob`<br>`lobs_through_call_and_call_function_of_any_size` |
-| Object, collection, RECORD and associative-array (index-by) arguments: IN (pickled, incl. LOB attributes as freed temporary LOBs), OUT, IN OUT and function results — types taken from the procedure declaration (NAME_RESOLVE + ALL_ARGUMENTS) | ✅ PASS | `object_collection_and_record_arguments_through_call` |
+| Anonymous blocks, procedures and functions with IN / OUT / IN OUT binds | ❌ FAIL | `plsql_blocks_procedures_and_functions` **NOT RUN** |
+| call(): OUT / IN OUT, REF CURSOR OUT, implicit results (DBMS_SQL.RETURN_RESULT), DBMS_OUTPUT (~700 KB) | ❌ FAIL | `procedure_calls_return_out_values_cursors_implicit_results_and_output` **NOT RUN** |
+| REF CURSORs from procedures and functions | ❌ FAIL | `ref_cursors_from_procedures_and_functions` **NOT RUN** |
+| call_function(), package members, named arguments (any order, skipping defaults) | ❌ FAIL | `functions_named_arguments_and_every_out_kind` **NOT RUN** |
+| OUT of every scalar kind: NUMBER, BINARY_DOUBLE, VARCHAR2, RAW, BOOLEAN, DATE, TIMESTAMP, WITH TIME ZONE, INTERVAL YM / DS, cursor | ❌ FAIL | `functions_named_arguments_and_every_out_kind` **NOT RUN**<br>`procedure_calls_return_out_values_cursors_implicit_results_and_output` **NOT RUN** |
+| Compilation errors reported with line / column / message (not left INVALID silently) | ❌ FAIL | `compilation_errors_are_reported_with_their_lines` **NOT RUN** |
+| Scripts: SQL + PL/SQL units ended by '/', quotes / q'[…]' / comments respected | ❌ FAIL | `scripts_run_sql_and_plsql_units_and_stop_at_the_first_error` **NOT RUN**<br>`backend::tests::scripts_split_on_semicolons_and_slash_lines` |
+| Procedure names / parameter names validated (never SQL) | ❌ FAIL | `backend::tests::procedure_names_are_identifiers_only`<br>`procedure_calls_return_out_values_cursors_implicit_results_and_output` **NOT RUN** |
+| CLOB / BLOB of any size: OUT arguments and function results read through locators, IN values past 32 KB as temporary LOBs, IN OUT; UTF-16 CLOB data incl. surrogates; temporary LOBs freed (checked in v$temporary_lobs) | ❌ FAIL | `out_clob_and_blob_of_any_size_come_back_whole` **NOT RUN**<br>`in_values_past_32k_travel_as_temporary_lobs` **NOT RUN**<br>`in_out_clob_and_blob` **NOT RUN**<br>`lobs_through_call_and_call_function_of_any_size` **NOT RUN** |
+| Object, collection, RECORD and associative-array (index-by) arguments: IN (pickled, incl. LOB attributes as freed temporary LOBs), OUT, IN OUT and function results — types taken from the procedure declaration (NAME_RESOLVE + ALL_ARGUMENTS) | ❌ FAIL | `object_collection_and_record_arguments_through_call` **NOT RUN** |
 
 ## Other Oracle features
 
 | Feature | Status | Evidence / note |
 |---|---|---|
-| Two-phase commit (XA): begin / end / prepare / commit (two- and one-phase) / rollback, recovery from another session, suspend / resume, read-only branch | ✅ PASS | `two_phase_commit_prepare_commit_recover_and_rollback` |
+| Two-phase commit (XA): begin / end / prepare / commit (two- and one-phase) / rollback, recovery from another session, suspend / resume, read-only branch | ❌ FAIL | `two_phase_commit_prepare_commit_recover_and_rollback` **NOT RUN** |
 | Advanced Queuing: RAW / JSON / object-type queues; enqueue with correlation / priority / delay, dequeue by correlation, browse, wait with timeout, visibility with commit (one round trip each through DBMS_AQ) | ✅ PASS | `advanced_queuing_raw_json_and_object_queues` |
 | Continuous Query Notification, SODA | ➖ N/A | out of scope for a thin driver (python-oracledb thin does not do them either) — use triggers / Advanced Queuing, and SQL/JSON |
 
@@ -114,48 +114,22 @@
 |---|---|---|
 | Runs on Linux: whole live suite against Oracle Database Free, no test skipped (CI) | ✅ PASS | `ci::oracle_live_ubuntu_latest` |
 | Builds and passes its unit / protocol tests on macOS and Windows (CI; Oracle ships no server for those runners — the sockets are rt-net's, proven live there by the MySQL jobs) | ✅ PASS | `ci::drivers_macos_latest`<br>`ci::drivers_windows_latest` |
-| Fully async on kernway's reactor: DNS and certificate reads on the blocking pool, PBKDF2 login proof there too; no blocking call on a shard — enforced by a source scan | ✅ PASS | `no_blocking_call_runs_on_the_reactor` |
+| Fully async on kernway's reactor: DNS and certificate reads on the blocking pool, PBKDF2 login proof there too; no blocking call on a shard — enforced by a source scan | ❌ FAIL | `no_blocking_call_runs_on_the_reactor` **NOT RUN** |
 
-## sqllogictest summary
+## Tests that did not pass
 
-SQLite's official suite through the shared runner (`kernway_orm_sql::sqllogictest`); *skipped by the script* = the scripts' own `skipif` / `onlyif` for this engine.
+### `oracle_conforms` — FAIL
 
 ```
-sqllogictest/oracle/evidence: 12 files, 168 records run — 98 statements + 48 queries passed (0 errors read as empty, as the reference does), 20 failed (0 wrong results, 20 rejected by the engine), 2 known engine differences, 0 timed out, 24 skipped by the script
-sqllogictest/oracle/index/between: 13 files, 124618 records run — 0 statements + 0 queries passed (0 errors read as empty, as the reference does), 124618 failed (0 wrong results, 124618 rejected by the engine), 0 known engine differences, 0 timed out, 0 skipped by the script
-sqllogictest/oracle/index/commute: 52 files, 514321 records run — 0 statements + 0 queries passed (0 errors read as empty, as the reference does), 514321 failed (0 wrong results, 514321 rejected by the engine), 0 known engine differences, 0 timed out, 0 skipped by the script
-sqllogictest/oracle/index/delete: 14 files, 160942 records run — 0 statements + 0 queries passed (0 errors read as empty, as the reference does), 160942 failed (0 wrong results, 160942 rejected by the engine), 0 known engine differences, 0 timed out, 0 skipped by the script
-sqllogictest/oracle/index/in: 13 files, 132907 records run — 0 statements + 0 queries passed (0 errors read as empty, as the reference does), 132907 failed (0 wrong results, 132907 rejected by the engine), 0 known engine differences, 0 timed out, 0 skipped by the script
-sqllogictest/oracle/index/orderby: 31 files, 312955 records run — 0 statements + 0 queries passed (0 errors read as empty, as the reference does), 312955 failed (0 wrong results, 312955 rejected by the engine), 0 known engine differences, 0 timed out, 0 skipped by the script
-sqllogictest/oracle/index/orderby_nosort: 49 files, 495167 records run — 0 statements + 0 queries passed (0 errors read as empty, as the reference does), 495167 failed (0 wrong results, 495167 rejected by the engine), 0 known engine differences, 0 timed out, 0 skipped by the script
-sqllogictest/oracle/index/random: 26 files, 208168 records run — 0 statements + 0 queries passed (0 errors read as empty, as the reference does), 208168 failed (0 wrong results, 208168 rejected by the engine), 0 known engine differences, 0 timed out, 41375 skipped by the script
-sqllogictest/oracle/index/view: 16 files, 109229 records run — 14580 statements + 0 queries passed (0 errors read as empty, as the reference does), 94649 failed (0 wrong results, 94649 rejected by the engine), 0 known engine differences, 0 timed out, 14580 skipped by the script
-sqllogictest/oracle/random/aggregates: 130 files, 1292350 records run — 1560 statements + 425970 queries passed (0 errors read as empty, as the reference does), 857707 failed (0 wrong results, 857707 rejected by the engine), 7113 known engine differences, 0 timed out, 510203 skipped by the script
-sqllogictest/oracle/random/expr: 120 files, 1200366 records run — 1440 statements + 549483 queries passed (0 errors read as empty, as the reference does), 638386 failed (0 wrong results, 638386 rejected by the engine), 11057 known engine differences, 0 timed out, 683071 skipped by the script
-sqllogictest/oracle/random/groupby: 14 files, 133338 records run — 168 statements + 49440 queries passed (0 errors read as empty, as the reference does), 83439 failed (0 wrong results, 83439 rejected by the engine), 291 known engine differences, 0 timed out, 11403 skipped by the script
-sqllogictest/oracle/random/select: 127 files, 1244323 records run — 1524 statements + 426137 queries passed (0 errors read as empty, as the reference does), 801781 failed (0 wrong results, 801781 rejected by the engine), 14881 known engine differences, 0 timed out, 220197 skipped by the script
-sqllogictest/oracle/select: 5 files, 10706 records run — 1822 statements + 6533 queries passed (0 errors read as empty, as the reference does), 2351 failed (0 wrong results, 2351 rejected by the engine), 0 known engine differences, 0 timed out, 0 skipped by the script
-sqllogictest/oracle: TOTAL 622 files, 5939558 records run — 1478803 passed (0 errors read as empty), 4427411 failed (0 wrong results, 4427411 rejected by the engine), 33344 known engine differences, 0 timed out, 1480853 skipped by the script, 0 files could not run
-KNOWN DIFFERENCE (33342 records): Oracle `/` divides exactly (NUMBER), the scripts expect integer division
-KNOWN DIFFERENCE (2 records): reads after a column assigned twice in one UPDATE, which Oracle rejected
-REJECTED ORA-00942 (1906958 records), e.g. query error: ORA-00942: table or view "KW_SLT_4_1"."TAB0" does not exist
-REJECTED ORA-00936 (1423852 records), e.g. query error: ORA-00936: missing expression
-REJECTED ORA-03048 (1058892 records), e.g. query error: ORA-03048: SQL reserved word 'AS' is not syntactically valid following 'SELECT ALL * FROM tab0 '
-REJECTED ORA-00923 (23329 records), e.g. query error: ORA-00923: FROM keyword not found where expected
-REJECTED ORA-00902 (6580 records), e.g. query error: ORA-00902: invalid datatype
-REJECTED ORA-00907 (6318 records), e.g. query error: ORA-00907: missing right parenthesis
-REJECTED ORA-02000 (643 records), e.g. query error: ORA-02000: missing ON or USING keyword
-REJECTED ORA-00979 (479 records), e.g. query error: ORA-00979: "COR0"."COL0": must appear in the GROUP BY clause or be used in an aggregate function
-REJECTED ORA-00909 (245 records), e.g. query error: ORA-00909: invalid number of arguments
-REJECTED ORA-00932 (44 records), e.g. query error: ORA-00932: expression (NULL) is of data type NUMBER, which is incompatible with expected data type -
-REJECTED ORA-00937 (37 records), e.g. query error: ORA-00937: not a single-group group function
-REJECTED ORA-01476 (11 records), e.g. query error: ORA-01476: divisor is equal to zero
-REJECTED ORA-04071 (6 records), e.g. query error: ORA-04071: missing BEFORE, AFTER or INSTEAD OF keyword
-REJECTED ORA-24344 (6 records), e.g. query error: ORA-24344: TRIGGER T1R5 was created with compilation errors
-REJECTED ORA-04080 (5 records), e.g. query error: ORA-04080: trigger 'T1R1' does not exist
-REJECTED ORA-03049 (3 records), e.g. query error: ORA-03049: SQL keyword 'WHEN' is not syntactically valid following '...NOT + 23 * - CASE - - col2 '
-REJECTED accepted (the script expects an error) (2 records), e.g. succeeded
-REJECTED ORA-00957 (1 records), e.g. query error: ORA-00957: duplicate column name
+conformance: crud
+conformance: values
+conformance: batch
+conformance: query_builder
+conformance: binary_and_long_text
+
+thread 'oracle_conforms' (1727641) panicked at crates/kernway-orm-sql/src/conformance.rs:285:71:
+save 1000000 bytes: connection error: Oracle protocol error: unexpected TTC message type 0
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
 ```
 
 ## All tests in this run
@@ -186,80 +160,48 @@ REJECTED ORA-00957 (1 records), e.g. query error: ORA-00957: duplicate column na
 | `value::tests::numbers_round_trip` | PASS | yes |
 | `value::tests::timestamp_tz_round_trips_with_offsets_and_day_rollover` | PASS | yes |
 | `advanced_queuing_raw_json_and_object_queues` | PASS | yes |
-| `oracle_conforms` | PASS | yes |
-| `clob_and_blob_read_and_write` | PASS | yes |
-| `dml_commit_rollback_and_errors` | PASS | yes |
-| `logs_in_with_user_and_password` | PASS | yes |
-| `many_rows_are_fetched_in_rounds` | PASS | yes |
-| `plsql_blocks_procedures_and_functions` | PASS | yes |
-| `ref_cursors_from_procedures_and_functions` | PASS | yes |
-| `select_with_binds_and_types` | PASS | yes |
-| `tcps_client_certificate_is_required_and_presented` | PASS | yes |
-| `tcps_connections_with_each_certificate_check` | PASS | yes |
-| `no_blocking_call_runs_on_the_reactor` | PASS | yes |
-| `object_collection_and_record_arguments_through_call` | PASS | yes |
-| `objects_collections_and_xmltype_columns_decode` | PASS | yes |
-| `objects_next_to_lob_columns_decode` | PASS | yes |
-| `in_out_clob_and_blob` | PASS | yes |
-| `in_values_past_32k_travel_as_temporary_lobs` | PASS | yes |
-| `out_clob_and_blob_of_any_size_come_back_whole` | PASS | yes |
-| `scrollable_cursor_moves_anywhere_in_the_result` | PASS | yes |
-| `scrollable_cursor_through_the_driver_returns_shared_rows` | PASS | yes |
-| `array_dml_runs_many_rows_in_one_call` | PASS | yes |
-| `bfile_columns_are_read_from_the_server_file` | PASS | yes |
-| `compilation_errors_are_reported_with_their_lines` | PASS | yes |
-| `every_column_type_is_typed_and_matches_the_servers_rendering` | PASS | yes |
-| `functions_named_arguments_and_every_out_kind` | PASS | yes |
-| `large_results_stream_and_a_callback_error_stops_cleanly` | PASS | yes |
-| `lobs_through_call_and_call_function_of_any_size` | PASS | yes |
-| `logical_rowids_of_index_organized_tables_round_trip` | PASS | yes |
-| `nested_cursor_columns_come_back_as_result_sets` | PASS | yes |
-| `procedure_calls_return_out_values_cursors_implicit_results_and_output` | PASS | yes |
-| `proxy_authentication_connects_on_behalf_of_another_user` | PASS | yes |
-| `repeated_statements_reuse_their_parsed_cursor` | PASS | yes |
-| `scripts_run_sql_and_plsql_units_and_stop_at_the_first_error` | PASS | yes |
-| `timestamps_in_named_regions_come_back_as_the_server_computes_them` | PASS | yes |
-| `unsupported_types_are_refused_cleanly` | PASS | no |
-| `sqllogictest_suite` | PASS | yes |
-| `two_phase_commit_prepare_commit_recover_and_rollback` | PASS | yes |
-| `ci::postgres_ubuntu_latest` | PASS | no |
-| `ci::nats_macos_latest` | PASS | no |
-| `ci::drivers_macos_latest` | PASS | yes |
-| `ci::s3_windows_latest` | PASS | no |
-| `ci::drivers_ubuntu_latest` | PASS | no |
-| `ci::mssql_live_ubuntu_latest` | PASS | no |
-| `ci::mongodb_ubuntu_latest` | PASS | no |
-| `ci::rabbitmq_ubuntu_latest` | PASS | no |
-| `ci::kafka_ubuntu_latest` | PASS | no |
-| `ci::postgres_windows_latest` | PASS | no |
-| `ci::meilisearch_windows_latest` | PASS | no |
-| `ci::nats_windows_latest` | PASS | no |
-| `ci::mongodb_macos_latest` | PASS | no |
-| `ci::nats_ubuntu_latest` | PASS | no |
-| `ci::kafka_windows_latest` | PASS | no |
-| `ci::drivers_windows_latest` | PASS | yes |
-| `ci::ssh_ubuntu_latest` | PASS | no |
-| `ci::redis_ubuntu_latest` | PASS | no |
-| `ci::redis_macos_latest` | PASS | no |
-| `ci::rabbitmq_windows_latest` | PASS | no |
-| `ci::ssh_macos_latest` | PASS | no |
-| `ci::ssh_windows_latest` | PASS | no |
-| `ci::mariadb_ubuntu_latest` | PASS | no |
-| `ci::meilisearch_ubuntu_latest` | PASS | no |
-| `ci::oracle_live_ubuntu_latest` | PASS | yes |
+| `oracle_conforms` | FAIL | yes |
+| `ci::rabbitmq_macos_latest` | PASS | no |
 | `ci::meilisearch_macos_latest` | PASS | no |
 | `ci::http_client_macos_latest` | PASS | no |
-| `ci::valkey_ubuntu_latest` | PASS | no |
-| `ci::rabbitmq_macos_latest` | PASS | no |
-| `ci::mongodb_windows_latest` | PASS | no |
-| `ci::kafka_macos_latest` | PASS | no |
+| `ci::mssql_live_ubuntu_latest` | PASS | no |
 | `ci::security_macos_latest` | PASS | no |
-| `ci::postgres_macos_latest` | PASS | no |
-| `ci::s3_macos_latest` | PASS | no |
-| `ci::s3_ubuntu_latest` | PASS | no |
+| `ci::rabbitmq_windows_latest` | PASS | no |
 | `ci::redis_windows_latest` | PASS | no |
+| `ci::drivers_windows_latest` | PASS | yes |
+| `ci::mariadb_ubuntu_latest` | PASS | no |
+| `ci::s3_windows_latest` | PASS | no |
+| `ci::mongodb_windows_latest` | PASS | no |
+| `ci::kafka_windows_latest` | PASS | no |
+| `ci::ws_macos_latest` | PASS | no |
+| `ci::redis_macos_latest` | PASS | no |
+| `ci::s3_ubuntu_latest` | PASS | no |
+| `ci::drivers_macos_latest` | PASS | yes |
+| `ci::postgres_ubuntu_latest` | PASS | no |
+| `ci::mongodb_ubuntu_latest` | PASS | no |
 | `ci::http_client_ubuntu_latest` | PASS | no |
-| `ci::security_ubuntu_latest` | PASS | no |
+| `ci::ssh_ubuntu_latest` | PASS | no |
+| `ci::redis_ubuntu_latest` | PASS | no |
+| `ci::kafka_macos_latest` | PASS | no |
+| `ci::ws_windows_latest` | PASS | no |
+| `ci::nats_ubuntu_latest` | PASS | no |
+| `ci::postgres_macos_latest` | PASS | no |
+| `ci::kafka_ubuntu_latest` | PASS | no |
+| `ci::drivers_ubuntu_latest` | PASS | no |
+| `ci::ws_ubuntu_latest` | PASS | no |
+| `ci::ssh_windows_latest` | PASS | no |
+| `ci::postgres_windows_latest` | PASS | no |
+| `ci::mongodb_macos_latest` | PASS | no |
+| `ci::meilisearch_ubuntu_latest` | PASS | no |
+| `ci::valkey_ubuntu_latest` | PASS | no |
 | `ci::http_client_windows_latest` | PASS | no |
+| `ci::nats_windows_latest` | PASS | no |
+| `ci::s3_macos_latest` | PASS | no |
 | `ci::security_windows_latest` | PASS | no |
+| `ci::security_ubuntu_latest` | PASS | no |
+| `ci::ssh_macos_latest` | PASS | no |
+| `ci::nats_macos_latest` | PASS | no |
+| `ci::meilisearch_windows_latest` | PASS | no |
+| `ci::oracle_live_ubuntu_latest` | PASS | yes |
+| `ci::rabbitmq_ubuntu_latest` | PASS | no |
 

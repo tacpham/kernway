@@ -5,20 +5,20 @@
 
 | | |
 |---|---|
-| generated | 2026-11-29 07:56 UTC |
+| generated | 2026-12-01 00:27 UTC |
 | server | MySQL 8.0.46 |
 | image | mysql:8.0 |
 | container | kernway-mysql |
-| driver commit | 2b30a7c on test/sqllogictest |
+| driver commit | 323fc00 on docs/acceptance-after-codec |
 | rustc | rustc 1.100.0 (0ef1bc386 2026-11-09) |
-| command | `cargo test -p kernway-orm-mysql --features mysql --lib --tests -- --test-threads=1 --nocapture  --skip local_socket_ --skip mariadb_; local_socket_* inside kernway-mysql; CI run 46235422826 (Linux / macOS / Windows)` |
+| command | `cargo test -p kernway-orm-mysql --features mysql --lib --tests -- --test-threads=1 --nocapture  --skip local_socket_ --skip mariadb_; local_socket_* inside kernway-mysql; CI run 46513806457 (Linux / macOS / Windows)` |
 
 ## Verdict: implemented features **PASSED** · completeness **48/48** — complete
 
 - *Implemented features* passes only if every test ran and passed (no skips) in this run.
 - *Completeness* counts 🚧 gaps (listed below) against the full feature catalog.
 - Features verified: **48 / 48** (0 not implemented yet, 0 failing; 2 not applicable to MySQL).
-- Tests run: 103 — 103 passed, 0 failed, 0 skipped (a skip is a failure here: the environment was incomplete), 0 ignored.
+- Tests run: 106 — 106 passed, 0 failed, 0 skipped (a skip is a failure here: the environment was incomplete), 0 ignored.
 - A feature is ✅ only when every test listed as its evidence ran and passed in this run.
 
 ## Connection & security
@@ -129,13 +129,13 @@ sqllogictest/mysql/random/aggregates: 130 files, 1292350 records run — 1560 st
 sqllogictest/mysql/random/expr: 120 files, 1200366 records run — 1440 statements + 1198926 queries passed (0 errors read as empty, as the reference does), 0 failed (0 wrong results, 0 rejected by the engine), 0 known engine differences, 0 timed out, 683071 skipped by the script
 sqllogictest/mysql/random/groupby: 14 files, 133338 records run — 168 statements + 132281 queries passed (0 errors read as empty, as the reference does), 889 failed (0 wrong results, 889 rejected by the engine), 0 known engine differences, 0 timed out, 11403 skipped by the script
 sqllogictest/mysql/random/select: 127 files, 1237515 records run — 1524 statements + 1235991 queries passed (0 errors read as empty, as the reference does), 0 failed (0 wrong results, 0 rejected by the engine), 0 known engine differences, 0 timed out, 227005 skipped by the script
-sqllogictest/mysql/select: 5 files, 10706 records run — 1822 statements + 8511 queries passed (0 errors read as empty, as the reference does), 0 failed (0 wrong results, 0 rejected by the engine), 36 known engine differences, 337 timed out, 0 skipped by the script
-sqllogictest/mysql: TOTAL 622 files, 5932888 records run — 5931600 passed (0 errors read as empty), 889 failed (0 wrong results, 889 rejected by the engine), 62 known engine differences, 337 timed out, 1487756 skipped by the script, 0 files could not run
+sqllogictest/mysql/select: 5 files, 10706 records run — 1822 statements + 8508 queries passed (0 errors read as empty, as the reference does), 0 failed (0 wrong results, 0 rejected by the engine), 36 known engine differences, 340 timed out, 0 skipped by the script
+sqllogictest/mysql: TOTAL 622 files, 5932888 records run — 5931597 passed (0 errors read as empty), 889 failed (0 wrong results, 889 rejected by the engine), 62 known engine differences, 340 timed out, 1487756 skipped by the script, 0 files could not run
 KNOWN DIFFERENCE (1 records): DROP INDEX without ON <table> (MySQL needs the table)
 KNOWN DIFFERENCE (2 records): MySQL views are updatable (the script annotates the same for mssql)
 KNOWN DIFFERENCE (23 records): SQLite trigger syntax (no FOR EACH ROW, a BEGIN … END body); the scripts annotate mssql only
 KNOWN DIFFERENCE (36 records): a join of more than 61 tables (ER_TOO_MANY_TABLES 1116)
-REJECTED MySQL 1055 (889 records), e.g. query error: MySQL error 1055: Expression #1 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'kw_slt_6.cor0.col1' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+REJECTED MySQL 1055 (889 records), e.g. query error: MySQL error 1055: Expression #1 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'kw_slt_2.cor0.col0' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
 ```
 
 ## All tests in this run
@@ -205,44 +205,47 @@ REJECTED MySQL 1055 (889 records), e.g. query error: MySQL error 1055: Expressio
 | `local_socket_carries_a_caching_sha2_full_authentication` | PASS | yes |
 | `local_socket_connects_over_the_servers_local_channel` | PASS | yes |
 | `local_socket_refuses_an_ssl_mode_that_requires_tls` | PASS | yes |
-| `ci::postgres_ubuntu_latest` | PASS | no |
-| `ci::nats_macos_latest` | PASS | no |
-| `ci::drivers_macos_latest` | PASS | yes |
-| `ci::s3_windows_latest` | PASS | no |
-| `ci::drivers_ubuntu_latest` | PASS | yes |
-| `ci::mssql_live_ubuntu_latest` | PASS | no |
-| `ci::mongodb_ubuntu_latest` | PASS | no |
-| `ci::rabbitmq_ubuntu_latest` | PASS | no |
-| `ci::kafka_ubuntu_latest` | PASS | no |
-| `ci::postgres_windows_latest` | PASS | no |
-| `ci::meilisearch_windows_latest` | PASS | no |
-| `ci::nats_windows_latest` | PASS | no |
-| `ci::mongodb_macos_latest` | PASS | no |
-| `ci::nats_ubuntu_latest` | PASS | no |
-| `ci::kafka_windows_latest` | PASS | no |
-| `ci::drivers_windows_latest` | PASS | yes |
-| `ci::ssh_ubuntu_latest` | PASS | no |
-| `ci::redis_ubuntu_latest` | PASS | no |
-| `ci::redis_macos_latest` | PASS | no |
-| `ci::rabbitmq_windows_latest` | PASS | no |
-| `ci::ssh_macos_latest` | PASS | no |
-| `ci::ssh_windows_latest` | PASS | no |
-| `ci::mariadb_ubuntu_latest` | PASS | no |
-| `ci::meilisearch_ubuntu_latest` | PASS | no |
-| `ci::oracle_live_ubuntu_latest` | PASS | no |
+| `ci::rabbitmq_macos_latest` | PASS | no |
 | `ci::meilisearch_macos_latest` | PASS | no |
 | `ci::http_client_macos_latest` | PASS | no |
-| `ci::valkey_ubuntu_latest` | PASS | no |
-| `ci::rabbitmq_macos_latest` | PASS | no |
-| `ci::mongodb_windows_latest` | PASS | no |
-| `ci::kafka_macos_latest` | PASS | no |
+| `ci::mssql_live_ubuntu_latest` | PASS | no |
 | `ci::security_macos_latest` | PASS | no |
-| `ci::postgres_macos_latest` | PASS | no |
-| `ci::s3_macos_latest` | PASS | no |
-| `ci::s3_ubuntu_latest` | PASS | no |
+| `ci::rabbitmq_windows_latest` | PASS | no |
 | `ci::redis_windows_latest` | PASS | no |
+| `ci::drivers_windows_latest` | PASS | yes |
+| `ci::mariadb_ubuntu_latest` | PASS | no |
+| `ci::s3_windows_latest` | PASS | no |
+| `ci::mongodb_windows_latest` | PASS | no |
+| `ci::kafka_windows_latest` | PASS | no |
+| `ci::ws_macos_latest` | PASS | no |
+| `ci::redis_macos_latest` | PASS | no |
+| `ci::s3_ubuntu_latest` | PASS | no |
+| `ci::drivers_macos_latest` | PASS | yes |
+| `ci::postgres_ubuntu_latest` | PASS | no |
+| `ci::mongodb_ubuntu_latest` | PASS | no |
 | `ci::http_client_ubuntu_latest` | PASS | no |
-| `ci::security_ubuntu_latest` | PASS | no |
+| `ci::ssh_ubuntu_latest` | PASS | no |
+| `ci::redis_ubuntu_latest` | PASS | no |
+| `ci::kafka_macos_latest` | PASS | no |
+| `ci::ws_windows_latest` | PASS | no |
+| `ci::nats_ubuntu_latest` | PASS | no |
+| `ci::postgres_macos_latest` | PASS | no |
+| `ci::kafka_ubuntu_latest` | PASS | no |
+| `ci::drivers_ubuntu_latest` | PASS | yes |
+| `ci::ws_ubuntu_latest` | PASS | no |
+| `ci::ssh_windows_latest` | PASS | no |
+| `ci::postgres_windows_latest` | PASS | no |
+| `ci::mongodb_macos_latest` | PASS | no |
+| `ci::meilisearch_ubuntu_latest` | PASS | no |
+| `ci::valkey_ubuntu_latest` | PASS | no |
 | `ci::http_client_windows_latest` | PASS | no |
+| `ci::nats_windows_latest` | PASS | no |
+| `ci::s3_macos_latest` | PASS | no |
 | `ci::security_windows_latest` | PASS | no |
+| `ci::security_ubuntu_latest` | PASS | no |
+| `ci::ssh_macos_latest` | PASS | no |
+| `ci::nats_macos_latest` | PASS | no |
+| `ci::meilisearch_windows_latest` | PASS | no |
+| `ci::oracle_live_ubuntu_latest` | PASS | no |
+| `ci::rabbitmq_ubuntu_latest` | PASS | no |
 
