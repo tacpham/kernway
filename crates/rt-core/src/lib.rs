@@ -41,6 +41,7 @@ pub mod shutdown;
 pub mod sys;
 pub mod task;
 pub mod time;
+pub mod watchdog;
 
 pub use blocking::{spawn_blocking, Blocking};
 pub use executor::{spawn, try_handle, try_with_reactor, with_reactor, Executor, Handle};
@@ -50,3 +51,4 @@ pub use shutdown::{until_shutdown, Shutdown};
 pub use sys::{default_shard_count, on_interrupt, pin_current_thread_to_core};
 pub use task::TaskId;
 pub use time::{sleep, timeout, Elapsed};
+pub use watchdog::{watch_slow_polls, SlowPoll};

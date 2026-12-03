@@ -445,6 +445,47 @@ impl AppBuilder {
     }
 }
 
+/// A poll longer than this blocks every other connection on its shard long
+/// enough to show up in latency; it is logged.
+const SLOW_POLL: Duration = Duration::from_millis(10);
+
+/// Log a slow poll, at most once per [`SLOW_POLL_LOG_EVERY`], counting the rest:
+/// a handler that blocks on every request would otherwise flood the log.
+fn report_slow_poll(poll: &rt_core::SlowPoll) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Mutex;
+    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    static SUPPRESSED: AtomicU64 = AtomicU64::new(0);
+    let mut last = LAST.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    // A shard still stuck is always worth a line.
+    let due = !poll.finished || last.is_none_or(|t| t.elapsed() >= SLOW_POLL_LOG_EVERY);
+    if !due {
+        SUPPRESSED.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    *last = Some(std::time::Instant::now());
+    let more = SUPPRESSED.swap(0, Ordering::Relaxed);
+    let also = if more > 0 { format!(" ({more} more since the last report)") } else { String::new() };
+    if poll.finished {
+        kernway_log::warn!(
+            target: "kernway_server",
+            "a task held shard {} for {:?} without yielding{also}; blocking work (file I/O, CPU-heavy loops, a nested block_on) belongs in rt_core::spawn_blocking",
+            poll.thread,
+            poll.duration
+        );
+    } else {
+        kernway_log::warn!(
+            target: "kernway_server",
+            "shard {} has been inside one task for {:?} and is serving nothing else{also}",
+            poll.thread,
+            poll.duration
+        );
+    }
+}
+
+/// How often [`report_slow_poll`] logs at most.
+const SLOW_POLL_LOG_EVERY: Duration = Duration::from_secs(10);
+
 /// Install the process logger from config — `logging.level` is the default level,
 /// each `logging.level.<module>` an override, `logging.format` picks Pretty/JSON.
 /// The `KW_LOG` env var, if set, is the explicit top override (a quick full spec,
@@ -625,6 +666,9 @@ impl KernwayApp {
         if let Some(shards) = self.shards {
             config = config.shards(shards);
         }
+
+        // Before the shards start: only executors created after this are watched.
+        rt_core::watch_slow_polls(SLOW_POLL, report_slow_poll);
 
         println!("🚀  Kernway listening on http://{addr}");
         println!("     {} shard(s), press Ctrl+C to stop\n", config.shards);

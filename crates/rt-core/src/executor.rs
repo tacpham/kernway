@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 use crate::reactor::{Reactor, UNPARK_TOKEN};
 use crate::task::{waker_for, Shared, Task, TaskId, MAIN_TASK};
 use crate::time::Timers;
+use crate::watchdog::Beat;
 
 thread_local! {
     /// The executor driving this thread, if any — backs [`spawn`] and
@@ -80,6 +81,10 @@ struct Inner {
     io_tick: Cell<u32>,
     /// When the reactor was last polled, for the [`IO_POLL_INTERVAL`] budget.
     last_io_poll: Cell<Instant>,
+    /// Poll counter the slow-poll watchdog samples (odd while a poll runs).
+    beat: Arc<Beat>,
+    /// This executor's copy of the counter, so bumping it is a plain store.
+    epoch: Cell<u64>,
 }
 
 /// How long a busy run queue may go without the reactor being polled.
@@ -111,9 +116,25 @@ impl Inner {
         let Some(task) = self.tasks.borrow().get(id) else {
             return; // already finished; a late wake is a no-op
         };
+        self.beat();
         if task.poll() {
             self.tasks.borrow_mut().remove(id);
         }
+    }
+
+    /// Mark a poll starting, for the slow-poll watchdog: one plain store, no
+    /// clock read (see `watchdog`). The poll's end is implied by the next
+    /// poll's start, or by [`idle`](Self::idle).
+    #[inline]
+    fn beat(&self) {
+        let epoch = self.epoch.get().wrapping_add(1);
+        self.epoch.set(epoch);
+        self.beat.publish_running(epoch);
+    }
+
+    /// Mark the executor as not polling: about to sleep, or no longer driven.
+    fn idle(&self) {
+        self.beat.publish_idle(self.epoch.get());
     }
 
     /// Run every task woken so far. Returns how many were polled.
@@ -147,6 +168,7 @@ impl Inner {
             self.shared.set_parked(false);
             return Ok(());
         }
+        self.idle();
         // Sleep no longer than the nearest deadline, so timers fire on time
         // without a dedicated thread: the reactor's own timeout is the clock.
         let timeout = self
@@ -279,6 +301,8 @@ impl Executor {
                 shared: Arc::new(Shared::new(unparker)),
                 io_tick: Cell::new(0),
                 last_io_poll: Cell::new(Instant::now()),
+                beat: Beat::register(),
+                epoch: Cell::new(0),
             }),
         })
     }
@@ -379,6 +403,7 @@ impl Executor {
             // Consume any pending wake first: polling clears it, and a wake that
             // arrives during the poll must survive to the next iteration.
             self.inner.shared.take_main_woken();
+            self.inner.beat();
             if let Poll::Ready(output) = Pin::new(&mut future).poll(&mut cx) {
                 return Ok(output);
             }
@@ -400,7 +425,10 @@ struct EnterGuard;
 
 impl Drop for EnterGuard {
     fn drop(&mut self) {
-        CURRENT.with(|c| *c.borrow_mut() = None);
+        // No longer driven: the watchdog must not read the last poll as running.
+        if let Some(inner) = CURRENT.with(|c| c.borrow_mut().take()) {
+            inner.idle();
+        }
     }
 }
 
