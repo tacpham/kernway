@@ -41,9 +41,16 @@ impl AsyncTcpListener {
 
     /// Accept the next connection.
     pub async fn accept(&mut self) -> io::Result<(AsyncTcpStream, SocketAddr)> {
+        let (stream, addr) = self.accept_raw().await?;
+        Ok((AsyncTcpStream::from_mio(stream)?, addr))
+    }
+
+    /// Accept a connection without registering it with this thread's reactor,
+    /// so it can still be handed to another shard.
+    pub(crate) async fn accept_raw(&mut self) -> io::Result<(mio::net::TcpStream, SocketAddr)> {
         loop {
             match self.inner.accept() {
-                Ok((stream, addr)) => return Ok((AsyncTcpStream::from_mio(stream)?, addr)),
+                Ok(accepted) => return Ok(accepted),
                 Err(e) if would_block(&e) => Readiness::new(self.token, Direction::Read).await,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 // A connection that died between the readiness edge and the

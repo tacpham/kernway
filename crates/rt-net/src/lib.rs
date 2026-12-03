@@ -32,6 +32,7 @@
 pub mod activity;
 pub mod listener;
 pub mod mesh;
+mod placement;
 pub mod shard;
 pub mod stream;
 pub mod sys;

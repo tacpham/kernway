@@ -46,7 +46,7 @@ pub(crate) struct Tracker {
 }
 
 impl Tracker {
-    fn enter(self: &Arc<Self>) -> ActivityGuard {
+    pub(crate) fn enter(self: &Arc<Self>) -> ActivityGuard {
         self.active.fetch_add(1, Ordering::AcqRel);
         ActivityGuard {
             tracker: Arc::clone(self),

@@ -190,6 +190,30 @@ impl AsyncTcpStream {
         }
     }
 
+    /// Send up to `len` bytes of `file` from `offset` straight from the page
+    /// cache to this socket — no copy through user space — waiting until the
+    /// socket can take some. Returns the bytes sent (at least one, unless the
+    /// file ended); [`Unsupported`](io::ErrorKind::Unsupported) where the
+    /// platform has no `sendfile`, and then the caller sends from a buffer.
+    ///
+    /// Send only what [`rt_core::fs::Residency`] reported in memory: a cold
+    /// page would make the shard wait for the disk.
+    pub async fn send_file(&mut self, file: &std::fs::File, offset: u64, len: usize) -> io::Result<usize> {
+        #[cfg(unix)]
+        loop {
+            use std::os::fd::AsRawFd;
+            match rt_core::fs::send_file(self.inner.as_raw_fd(), file, offset, len) {
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => self.park(Direction::Write).await?,
+                other => return other,
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (file, offset, len);
+            Err(io::ErrorKind::Unsupported.into())
+        }
+    }
+
     /// Write the whole buffer, looping over short writes.
     pub async fn write_all(&mut self, mut buf: &[u8]) -> io::Result<()> {
         while !buf.is_empty() {

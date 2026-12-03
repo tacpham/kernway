@@ -20,6 +20,14 @@ pub(crate) trait Transport: Sized {
     async fn write_all(&mut self, buf: &[u8]) -> io::Result<()>;
     /// Write a head and a body together (one syscall where the transport can).
     async fn write_head_body(&mut self, head: &[u8], body: &[u8]) -> io::Result<()>;
+    /// Send up to `len` bytes of `file` from `offset` without copying them
+    /// through user space, if this transport can. `Ok(None)`: it cannot (TLS,
+    /// the in-memory test transport, a platform without `sendfile`) — send
+    /// from a buffer instead.
+    async fn send_file(&mut self, file: &std::fs::File, offset: u64, len: usize) -> io::Result<Option<usize>> {
+        let _ = (file, offset, len);
+        Ok(None)
+    }
     /// Signal end of stream to the peer; reading may continue.
     fn shutdown_write(&mut self);
     /// The client's address, if there is one.
@@ -40,6 +48,13 @@ impl Transport for AsyncTcpStream {
 
     async fn write_head_body(&mut self, head: &[u8], body: &[u8]) -> io::Result<()> {
         AsyncTcpStream::write_head_body(self, head, body).await
+    }
+
+    async fn send_file(&mut self, file: &std::fs::File, offset: u64, len: usize) -> io::Result<Option<usize>> {
+        match AsyncTcpStream::send_file(self, file, offset, len).await {
+            Err(e) if e.kind() == io::ErrorKind::Unsupported => Ok(None),
+            other => other.map(Some),
+        }
     }
 
     fn shutdown_write(&mut self) {
