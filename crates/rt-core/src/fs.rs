@@ -170,23 +170,68 @@ impl SplicePipe {
     }
 }
 
+/// What one [`splice_from_socket`] did.
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpliceStep {
+    /// This many bytes moved from the socket into the pipe.
+    Moved(usize),
+    /// The peer closed its side: no more bytes will come.
+    End,
+    /// The socket has bytes but the pipe takes no more: drain the pipe.
+    ///
+    /// A pipe holds a fixed number of *buffers* (one per page of its
+    /// capacity), and a splice from TCP puts each received segment's data in
+    /// a buffer of its own however small it is. So a pipe can be full long
+    /// before it holds its capacity in bytes — with many small segments, after
+    /// a few kilobytes. Waiting for the socket then would wait forever: its
+    /// data is already there, and no new readiness will come.
+    PipeFull,
+}
+
 /// Move up to `len` bytes from the non-blocking socket `socket` into `pipe`
-/// without copying them through user space. `Ok(0)`: the peer closed;
-/// [`WouldBlock`](io::ErrorKind::WouldBlock): nothing to read yet (or the
-/// pipe is full — callers never ask for more than it has room for).
+/// without copying them through user space.
+/// [`WouldBlock`](io::ErrorKind::WouldBlock): the socket has nothing to read
+/// yet — wait for it to become readable. A full pipe is
+/// [`SpliceStep::PipeFull`], not `WouldBlock`: telling the two apart is what
+/// keeps a reader from waiting on a socket that will not signal again.
 ///
 /// # Errors
 /// The splice's I/O error, or `WouldBlock`.
 #[cfg(target_os = "linux")]
-pub fn splice_from_socket(socket: std::os::fd::RawFd, pipe: &SplicePipe, len: usize) -> io::Result<usize> {
+pub fn splice_from_socket(socket: std::os::fd::RawFd, pipe: &SplicePipe, len: usize) -> io::Result<SpliceStep> {
     loop {
         // SAFETY: both fds are open; no offsets (a socket and a pipe have none).
         let n = unsafe {
             libc::splice(socket, std::ptr::null_mut(), pipe.write_fd(), std::ptr::null_mut(), len, libc::SPLICE_F_MOVE | libc::SPLICE_F_NONBLOCK)
         };
+        if n > 0 {
+            #[allow(clippy::cast_sign_loss)] // checked positive
+            return Ok(SpliceStep::Moved(n as usize));
+        }
+        if n == 0 {
+            return Ok(SpliceStep::End);
+        }
+        let err = io::Error::last_os_error();
+        match err.raw_os_error() {
+            Some(libc::EINTR) => continue,
+            // Either side may be the one that cannot go on: ask the socket.
+            Some(libc::EAGAIN) => return socket_has_bytes(socket).map(|_| SpliceStep::PipeFull),
+            _ => return Err(err),
+        }
+    }
+}
+
+/// `Ok` if `socket` has bytes to read (or has reached its end), `WouldBlock`
+/// if it has none yet. Reads nothing: a one-byte peek.
+#[cfg(target_os = "linux")]
+fn socket_has_bytes(socket: std::os::fd::RawFd) -> io::Result<()> {
+    let mut byte = 0u8;
+    loop {
+        // SAFETY: `socket` is open; one byte of stack is the buffer.
+        let n = unsafe { libc::recv(socket, std::ptr::addr_of_mut!(byte).cast(), 1, libc::MSG_PEEK | libc::MSG_DONTWAIT) };
         if n >= 0 {
-            #[allow(clippy::cast_sign_loss)] // checked non-negative
-            return Ok(n as usize);
+            return Ok(());
         }
         let err = io::Error::last_os_error();
         match err.raw_os_error() {
@@ -460,7 +505,7 @@ mod tests {
         let pipe = SplicePipe::new(1 << 20).unwrap();
         assert!(pipe.capacity() >= 4096);
         let err = splice_from_socket(rx.as_raw_fd(), &pipe, pipe.capacity()).unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock, "an empty socket: wait for it");
         let data: Vec<u8> = (0..50_000u32).map(|i| (i % 249) as u8).collect();
         tx.write_all(&data).unwrap();
         drop(tx);
@@ -469,11 +514,12 @@ mod tests {
         let mut moved = 0;
         loop {
             match splice_from_socket(rx.as_raw_fd(), &pipe, pipe.capacity().min(data.len() + 1 - moved)) {
-                Ok(0) => break,
-                Ok(n) => {
+                Ok(SpliceStep::End) => break,
+                Ok(SpliceStep::Moved(n)) => {
                     pipe.drain_to_file(&file, 10 + moved as u64, n).unwrap();
                     moved += n;
                 }
+                Ok(SpliceStep::PipeFull) => panic!("drained after every move: never full"),
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => std::thread::sleep(std::time::Duration::from_millis(5)),
                 Err(e) => panic!("{e}"),
             }
@@ -482,6 +528,59 @@ mod tests {
         let written = std::fs::read(&path).unwrap();
         assert_eq!(&written[10..], &data[..]);
         std::fs::remove_file(&path).ok();
+    }
+
+    /// The bug this guards against: a one-buffer pipe takes one TCP segment's
+    /// data, and the next splice fails with EAGAIN although the socket has
+    /// more. That must read as `PipeFull` (drain, then go on), never as
+    /// `WouldBlock` (wait for a readiness the socket will not send again).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_pipe_full_of_small_segments_is_told_apart_from_an_empty_socket() {
+        use std::io::Write as _;
+        use std::os::fd::AsRawFd;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut tx = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        tx.set_nodelay(true).unwrap();
+        let (rx, _) = listener.accept().unwrap();
+        rx.set_nonblocking(true).unwrap();
+        // The smallest pipe the kernel makes: one page, one buffer.
+        let pipe = SplicePipe::new(1).unwrap();
+        // One segment, spliced: the pipe's only buffer now holds it.
+        tx.write_all(b"0123456789").unwrap();
+        let mut first = Err(io::ErrorKind::WouldBlock.into());
+        for _ in 0..100 {
+            first = splice_from_socket(rx.as_raw_fd(), &pipe, pipe.capacity());
+            if !matches!(&first, Err(e) if e.kind() == io::ErrorKind::WouldBlock) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(first.unwrap(), SpliceStep::Moved(10));
+        // A second segment arrives after the first was taken, so TCP cannot
+        // merge them: the socket has bytes, the pipe has no free buffer.
+        tx.write_all(b"abcdefghij").unwrap();
+        let mut b = [0u8; 1];
+        for _ in 0..100 {
+            if rx.peek(&mut b).is_ok() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let second = splice_from_socket(rx.as_raw_fd(), &pipe, pipe.capacity());
+        assert!(matches!(second, Ok(SpliceStep::PipeFull)), "bytes in the socket, none taken: {second:?}");
+        // Drained, the pipe takes the rest.
+        let mut out = vec![0u8; 10];
+        let mut read = 0;
+        while read < 10 {
+            // SAFETY: the pipe's read end is open; `out` has room.
+            let n = unsafe { libc::read(pipe.read.as_raw_fd(), out[read..].as_mut_ptr().cast(), 10 - read) };
+            assert!(n > 0);
+            read += n as usize;
+        }
+        assert_eq!(&out, b"0123456789");
+        assert_eq!(splice_from_socket(rx.as_raw_fd(), &pipe, pipe.capacity()).unwrap(), SpliceStep::Moved(10));
+        drop(tx);
     }
 
     /// `send_file` moves file bytes into a socket, from an offset, and says

@@ -77,8 +77,8 @@ pub mod rate_limit;
 pub mod router;
 /// Web security — central, path-based access rules (Spring's `HttpSecurity`).
 pub mod security;
-/// `TestClient` — send requests to an app in process, through the real
-/// connection loop or straight to the router.
+// Documented by its own `//!` (a `///` here would make rustdoc resolve that
+// page's links from this module, where `TestClient` is not in scope).
 pub mod testing;
 /// Visitor tracking + ban middleware (`VisitorTracking`, `BanFilter`).
 pub mod tracking;

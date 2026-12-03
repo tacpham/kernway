@@ -183,32 +183,37 @@ fn a_slow_client_is_cut_off_at_the_idle_timeout() {
 /// Send `bytes` one at a time, `gap` apart, until the server answers or closes;
 /// returns what it answered and how long that took.
 fn trickle(port: u16, head: &[u8], bytes: &[u8], gap: Duration) -> (String, Duration) {
+    // The answer is read on a thread of its own, not by alternating timed
+    // reads with writes: on Windows a socket whose read timed out is in an
+    // undefined state (SO_RCVTIMEO), and the writes after it stop arriving.
     let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
-    s.set_nonblocking(false).unwrap();
+    let mut reader = s.try_clone().unwrap();
+    let answered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let seen = Arc::clone(&answered);
     let started = Instant::now();
-    s.write_all(head).unwrap();
-    let mut out = Vec::new();
-    let mut buf = [0u8; 4096];
-    for b in bytes {
-        s.set_read_timeout(Some(gap)).unwrap();
-        match s.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => {
-                out.extend_from_slice(&buf[..n]);
+    let read = std::thread::spawn(move || {
+        let mut out = Vec::new();
+        let mut buf = [0u8; 4096];
+        let mut first = None;
+        reader.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        while let Ok(n) = reader.read(&mut buf) {
+            if n == 0 {
                 break;
             }
-            Err(_) => {}
+            first.get_or_insert_with(|| started.elapsed());
+            out.extend_from_slice(&buf[..n]);
+            seen.store(true, Ordering::SeqCst);
         }
-        if s.write_all(std::slice::from_ref(b)).is_err() {
-            break;
-        }
-        if started.elapsed() > Duration::from_secs(8) {
+        (String::from_utf8_lossy(&out).into_owned(), first.unwrap_or_else(|| started.elapsed()))
+    });
+    s.write_all(head).unwrap();
+    for b in bytes {
+        std::thread::sleep(gap);
+        if answered.load(Ordering::SeqCst) || started.elapsed() > Duration::from_secs(8) || s.write_all(std::slice::from_ref(b)).is_err() {
             break;
         }
     }
-    s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-    let _ = s.read_to_end(&mut out);
-    (String::from_utf8_lossy(&out).into_owned(), started.elapsed())
+    read.join().unwrap()
 }
 
 #[test]

@@ -242,10 +242,10 @@ pub(crate) async fn splice_body<T: Transport>(
     conn: &ConnConfig,
     clock: &mut BodyClock,
 ) -> Result<Spliced, BodyFailure> {
-    use rt_core::fs::SplicePipe;
+    use rt_core::fs::{SplicePipe, SpliceStep};
     use std::sync::Arc;
 
-    let (Ok(a), Ok(b)) = (SplicePipe::new(PIPE_BYTES), SplicePipe::new(PIPE_BYTES)) else {
+    let Some((a, b)) = pipes::take() else {
         return Ok(Spliced::Unsupported(file));
     };
     let file = Arc::new(file);
@@ -257,6 +257,9 @@ pub(crate) async fn splice_body<T: Transport>(
     let mut drain_at = offset;
     let mut first = true;
     loop {
+        // The pipe has bytes but takes no more (see `SpliceStep::PipeFull`):
+        // drain it now rather than wait for room that only draining makes.
+        let mut pipe_full = false;
         if left > 0 && filled < cap {
             let pipe = filling.as_ref().expect("a pipe is always filling");
             let want = (cap - filled).min(left);
@@ -267,18 +270,19 @@ pub(crate) async fn splice_body<T: Transport>(
                     let file = Arc::try_unwrap(file).map_err(|_| spool_failed(&io::Error::other("file still shared")))?;
                     return Ok(Spliced::Unsupported(file));
                 }
-                Ok(Ok(Some(n))) if n > 0 => {
+                Ok(Ok(Some(SpliceStep::Moved(n)))) => {
                     if !clock.record(n) {
                         return Err(super::h1::too_slow());
                     }
                     filled += n;
                     left -= n;
                 }
+                Ok(Ok(Some(SpliceStep::PipeFull))) if filled > 0 => pipe_full = true,
                 Ok(Ok(_) | Err(_)) => return Err(BodyFailure::Gone),
             }
             first = false;
         }
-        if filled == cap || (left == 0 && filled > 0) {
+        if filled == cap || pipe_full || (left == 0 && filled > 0) {
             if let Some(job) = pending.take() {
                 let (pipe, result) = job.await.ok_or_else(|| spool_failed(&io::Error::other("blocking pool unavailable")))?;
                 result.map_err(|e| spool_failed(&e))?;
@@ -293,19 +297,116 @@ pub(crate) async fn splice_body<T: Transport>(
             drain_at += filled as u64;
             filled = 0;
             filling = spare.take();
+            // A fast client keeps the socket readable, so this loop could run
+            // through a whole multi-megabyte body without ever waiting: let
+            // the shard's other connections run between pipes.
+            YieldNow(false).await;
         }
         if left == 0 && filled == 0 {
             break;
         }
     }
     if let Some(job) = pending.take() {
-        let (_, result) = job.await.ok_or_else(|| spool_failed(&io::Error::other("blocking pool unavailable")))?;
+        let (pipe, result) = job.await.ok_or_else(|| spool_failed(&io::Error::other("blocking pool unavailable")))?;
         result.map_err(|e| spool_failed(&e))?;
+        spare = Some(pipe);
+    }
+    // Both drained: empty, so the next upload on this shard can use them.
+    if let (Some(a), Some(b)) = (filling, spare) {
+        pipes::give_back(a, b);
     }
     Ok(Spliced::Done)
+}
+
+/// Splice pipes, kept per shard and reused.
+///
+/// A pipe's buffers count against a per-user limit
+/// (`/proc/sys/fs/pipe-user-pages-soft`, 64 MiB by default) for any process
+/// without `CAP_SYS_RESOURCE` — an ordinary user, and root in a default
+/// container. Past it the kernel hands out pipes of two pages whatever was
+/// asked, and a body spliced through 8 KiB at a time crawls: measured, 64
+/// uploads on two shards left some connections seconds per request. So a
+/// pipe pair smaller than [`MIN_PIPE_BYTES`] is not used (the body is read
+/// into buffers instead, which is fair at any load), and pairs are reused
+/// rather than made and dropped per upload — which also saves six syscalls
+/// an upload.
+#[cfg(target_os = "linux")]
+mod pipes {
+    use rt_core::fs::SplicePipe;
+    use std::cell::RefCell;
+
+    /// Smaller than this, splicing loses to reading into buffers (measured:
+    /// 64 KiB pipes 8.3 GB/s, buffers 8.7, 256 KiB pipes 12.6).
+    pub(super) const MIN_PIPE_BYTES: usize = 256 * 1024;
+    /// Pairs a shard keeps between uploads.
+    const KEEP: usize = 8;
+
+    thread_local! {
+        static FREE: RefCell<Vec<(SplicePipe, SplicePipe)>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// A pair of empty pipes of at least [`MIN_PIPE_BYTES`], or `None`.
+    pub(super) fn take() -> Option<(SplicePipe, SplicePipe)> {
+        if let Some(pair) = FREE.with(|free| free.borrow_mut().pop()) {
+            return Some(pair);
+        }
+        let a = SplicePipe::new(super::PIPE_BYTES).ok()?;
+        let b = SplicePipe::new(super::PIPE_BYTES).ok()?;
+        (a.capacity().min(b.capacity()) >= MIN_PIPE_BYTES).then_some((a, b))
+    }
+
+    /// Return a pair, both empty, for the next upload.
+    pub(super) fn give_back(a: SplicePipe, b: SplicePipe) {
+        FREE.with(|free| {
+            let mut free = free.borrow_mut();
+            if free.len() < KEEP {
+                free.push((a, b));
+            }
+        });
+    }
+
+    #[cfg(test)]
+    pub(super) fn kept() -> usize {
+        FREE.with(|free| free.borrow().len())
+    }
+}
+
+/// Gives the shard to its other tasks once, then resumes.
+#[cfg(target_os = "linux")]
+struct YieldNow(bool);
+
+#[cfg(target_os = "linux")]
+impl std::future::Future for YieldNow {
+    type Output = ();
+    fn poll(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<()> {
+        if self.0 {
+            return std::task::Poll::Ready(());
+        }
+        self.0 = true;
+        cx.waker().wake_by_ref();
+        std::task::Poll::Pending
+    }
 }
 
 /// Bytes one splice pipe holds: the most an unprivileged process may ask
 /// for by default (`/proc/sys/fs/pipe-max-size`).
 #[cfg(target_os = "linux")]
 const PIPE_BYTES: usize = 1024 * 1024;
+
+#[cfg(all(test, target_os = "linux"))]
+mod pipe_tests {
+    use super::pipes;
+
+    #[test]
+    fn a_pair_is_big_enough_and_reused_not_remade() {
+        let (a, b) = pipes::take().expect("this test runs under the pipe limit");
+        assert!(a.capacity() >= pipes::MIN_PIPE_BYTES && b.capacity() >= pipes::MIN_PIPE_BYTES);
+        let fds = (a.write_fd(), b.write_fd());
+        let before = pipes::kept();
+        pipes::give_back(a, b);
+        assert_eq!(pipes::kept(), before + 1);
+        let (a, b) = pipes::take().unwrap();
+        assert_eq!((a.write_fd(), b.write_fd()), fds, "the same pipes come back");
+        assert_eq!(pipes::kept(), before);
+    }
+}

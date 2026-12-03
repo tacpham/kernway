@@ -194,7 +194,7 @@ impl AsyncTcpStream {
     /// them through user space, waiting until some arrive. `Ok(0)`: the peer
     /// closed. Never ask for more than the pipe has room for.
     #[cfg(target_os = "linux")]
-    pub async fn splice_into(&mut self, pipe: &rt_core::fs::SplicePipe, len: usize) -> io::Result<usize> {
+    pub async fn splice_into(&mut self, pipe: &rt_core::fs::SplicePipe, len: usize) -> io::Result<rt_core::fs::SpliceStep> {
         use std::os::fd::AsRawFd;
         loop {
             match rt_core::fs::splice_from_socket(self.inner.as_raw_fd(), pipe, len) {

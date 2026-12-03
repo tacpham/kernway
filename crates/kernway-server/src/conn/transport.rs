@@ -32,7 +32,7 @@ pub(crate) trait Transport: Sized {
     /// user space, if this transport can (plain TCP on Linux). `Ok(None)`:
     /// it cannot — read into a buffer instead.
     #[cfg(target_os = "linux")]
-    async fn splice_into(&mut self, pipe: &rt_core::fs::SplicePipe, len: usize) -> io::Result<Option<usize>> {
+    async fn splice_into(&mut self, pipe: &rt_core::fs::SplicePipe, len: usize) -> io::Result<Option<rt_core::fs::SpliceStep>> {
         let _ = (pipe, len);
         Ok(None)
     }
@@ -66,7 +66,7 @@ impl Transport for AsyncTcpStream {
     }
 
     #[cfg(target_os = "linux")]
-    async fn splice_into(&mut self, pipe: &rt_core::fs::SplicePipe, len: usize) -> io::Result<Option<usize>> {
+    async fn splice_into(&mut self, pipe: &rt_core::fs::SplicePipe, len: usize) -> io::Result<Option<rt_core::fs::SpliceStep>> {
         AsyncTcpStream::splice_into(self, pipe, len).await.map(Some)
     }
 

@@ -31,7 +31,12 @@ fn main() -> std::io::Result<()> {
 
     println!("kernway listening on :{port}  (file {file_mib} MiB)");
 
-    KernwayApp::builder()
+    let mut builder = KernwayApp::builder();
+    if let Ok(path) = std::env::var("KW_ACCESS_LOG") {
+        // Diagnostics: KW_ACCESS_LOG=/path logs every request (status, bytes, µs).
+        builder = builder.access_log(kernway_server::AccessLog::file(path)?);
+    }
+    builder
         .bind(&format!("0.0.0.0:{port}"))
         // Small threshold so an upload streams to disk — the realistic large-body path.
         .max_inmemory_body(64 * 1024)
