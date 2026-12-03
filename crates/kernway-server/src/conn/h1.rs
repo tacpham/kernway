@@ -27,7 +27,6 @@ use kernway_core::layer::BoxFuture;
 use crate::app::*;
 use crate::conn::*;
 use crate::dispatch::*;
-use crate::static_serve::*;
 
 /// Serve requests on `stream` until the connection closes.
 ///
@@ -200,35 +199,14 @@ pub(crate) async fn serve_connection(
             && served < keep_alive.max_requests
             && !shutdown.is_triggered();
 
-        // Captured before the match: a `None` from `try_static` moves `request`
-        // into `handle`, so the method must be read first.
-        let is_head = request.method.eq_ignore_ascii_case("HEAD");
-
-        // A static-file hit is served from the blocking pool so the read never
-        // stalls this shard; a miss (no root configured, an unsupported method, a
-        // route claims the path, or no such file) falls through to the router.
-        let mut response = match try_static(static_files.as_deref(), &router, &request).await {
-            Some(file_response) => file_response,
-            None => match limits.request_timeout {
-                None => handle(request, &router, &context, &middlewares).await,
-                // Dropping the handler future at the deadline is safe for the
-                // framework's own clients: a pooled connection caught mid-call
-                // is discarded, not returned to the pool.
-                Some(limit) => match rt_core::timeout(limit, handle(request, &router, &context, &middlewares)).await {
-                    Ok(response) => response,
-                    Err(_) => {
-                        kernway_log::warn!(
-                            target: "kernway_server",
-                            "a handler ran past the request timeout ({limit:?}); answered 503"
-                        );
-                        persist = false;
-                        Response::new(StatusCode::SERVICE_UNAVAILABLE)
-                            .content_type("text/plain")
-                            .body(b"the request took too long".to_vec())
-                    }
-                },
-            },
-        };
+        let Dispatched {
+            mut response,
+            is_head,
+            close_after,
+        } = dispatch(request, &router, &context, &middlewares, static_files.as_deref(), limits).await;
+        if close_after {
+            persist = false;
+        }
         // A protocol switch (a WebSocket handshake): send the `101` head, then the
         // connection leaves HTTP — both socket halves go to the upgrade task,
         // which owns them until it returns. Bytes already read past this request
