@@ -152,7 +152,7 @@ impl AsyncTcpStream {
         loop {
             match self.inner.read(buf) {
                 Ok(n) => {
-                    if n > 0 && n < buf.len() {
+                    if SHORT_READ_DRAINS && n > 0 && n < buf.len() {
                         self.drained_at = Some(rt_core::with_reactor(|r| r.drained(self.token)));
                     }
                     return Ok(n);
@@ -160,6 +160,46 @@ impl AsyncTcpStream {
                 Err(e) if would_block(&e) => self.park(Direction::Read).await?,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e) => return Err(e),
+            }
+        }
+    }
+
+    /// Let `read` pull from the socket itself — a state machine with its own
+    /// buffer (rustls's `read_tls`) reads straight into it, with no copy
+    /// through ours. `read` gets the socket as an [`io::Read`]; if it fails
+    /// with `WouldBlock` this waits for the socket and calls it again.
+    /// Readiness is tracked as in [`read`](Self::read).
+    pub async fn read_with<T>(&mut self, mut read: impl FnMut(&mut dyn io::Read) -> io::Result<T>) -> io::Result<T> {
+        if let Some(seen) = self.drained_at.take() {
+            if !rt_core::with_reactor(|r| r.readable_since(self.token, seen)) {
+                self.park(Direction::Read).await?;
+            }
+        }
+        loop {
+            let mut source = Source { inner: &mut self.inner, short: false };
+            match read(&mut source) {
+                Ok(v) => {
+                    if SHORT_READ_DRAINS && source.short {
+                        self.drained_at = Some(rt_core::with_reactor(|r| r.drained(self.token)));
+                    }
+                    return Ok(v);
+                }
+                Err(e) if would_block(&e) => self.park(Direction::Read).await?,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    /// Let `write` push into the socket itself — rustls's `write_tls` hands
+    /// its queued records to one vectored write, with no copy through ours.
+    /// If it fails with `WouldBlock` this waits for room and calls it again.
+    pub async fn write_with<T>(&mut self, mut write: impl FnMut(&mut dyn io::Write) -> io::Result<T>) -> io::Result<T> {
+        loop {
+            match write(&mut self.inner) {
+                Err(e) if would_block(&e) => self.park(Direction::Write).await?,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                other => return other,
             }
         }
     }
@@ -490,6 +530,29 @@ impl std::fmt::Debug for AsyncTcpStream {
             .field("peer", &self.inner.peer_addr().ok())
             .field("token", &self.token)
             .finish()
+    }
+}
+
+/// Whether a short read may be taken as "the receive queue is empty, wait for
+/// the next edge" without a `recv` that returns `EAGAIN`. epoll and kqueue
+/// raise a new edge for every arrival, so yes. mio on Windows (IOCP, AFD
+/// polls) reports readiness again only after an operation has returned
+/// `WouldBlock` — skip that `recv` and no event ever comes: a client
+/// trickling a body stalled until the idle timeout (seen in CI).
+const SHORT_READ_DRAINS: bool = cfg!(unix);
+
+/// The socket as an [`io::Read`] for [`AsyncTcpStream::read_with`],
+/// noting a short read (the receive queue emptied).
+struct Source<'a> {
+    inner: &'a mut mio::net::TcpStream,
+    short: bool,
+}
+
+impl io::Read for Source<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.short = n > 0 && n < buf.len();
+        Ok(n)
     }
 }
 

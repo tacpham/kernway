@@ -12,7 +12,7 @@ publish = false
 
 [dependencies]
 # Kernway, by path — the crate under test.
-kernway-server = { path = "../../crates/kernway-server" }
+kernway-server = { path = "../../crates/kernway-server", features = ["tls"] }
 kernway-core   = { path = "../../crates/kernway-core" }
 di-core        = { path = "../../crates/di-core" }
 kernway-web    = { path = "../../crates/kernway-web" }
@@ -23,11 +23,22 @@ serde_json     = "1"
 axum       = { version = "0.7", features = ["multipart", "json"] }
 tower-http = { version = "0.6", features = ["fs"] }
 tower      = "0.5"
-actix-web      = "4"
+actix-web      = { version = "4", features = ["rustls-0_23"] }
+# actix-tls pulls actix-rt 2.16, where signal handling became a feature that
+# actix-server 2.6 does not ask for.
+actix-rt       = { version = "2", features = ["signal"] }
 actix-multipart = "0.7"
 actix-files    = "0.6"
 tokio      = { version = "1", features = ["full"] }
 futures-util = "0.3"
+
+# HTTPS mode (TLS_CERT / TLS_KEY set): each server with its usual rustls
+# integration, ring as the provider for all three; the driver dials with
+# kernway-tls's no-verification config.
+kernway-tls  = { path = "../../crates/kernway-tls" }
+rustls       = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+axum-server  = { version = "0.7", features = ["tls-rustls-no-provider"] }
+rcgen        = { version = "0.13", default-features = false, features = ["ring", "pem"] }
 
 [[bin]]
 name = "serve_kernway"
@@ -44,6 +55,10 @@ path = "src/bin/serve_actix.rs"
 [[bin]]
 name = "load"
 path = "src/bin/load.rs"
+
+[[bin]]
+name = "gen_cert"
+path = "src/bin/gen_cert.rs"
 
 [[bin]]
 name = "soak"

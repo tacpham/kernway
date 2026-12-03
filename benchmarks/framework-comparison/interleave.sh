@@ -4,6 +4,7 @@
 # RESULT line per (round, server, mode) and the per-server median at the end.
 #
 #   ROUNDS=3 MODES="json plaintext" CONC=64 SECS=10 ./interleave.sh
+#   TLS=1 ...   — the same over HTTPS (each server's usual rustls setup, ring)
 #
 # Same pinning as run.sh: server on the first half of the cores, driver on the
 # second (SPLIT=0 to share).
@@ -22,6 +23,12 @@ if [ "${SPLIT:-1}" = 1 ] && command -v taskset >/dev/null && [ "$NCPU" -ge 2 ]; 
   ON_SERVER="taskset -c 0-$((HALF - 1))"; ON_LOAD="taskset -c $HALF-$((NCPU - 1))"
 else
   ON_SERVER=""; ON_LOAD=""
+fi
+
+if [ "${TLS:-0}" = 1 ]; then
+  CERTS=$(mktemp -d)
+  "$BIN/gen_cert" "$CERTS"
+  export TLS=1 TLS_CERT=$CERTS/cert.pem TLS_KEY=$CERTS/key.pem
 fi
 
 wait_ready() {

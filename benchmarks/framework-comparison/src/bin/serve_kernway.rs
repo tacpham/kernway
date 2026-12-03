@@ -36,6 +36,9 @@ fn main() -> std::io::Result<()> {
         // Diagnostics: KW_ACCESS_LOG=/path logs every request (status, bytes, µs).
         builder = builder.access_log(kernway_server::AccessLog::file(path)?);
     }
+    if let Some((cert, key)) = framework_comparison::tls_paths() {
+        builder = builder.tls_files(cert, key);
+    }
     builder
         .bind(&format!("0.0.0.0:{port}"))
         // Small threshold so an upload streams to disk — the realistic large-body path.

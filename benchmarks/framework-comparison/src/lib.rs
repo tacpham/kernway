@@ -47,3 +47,26 @@ impl Receipt {
 
 /// The `/plaintext` body.
 pub const HELLO: &str = "Hello, World!";
+
+/// The HTTPS mode's certificate and key, PEM, if `TLS_CERT` and `TLS_KEY`
+/// name them (`gen_cert` writes a pair).
+pub fn tls_paths() -> Option<(String, String)> {
+    Some((std::env::var("TLS_CERT").ok()?, std::env::var("TLS_KEY").ok()?))
+}
+
+/// A rustls server config for axum and actix in the HTTPS mode: the same
+/// certificate, ring, ALPN `http/1.1` — what Kernway builds from the files.
+pub fn rustls_server_config() -> Option<rustls::ServerConfig> {
+    use rustls::pki_types::pem::PemObject;
+    let (cert, key) = tls_paths()?;
+    let certs = rustls::pki_types::CertificateDer::pem_file_iter(cert).ok()?.collect::<Result<Vec<_>, _>>().ok()?;
+    let key = rustls::pki_types::PrivateKeyDer::from_pem_file(key).ok()?;
+    let mut config = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(rustls::crypto::ring::default_provider()))
+        .with_safe_default_protocol_versions()
+        .ok()?
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .ok()?;
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Some(config)
+}

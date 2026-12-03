@@ -79,7 +79,7 @@ async fn main() -> std::io::Result<()> {
     let dl = web::Data::new(download_path);
 
     println!("actix listening on :{port}  (file {file_mib} MiB)");
-    HttpServer::new(move || {
+    let server = HttpServer::new(move || {
         App::new()
             .app_data(dl.clone())
             .route("/download", web::get().to(download))
@@ -87,8 +87,10 @@ async fn main() -> std::io::Result<()> {
             .route("/multipart", web::post().to(multipart))
             .route("/json", web::post().to(json))
             .route("/plaintext", web::get().to(plaintext))
-    })
-    .bind(format!("0.0.0.0:{port}"))?
-    .run()
-    .await
+    });
+    let server = match framework_comparison::rustls_server_config() {
+        Some(config) => server.bind_rustls_0_23(format!("0.0.0.0:{port}"), config)?,
+        None => server.bind(format!("0.0.0.0:{port}"))?,
+    };
+    server.run().await
 }

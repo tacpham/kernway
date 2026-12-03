@@ -81,6 +81,12 @@ async fn main() {
 
     let addr = format!("0.0.0.0:{port}");
     println!("axum listening on :{port}  (file {file_mib} MiB)");
+    if let Some(config) = framework_comparison::rustls_server_config() {
+        // HTTPS: axum-server, the usual way to serve axum over rustls.
+        let tls = axum_server::tls_rustls::RustlsConfig::from_config(std::sync::Arc::new(config));
+        axum_server::bind_rustls(addr.parse().expect("addr"), tls).serve(app.into_make_service()).await.expect("serve");
+        return;
+    }
     let listener = tokio::net::TcpListener::bind(&addr).await.expect("bind");
     axum::serve(listener, app).await.expect("serve");
 }

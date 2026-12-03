@@ -22,6 +22,10 @@ use std::time::{Duration, Instant};
 
 const MIB: usize = 1024 * 1024;
 
+/// A connection, plain or TLS (`TLS=1`).
+trait Rw: Read + Write + Send {}
+impl<T: Read + Write + Send> Rw for T {}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 5 {
@@ -50,6 +54,9 @@ fn main() {
     // about the same share; a skew means some connections were starved.
     let per_conn: Arc<std::sync::Mutex<Vec<u64>>> = Arc::default();
 
+    // TLS=1: speak HTTPS (no certificate check — the bench's own self-signed one).
+    let tls = (std::env::var("TLS").as_deref() == Ok("1")).then(|| kernway_tls::client_config(None, kernway_tls::CertCheck::None).expect("tls config"));
+
     let start = Instant::now();
     let mut handles = Vec::new();
     for _ in 0..concurrency {
@@ -63,13 +70,21 @@ fn main() {
         let reconnects = Arc::clone(&reconnects);
         let per_conn = Arc::clone(&per_conn);
         let download = mode == "download";
+        let tls = tls.clone();
         handles.push(std::thread::spawn(move || {
-            let connect = || -> Option<(TcpStream, BufReader<TcpStream>)> {
+            let connect = || -> Option<BufReader<Box<dyn Rw>>> {
                 let stream = TcpStream::connect(&addr).ok()?;
                 stream.set_nodelay(true).ok();
-                Some((stream.try_clone().ok()?, BufReader::new(stream)))
+                let conn: Box<dyn Rw> = match &tls {
+                    Some(config) => {
+                        let tls = rustls::ClientConnection::new(config.clone(), "localhost".try_into().ok()?).ok()?;
+                        Box::new(rustls::StreamOwned::new(tls, stream))
+                    }
+                    None => Box::new(stream),
+                };
+                Some(BufReader::with_capacity(64 * 1024, conn))
             };
-            let Some((mut writer, mut reader)) = connect() else {
+            let Some(mut reader) = connect() else {
                 errors.fetch_add(1, Ordering::Relaxed);
                 return;
             };
@@ -78,7 +93,7 @@ fn main() {
             let mut lat: Vec<u64> = Vec::with_capacity(1 << 20);
             while !stop.load(Ordering::Relaxed) {
                 let sent_at = Instant::now();
-                if writer.write_all(&request).is_err() {
+                if reader.get_mut().write_all(&request).and_then(|()| reader.get_mut().flush()).is_err() {
                     errors.fetch_add(1, Ordering::Relaxed);
                     break;
                 }
@@ -96,7 +111,7 @@ fn main() {
                                 errors.fetch_add(1, Ordering::Relaxed);
                                 break;
                             };
-                            (writer, reader) = next;
+                            reader = next;
                         }
                     }
                     Err(_) => {

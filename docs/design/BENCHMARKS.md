@@ -519,6 +519,30 @@ spliced through two-page pipes, some connections starved into 408s — where the
 privileged container could not. Check upload changes in a default container too
 (`docker run --cpuset-cpus 0-3 …`, server on two cores).
 
+**Over HTTPS** (`TLS=1 ./interleave.sh`): the same workloads, each server with
+its usual rustls integration — Kernway's `tls_files`, `axum-server`
+(`bind_rustls`), actix's `bind_rustls_0_23` — ring as the provider for all
+three, one self-signed certificate, the driver speaking rustls. Default
+(non-privileged) container, 12 vCPUs split 6/6, median of three rounds:
+
+| Workload | Kernway | actix-web | axum |
+|---|---|---|---|
+| download (32 MiB file), MB/s | **11 589** | 9 698 | 7 288 |
+| upload (8 MiB body), MB/s | **7 226** | 7 021 | 6 246 |
+| plaintext, req/s | 411 k | **431 k** | 276 k |
+
+Plain HTTP the same minute: Kernway 528 k, actix 531 k, axum 301 k — the
+driver's six cores are the ceiling there. Over TLS Kernway trails actix by
+4–5 % on small requests (p99 865 µs against 590). How the TLS path got
+here: the first cut read the socket into a zeroed 16 KiB stack buffer,
+copied into rustls, out to another zeroed buffer, into an inbox and only
+then into the caller's (465 k req/s). Now rustls reads the socket itself
+(`AsyncTcpStream::read_with`) and decrypts straight into the caller's
+buffer; records go out by `write_with` in one vectored write; a small head
+and body are sealed as one record rather than two (497 k on that run, json
++11 %). Not done yet: kTLS (the kernel encrypts, and `sendfile` works under
+TLS again).
+
 **Soak** (`soak.sh`, nightly for 30 minutes in the same workflow, 3 minutes on
 a push to `main`): 32 connections of mixed traffic — plaintext, JSON, 1 MiB
 uploads and forms, downloads, pipelined pairs, `Expect: 100-continue` — and one

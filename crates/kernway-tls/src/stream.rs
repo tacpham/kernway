@@ -31,6 +31,9 @@ const READ_CHUNK: usize = 16 * 1024;
 /// syscall on a large write, without holding a large body twice.
 const WRITE_BATCH: usize = 64 * 1024;
 
+/// The most plaintext one TLS record carries.
+const ONE_RECORD: usize = 16 * 1024;
+
 /// A TLS connection to a server (client side).
 pub type AsyncTlsStream = TlsStream<ClientConnection>;
 /// A TLS connection from a client (server side).
@@ -222,6 +225,24 @@ where
     /// Write every buffer, in order, as if concatenated — a head and its body
     /// go out in the same records and the same socket write.
     pub async fn write_all_vectored(&mut self, bufs: &[&[u8]]) -> io::Result<()> {
+        // rustls seals each write in records of its own: a small head and
+        // body written apart cost two records — two AEAD operations, two
+        // headers on the wire. Joined, they are one.
+        let total: usize = bufs.iter().map(|b| b.len()).sum();
+        if bufs.len() > 1 && total <= ONE_RECORD {
+            self.outbox.clear();
+            for b in bufs {
+                self.outbox.extend_from_slice(b);
+            }
+            let joined = std::mem::take(&mut self.outbox);
+            let result = self.write_parts(&[&joined]).await;
+            self.outbox = joined;
+            return result;
+        }
+        self.write_parts(bufs).await
+    }
+
+    async fn write_parts(&mut self, bufs: &[&[u8]]) -> io::Result<()> {
         for mut buf in bufs.iter().copied() {
             while !buf.is_empty() {
                 let n = self.tls.put_plaintext(buf)?;
@@ -240,19 +261,39 @@ where
     /// is served from our own `inbox` (filled by `pump_from_socket`, which drains `rustls`
     /// eagerly so its bounded buffer never overflows on a large, fast body).
     pub async fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
         loop {
+            // Plaintext set aside earlier (the handshake, an idle check).
             if let Some(n) = self.tls.take_plaintext(buf) {
                 return Ok(n);
             }
-            // Nothing buffered and the peer said goodbye — clean end of stream.
+            // Decrypted and waiting in rustls: straight into `buf`.
+            match self.tls.conn.reader().read(buf) {
+                Ok(0) => {
+                    // close_notify: a clean end of stream.
+                    self.tls.closed = true;
+                    return Ok(0);
+                }
+                Ok(n) => return Ok(n),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                // The socket ended without a close_notify: the end too.
+                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(0),
+                Err(e) => return Err(e),
+            }
             if self.tls.closed {
                 return Ok(0);
             }
-            // Pull more TLS; it decrypts new plaintext into `inbox` (or sets `closed`).
-            if self.pump_from_socket().await? == 0 && self.tls.inbox.is_empty() {
-                // Socket EOF without a close_notify — treat as end of stream.
+            // rustls holds no plaintext now, so its received-plaintext limit
+            // cannot refuse the read: records go from the socket into its
+            // buffer, are decrypted in place, and the loop hands them over.
+            let tls = &mut self.tls;
+            if self.tcp.read_with(|socket| tls.conn.read_tls(socket)).await? == 0 {
+                tls.closed = true;
                 return Ok(0);
             }
+            tls.conn.process_new_packets().map_err(to_io)?;
         }
     }
 
@@ -323,26 +364,27 @@ where
         )
     }
 
-    /// Drain every TLS record `rustls` wants to send, writing them to the socket.
+    /// Drain every TLS record `rustls` wants to send, writing them to the
+    /// socket — rustls hands its queued records to one vectored write.
     async fn flush_tls(&mut self) -> io::Result<()> {
-        while self.tls.conn.wants_write() {
-            self.outbox.clear();
-            self.tls.take_records(&mut self.outbox)?;
-            if self.outbox.is_empty() {
-                break;
+        let tls = &mut self.tls;
+        while tls.conn.wants_write() {
+            if self.tcp.write_with(|socket| tls.conn.write_tls(socket)).await? == 0 {
+                return Err(io::ErrorKind::WriteZero.into());
             }
-            self.tcp.write_all(&self.outbox).await?;
         }
         Ok(())
     }
 
-    /// Read one chunk of TLS bytes from the socket and feed them to `rustls`.
-    /// Returns the number of socket bytes read (`0` at EOF).
+    /// Read TLS bytes from the socket straight into `rustls` and process
+    /// them, setting aside any plaintext. Returns the socket bytes read
+    /// (`0` at EOF).
     async fn pump_from_socket(&mut self) -> io::Result<usize> {
-        let mut chunk = [0u8; READ_CHUNK];
-        let n = self.tcp.read(&mut chunk).await?;
+        let tls = &mut self.tls;
+        let n = self.tcp.read_with(|socket| tls.conn.read_tls(socket)).await?;
         if n > 0 {
-            self.tls.feed(&chunk[..n])?;
+            tls.conn.process_new_packets().map_err(to_io)?;
+            tls.drain_plaintext()?;
         }
         Ok(n)
     }
