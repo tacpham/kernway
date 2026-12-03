@@ -176,8 +176,12 @@ impl Inner {
             .borrow_mut()
             .next_deadline()
             .map(|d| d.saturating_duration_since(Instant::now()));
-        let result = self.reactor.borrow_mut().poll(timeout);
-        self.shared.set_parked(false);
+        // Awake again before the wakes go out: a same-thread wake then needs no
+        // unpark (it was one `eventfd` write per wake-up, measured).
+        let result = self
+            .reactor
+            .borrow_mut()
+            .poll_then(timeout, || self.shared.set_parked(false));
         self.mark_io_polled(); // the reactor is current again
         self.fire_timers();
         result.map(|_| ())
@@ -399,23 +403,34 @@ impl Executor {
         let mut cx = Context::from_waker(&waker);
         let mut buf = VecDeque::new();
 
+        // The future is polled when it was woken — not on every round. A shard's
+        // `block_on` future is its accept loop, and re-polling it after every
+        // other connection's I/O turned each wake-up into an `accept` that
+        // returned `EAGAIN` (thousands a second under load, measured).
+        let mut woken = true; // the first poll
         loop {
-            // Consume any pending wake first: polling clears it, and a wake that
-            // arrives during the poll must survive to the next iteration.
-            self.inner.shared.take_main_woken();
-            self.inner.beat();
-            if let Poll::Ready(output) = Pin::new(&mut future).poll(&mut cx) {
-                return Ok(output);
+            if woken {
+                // Consume the pending wake first: polling clears it, and a wake
+                // that arrives during the poll must survive to the next round.
+                self.inner.shared.take_main_woken();
+                self.inner.beat();
+                if let Poll::Ready(output) = Pin::new(&mut future).poll(&mut cx) {
+                    return Ok(output);
+                }
             }
             self.inner.drain_ready(&mut buf);
-            if self.inner.shared.take_main_woken() || self.inner.shared.has_ready() {
+            woken = self.inner.shared.take_main_woken();
+            if woken || self.inner.shared.has_ready() {
                 // Progress is possible without sleeping — but still collect I/O
                 // periodically, or a self-waking task starves every socket on
                 // this shard.
                 self.inner.poll_io_periodic()?;
+                // I/O or a timer collected just now may have woken the future.
+                woken |= self.inner.shared.take_main_woken();
                 continue;
             }
             self.inner.park()?;
+            woken = self.inner.shared.take_main_woken();
         }
     }
 }
@@ -513,6 +528,47 @@ mod tests {
                 Poll::Pending
             }
         }
+    }
+
+    /// The `block_on` future is polled when woken, not on every round of the
+    /// loop: busy spawned tasks must not re-poll it (on a shard, that future is
+    /// the accept loop, and each spurious poll was an `accept` → `EAGAIN`).
+    #[test]
+    fn block_on_polls_its_future_only_when_woken() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        use std::task::Waker;
+
+        let ex = Executor::new().unwrap();
+        let polls = Rc::new(Cell::new(0u32));
+        let done = Rc::new(Cell::new(false));
+        let waker: Rc<RefCell<Option<Waker>>> = Rc::default();
+        let (p, d, w) = (Rc::clone(&polls), Rc::clone(&done), Rc::clone(&waker));
+        ex.block_on(async move {
+            let (d2, w2) = (Rc::clone(&d), Rc::clone(&w));
+            // 500 rounds of a self-waking task, then wake the root future once.
+            spawn(async move {
+                for _ in 0..500 {
+                    YieldOnce(false).await;
+                }
+                d2.set(true);
+                if let Some(waker) = w2.borrow_mut().take() {
+                    waker.wake();
+                }
+            });
+            std::future::poll_fn(|cx| {
+                p.set(p.get() + 1);
+                if d.get() {
+                    Poll::Ready(())
+                } else {
+                    *w.borrow_mut() = Some(cx.waker().clone());
+                    Poll::Pending
+                }
+            })
+            .await;
+        })
+        .unwrap();
+        assert_eq!(polls.get(), 2, "the first poll, then the one wake");
     }
 
     #[test]

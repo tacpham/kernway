@@ -58,6 +58,10 @@ pub(crate) async fn serve_connection<T: Transport>(
     let mut buf = crate::bufpool::PooledBuf::cleared(READ_CHUNK);
     let mut chunk = crate::bufpool::PooledBuf::filled(READ_CHUNK);
     let mut served: u32 = 0;
+    // One registration with the shutdown signal for the connection's life,
+    // made on its first idle wait — not one per request (the signal's lock is
+    // shared by every shard).
+    let mut stop = shutdown.wait();
     // The peer address is per-connection; stamp it on each request so the app can
     // resolve the real client (directly, or via forwarded headers behind a proxy).
     let peer = stream.peer_addr();
@@ -111,7 +115,7 @@ pub(crate) async fn serve_connection<T: Transport>(
                 //   It gets the normal idle timeout; the shard's drain deadline is
                 //   the outer bound if it never speaks.
                 let read = if buf.is_empty() && served > 0 {
-                    match rt_core::until_shutdown(&shutdown, read).await {
+                    match stop.until(read).await {
                         Some(read) => read,
                         None => return close(&mut stream),
                     }

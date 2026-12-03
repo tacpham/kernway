@@ -57,6 +57,9 @@ pub struct AsyncTcpStream {
     /// count until the last handle (including split halves) is dropped.
     /// Declared after `inner` so the count drops only once the socket is closed.
     guard: Option<crate::activity::ActivityGuard>,
+    /// Set when the last read drained the receive queue: the reactor's
+    /// readable-edge count at that moment. See [`read`](Self::read).
+    drained_at: Option<u32>,
 }
 
 impl AsyncTcpStream {
@@ -70,6 +73,7 @@ impl AsyncTcpStream {
             inner,
             token,
             guard: None,
+            drained_at: None,
         })
     }
 
@@ -128,12 +132,33 @@ impl AsyncTcpStream {
 
     /// Read into `buf`, returning the number of bytes read. `Ok(0)` means the
     /// peer closed its side.
+    ///
+    /// A read that returns fewer bytes than `buf` holds has emptied the kernel's
+    /// receive queue. The next read then waits for a new readable edge first
+    /// instead of calling `recv` straight away — on a keep-alive connection that
+    /// call would return `EAGAIN` almost every time (≈0.8 wasted syscalls per
+    /// request, measured). Tokio clears readiness on a short read for the same
+    /// reason. The edge count, not a flag, decides: data that arrived in between
+    /// moved it, and then the read goes ahead at once.
     pub async fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        // `take`: if this future is cancelled while parked (a timeout), the
+        // next read goes straight to the syscall — never a wait on a stale state.
+        if let Some(seen) = self.drained_at.take() {
+            if rt_core::with_reactor(|r| r.read_edges(self.token)) == seen {
+                self.park(Direction::Read).await?;
+            }
+        }
         loop {
             match self.inner.read(buf) {
+                Ok(n) => {
+                    if n > 0 && n < buf.len() {
+                        self.drained_at = Some(rt_core::with_reactor(|r| r.drained(self.token)));
+                    }
+                    return Ok(n);
+                }
                 Err(e) if would_block(&e) => self.park(Direction::Read).await?,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                other => return other,
+                Err(e) => return Err(e),
             }
         }
     }
@@ -553,6 +578,88 @@ mod split_tests {
         })
         .unwrap();
         assert!(client.join().unwrap() == expected);
+    }
+
+    /// A read cancelled while parked (a timeout) leaves its waker in the
+    /// reactor. When the next edge lands on that stale waker, it is consumed
+    /// without being remembered — so a reader that drained the socket must still
+    /// see that new data arrived, and read it at once instead of waiting for an
+    /// edge that already came.
+    #[test]
+    fn a_drained_read_still_sees_data_whose_edge_a_stale_waker_took() {
+        use std::io::Write as _;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut client = std::net::TcpStream::connect(addr).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        let ex = Executor::new().unwrap();
+        ex.block_on(async move {
+            let mut s = AsyncTcpStream::from_std(server).unwrap();
+            let mut buf = [0u8; 64];
+            // 1. A read that times out: its waker stays parked in the reactor.
+            assert!(rt_core::timeout(Duration::from_millis(20), s.read(&mut buf)).await.is_err());
+            // 2. Data, drained by a read before the reactor runs again (loopback
+            //    delivers it at once), so the stale waker is still parked.
+            client.write_all(b"x").unwrap();
+            assert_eq!(s.read(&mut buf).await.unwrap(), 1);
+            // 3. New data. The reactor hands its edge to the stale waker, which
+            //    consumes it without leaving `read_ready` behind.
+            client.write_all(b"y").unwrap();
+            rt_core::sleep(Duration::from_millis(20)).await;
+            // 4. It must be read now. (A reader that missed the edge still gets
+            //    the data once anything else wakes its task — here the timeout's
+            //    own timer — so "how long" is the assertion, not "whether".)
+            let started = std::time::Instant::now();
+            let n = rt_core::timeout(Duration::from_secs(2), s.read(&mut buf))
+                .await
+                .expect("the drained reader missed an edge and hung")
+                .unwrap();
+            assert_eq!(&buf[..n], b"y");
+            assert!(
+                started.elapsed() < Duration::from_millis(500),
+                "the drained reader missed an edge and waited {:?}",
+                started.elapsed()
+            );
+        })
+        .unwrap();
+    }
+
+    /// After a drain, a reader parks and wakes on the next data — the common
+    /// keep-alive cycle, many times over.
+    #[test]
+    fn a_drained_reader_wakes_for_each_new_message() {
+        use std::io::{Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = std::thread::spawn(move || {
+            let mut c = std::net::TcpStream::connect(addr).unwrap();
+            c.set_nodelay(true).unwrap();
+            let mut byte = [0u8; 1];
+            for i in 0..2000u32 {
+                c.write_all(&i.to_be_bytes()).unwrap();
+                c.read_exact(&mut byte).unwrap();
+            }
+        });
+        let (server, _) = listener.accept().unwrap();
+        let ex = Executor::new().unwrap();
+        ex.block_on(async move {
+            let mut s = AsyncTcpStream::from_std(server).unwrap();
+            let mut buf = [0u8; 64];
+            for i in 0..2000u32 {
+                let mut got = Vec::new();
+                while got.len() < 4 {
+                    let n = rt_core::timeout(Duration::from_secs(2), s.read(&mut buf))
+                        .await
+                        .expect("hung waiting for a message")
+                        .unwrap();
+                    got.extend_from_slice(&buf[..n]);
+                }
+                assert_eq!(got, i.to_be_bytes());
+                s.write_all(b"k").await.unwrap();
+            }
+        })
+        .unwrap();
+        client.join().unwrap();
     }
 
     /// Dropping both halves closes the socket: the peer reads EOF.

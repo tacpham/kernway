@@ -37,13 +37,45 @@ struct Parked {
     /// readable/writable edge coalesced onto a slot whose waker isn't parked yet).
     read_ready: bool,
     write_ready: bool,
+    /// Readable edges seen so far (wrapping). A reader that drained the socket
+    /// remembers this number; while it has not moved, no new data has arrived
+    /// and a read would only return `EAGAIN` — see [`Reactor::drained`].
+    read_edges: u32,
 }
+
+/// Hashes a [`Token`] with one multiply (Fibonacci hashing).
+///
+/// The map is looked up on every park and every event, and the default SipHash
+/// showed up in profiles of the request path. Its DoS resistance buys nothing
+/// here: tokens are sequential numbers this reactor hands out itself, never
+/// input. The multiply spreads them into the high bits the table probes with.
+#[derive(Default, Clone, Copy)]
+struct TokenHasher(u64);
+
+impl std::hash::Hasher for TokenHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        // Not reached for `Token` (a `usize`); kept correct for completeness.
+        for &b in bytes {
+            self.0 = (self.0.rotate_left(8) ^ u64::from(b)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        }
+    }
+
+    fn write_usize(&mut self, n: usize) {
+        self.0 = (n as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+}
+
+type BuildTokenHasher = std::hash::BuildHasherDefault<TokenHasher>;
 
 /// I/O event demultiplexer for a single shard.
 pub struct Reactor {
     poll: Poll,
     events: Events,
-    parked: HashMap<Token, Parked>,
+    parked: HashMap<Token, Parked, BuildTokenHasher>,
     /// Token 0 is the unparker, so real sources start at 1.
     next_token: usize,
 }
@@ -54,7 +86,7 @@ impl Reactor {
         Ok(Self {
             poll: Poll::new()?,
             events: Events::with_capacity(capacity),
-            parked: HashMap::new(),
+            parked: HashMap::default(),
             next_token: UNPARK_TOKEN.0 + 1,
         })
     }
@@ -141,6 +173,31 @@ impl Reactor {
         }
     }
 
+    /// The caller just drained `token`'s receive queue (a read returned fewer
+    /// bytes than it asked for, so the kernel had no more). Returns the
+    /// readable-edge count to compare against [`read_edges`](Self::read_edges)
+    /// before the next read: unchanged means no data arrived since, so the
+    /// reader can park without first paying for a `recv` that returns `EAGAIN`.
+    ///
+    /// A remembered edge (`read_ready`) is dropped too: it announced data the
+    /// drain has just consumed. Data arriving after the drain raises a fresh
+    /// edge — epoll and kqueue are edge-triggered on new arrivals — which bumps
+    /// the count and wakes or is remembered as usual.
+    pub fn drained(&mut self, token: Token) -> u32 {
+        match self.parked.get_mut(&token) {
+            Some(slot) => {
+                slot.read_ready = false;
+                slot.read_edges
+            }
+            None => 0,
+        }
+    }
+
+    /// Readable edges seen on `token` so far; see [`drained`](Self::drained).
+    pub fn read_edges(&self, token: Token) -> u32 {
+        self.parked.get(&token).map_or(0, |slot| slot.read_edges)
+    }
+
     /// Number of sources currently registered — the executor uses this to tell
     /// "waiting for I/O" apart from "nothing can ever wake us".
     pub fn source_count(&self) -> usize {
@@ -153,7 +210,17 @@ impl Reactor {
     /// A `WouldBlock`/`Interrupted` return from the OS is normal (a signal, or a
     /// spurious wakeup) and is reported as success with nothing woken.
     pub fn poll(&mut self, timeout: Option<Duration>) -> io::Result<usize> {
-        match self.poll.poll(&mut self.events, timeout) {
+        self.poll_then(timeout, || {})
+    }
+
+    /// [`poll`](Self::poll), running `woke` after the wait returns and before
+    /// any task is woken. The executor clears its "parked" flag there: a wake
+    /// sent while the flag is still up is taken for a cross-thread wake and
+    /// costs an unpark syscall, though this thread is already awake to see it.
+    pub fn poll_then(&mut self, timeout: Option<Duration>, woke: impl FnOnce()) -> io::Result<usize> {
+        let waited = self.poll.poll(&mut self.events, timeout);
+        woke();
+        match waited {
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::Interrupted => return Ok(0),
             Err(e) => return Err(e),
@@ -172,6 +239,9 @@ impl Reactor {
             // whichever side it happens to be waiting.
             let failed = event.is_error() || event.is_read_closed() || event.is_write_closed();
             if event.is_readable() || failed {
+                // Counted even when a waker takes the edge: a stale waker (left by
+                // a cancelled read) must not hide new data from a drained reader.
+                slot.read_edges = slot.read_edges.wrapping_add(1);
                 match slot.read.take() {
                     Some(w) => {
                         w.wake();

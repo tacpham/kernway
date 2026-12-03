@@ -47,7 +47,7 @@ pub use blocking::{spawn_blocking, Blocking};
 pub use executor::{spawn, try_handle, try_with_reactor, with_reactor, Executor, Handle};
 pub use mailbox::{mailbox, MailboxReceiver, MailboxSender, TryRecvError, TrySendError};
 pub use reactor::{Direction, Reactor};
-pub use shutdown::{until_shutdown, Shutdown};
+pub use shutdown::{until_shutdown, Shutdown, Until, Waiting};
 pub use sys::{default_shard_count, on_interrupt, pin_current_thread_to_core};
 pub use task::TaskId;
 pub use time::{sleep, timeout, Elapsed};
