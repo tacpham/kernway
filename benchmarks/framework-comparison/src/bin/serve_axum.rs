@@ -3,14 +3,18 @@
 //!   GET  /download   → tower_http ServeFile (streamed)
 //!   POST /upload     → stream the body to a temp file, then remove it, 200
 //!   POST /multipart  → axum Multipart, write the file field to a temp file, 200
+//!   POST /json       → deserialize an Order, reply with a Receipt as JSON
+//!   GET  /plaintext  → a fixed 13-byte text body
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use axum::extract::{DefaultBodyLimit, Multipart};
+use axum::Json;
+use framework_comparison::{Order, Receipt, HELLO};
 use axum::body::Body;
 use axum::response::IntoResponse;
-use axum::routing::{get_service, post};
+use axum::routing::{get, get_service, post};
 use axum::Router;
 use futures_util::StreamExt;
 use tokio::io::AsyncWriteExt;
@@ -69,6 +73,8 @@ async fn main() {
         .route("/download", get_service(ServeFile::new(&download_path)))
         .route("/upload", post(upload))
         .route("/multipart", post(multipart))
+        .route("/json", post(|Json(order): Json<Order>| async move { Json(Receipt::for_order(order)) }))
+        .route("/plaintext", get(|| async { HELLO }))
         // axum caps request bodies at 2 MB by default; the other two servers accept
         // large uploads, so disable it here to compare the same work.
         .layer(DefaultBodyLimit::disable());

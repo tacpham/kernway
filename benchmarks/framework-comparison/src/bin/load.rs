@@ -1,12 +1,18 @@
 //! Concurrent HTTP/1.1 keep-alive load generator for the framework comparison.
 //!
 //! Usage:
-//!   load <host:port> <download|upload|multipart> <concurrency> <secs> [payload_mib]
+//!   load <host:port> <download|upload|multipart|json|plaintext> <concurrency> <secs> [payload_mib]
 //!
 //! Each worker holds one keep-alive connection and issues requests back-to-back for
 //! the duration, so this measures a framework's steady-state throughput under N
 //! concurrent connections — the regime where thread-per-core either pays off or does
-//! not. Reports requests/s and MB/s (body bytes for download, sent bytes for upload).
+//! not. Reports requests/s, MB/s (body bytes for download, sent bytes for upload),
+//! and the latency of every request: p50 / p99 / p999 / max.
+//!
+//! The latency is closed-loop (a worker sends its next request only after the
+//! previous reply), so a stall delays the requests that would have queued behind
+//! it rather than counting against them: the tail is a lower bound — comparable
+//! between servers, not an absolute SLO figure.
 
 use std::io::{BufReader, Read, Write};
 use std::net::TcpStream;
@@ -19,7 +25,7 @@ const MIB: usize = 1024 * 1024;
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 5 {
-        eprintln!("usage: load <host:port> <download|upload|multipart> <concurrency> <secs> [payload_mib]");
+        eprintln!("usage: load <host:port> <download|upload|multipart|json|plaintext> <concurrency> <secs> [payload_mib]");
         std::process::exit(2);
     }
     let addr = args[1].clone();
@@ -38,6 +44,8 @@ fn main() {
     let total_reqs = Arc::new(AtomicU64::new(0));
     let total_bytes = Arc::new(AtomicU64::new(0));
     let errors = Arc::new(AtomicU64::new(0));
+    let reconnects = Arc::new(AtomicU64::new(0));
+    let latencies: Arc<std::sync::Mutex<Vec<u64>>> = Arc::default();
 
     let start = Instant::now();
     let mut handles = Vec::new();
@@ -48,26 +56,44 @@ fn main() {
         let total_reqs = Arc::clone(&total_reqs);
         let total_bytes = Arc::clone(&total_bytes);
         let errors = Arc::clone(&errors);
+        let latencies = Arc::clone(&latencies);
+        let reconnects = Arc::clone(&reconnects);
         let download = mode == "download";
         handles.push(std::thread::spawn(move || {
-            let Ok(stream) = TcpStream::connect(&addr) else {
+            let connect = || -> Option<(TcpStream, BufReader<TcpStream>)> {
+                let stream = TcpStream::connect(&addr).ok()?;
+                stream.set_nodelay(true).ok();
+                Some((stream.try_clone().ok()?, BufReader::new(stream)))
+            };
+            let Some((mut writer, mut reader)) = connect() else {
                 errors.fetch_add(1, Ordering::Relaxed);
                 return;
             };
-            stream.set_nodelay(true).ok();
-            let mut writer = stream.try_clone().unwrap();
-            let mut reader = BufReader::new(stream);
             let mut reqs = 0u64;
             let mut bytes = 0u64;
+            let mut lat: Vec<u64> = Vec::with_capacity(1 << 20);
             while !stop.load(Ordering::Relaxed) {
+                let sent_at = Instant::now();
                 if writer.write_all(&request).is_err() {
                     errors.fetch_add(1, Ordering::Relaxed);
                     break;
                 }
                 match read_response(&mut reader) {
-                    Ok(body_len) => {
+                    Ok((body_len, close)) => {
+                        lat.push(sent_at.elapsed().as_nanos() as u64);
                         reqs += 1;
                         bytes += if download { body_len as u64 } else { sent_per_req };
+                        if close {
+                            // The server capped this connection (Kernway and nginx
+                            // close after 1000 requests by default): open another, as
+                            // a real client does. Counted in throughput, not latency.
+                            reconnects.fetch_add(1, Ordering::Relaxed);
+                            let Some(next) = connect() else {
+                                errors.fetch_add(1, Ordering::Relaxed);
+                                break;
+                            };
+                            (writer, reader) = next;
+                        }
                     }
                     Err(_) => {
                         errors.fetch_add(1, Ordering::Relaxed);
@@ -77,6 +103,7 @@ fn main() {
             }
             total_reqs.fetch_add(reqs, Ordering::Relaxed);
             total_bytes.fetch_add(bytes, Ordering::Relaxed);
+            latencies.lock().unwrap().extend_from_slice(&lat);
         }));
     }
 
@@ -92,10 +119,22 @@ fn main() {
     let errs = errors.load(Ordering::Relaxed);
     let rps = reqs as f64 / elapsed;
     let mbps = (bytes as f64 / MIB as f64) / elapsed;
+    let mut lat = std::mem::take(&mut *latencies.lock().unwrap());
+    lat.sort_unstable();
+    let pct = |p: f64| -> f64 {
+        if lat.is_empty() {
+            return 0.0;
+        }
+        let i = ((lat.len() as f64 * p).ceil() as usize).clamp(1, lat.len()) - 1;
+        lat[i] as f64 / 1000.0 // µs
+    };
+    let (p50, p99, p999) = (pct(0.50), pct(0.99), pct(0.999));
+    let max = lat.last().map_or(0.0, |&n| n as f64 / 1000.0);
 
     // One machine-readable line the orchestration parses.
     println!(
-        "RESULT mode={mode} conc={concurrency} secs={secs} payload_mib={payload_mib} reqs={reqs} rps={rps:.0} mbps={mbps:.1} errors={errs}"
+        "RESULT mode={mode} conc={concurrency} secs={secs} payload_mib={payload_mib} reqs={reqs} rps={rps:.0} mbps={mbps:.1} errors={errs} reconnects={} p50_us={p50:.0} p99_us={p99:.0} p999_us={p999:.0} max_us={max:.0}",
+        reconnects.load(Ordering::Relaxed)
     );
 }
 
@@ -133,6 +172,17 @@ fn build_request(mode: &str, payload_mib: usize) -> Vec<u8> {
             r.extend_from_slice(&body);
             r
         }
+        "json" => {
+            let body = br#"{"id":4217,"customer":"Ada Lovelace","email":"ada@example.com","items":[{"sku":"KB-101","qty":2,"price":19.5},{"sku":"KB-204","qty":1,"price":120.0},{"sku":"KB-318","qty":5,"price":3.25}],"express":true}"#;
+            let mut r = format!(
+                "POST /json HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            )
+            .into_bytes();
+            r.extend_from_slice(body);
+            r
+        }
+        "plaintext" => b"GET /plaintext HTTP/1.1\r\nHost: x\r\n\r\n".to_vec(),
         other => {
             eprintln!("unknown mode: {other}");
             std::process::exit(2);
@@ -140,11 +190,13 @@ fn build_request(mode: &str, payload_mib: usize) -> Vec<u8> {
     }
 }
 
-/// Read one HTTP/1.1 response on a keep-alive connection, returning the body length.
+/// Read one HTTP/1.1 response on a keep-alive connection, returning the body length
+/// and whether the server announced `connection: close`.
 /// Assumes a `Content-Length` (all three servers send one for these routes).
-fn read_response<R: Read>(reader: &mut BufReader<R>) -> std::io::Result<usize> {
+fn read_response<R: Read>(reader: &mut BufReader<R>) -> std::io::Result<(usize, bool)> {
     use std::io::BufRead;
     let mut content_length: Option<usize> = None;
+    let mut close = false;
     let mut status_ok = false;
     let mut line = String::new();
     // Status line + headers.
@@ -162,6 +214,8 @@ fn read_response<R: Read>(reader: &mut BufReader<R>) -> std::io::Result<usize> {
         } else if let Some((k, v)) = line.split_once(':') {
             if k.trim().eq_ignore_ascii_case("content-length") {
                 content_length = v.trim().parse().ok();
+            } else if k.trim().eq_ignore_ascii_case("connection") {
+                close = v.trim().eq_ignore_ascii_case("close");
             }
         }
     }
@@ -180,5 +234,5 @@ fn read_response<R: Read>(reader: &mut BufReader<R>) -> std::io::Result<usize> {
         }
         remaining -= got;
     }
-    Ok(len)
+    Ok((len, close))
 }

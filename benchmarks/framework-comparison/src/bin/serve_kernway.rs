@@ -3,6 +3,8 @@
 //!   GET  /download   → stream a fixed file (Response::file, off the blocking pool)
 //!   POST /upload     → ingest the body (spooled to disk) and 200
 //!   POST /multipart  → parse the form, spool the file part to disk, 200
+//!   POST /json       → deserialize an Order, reply with a Receipt as JSON
+//!   GET  /plaintext  → a fixed 13-byte text body
 //!
 //! PORT and BENCH_FILE_MIB come from the environment so the orchestration controls them.
 
@@ -12,7 +14,10 @@ use di_core::RequestScope;
 use kernway_core::error::StatusCode;
 use kernway_core::request::Request;
 use kernway_core::response::Response;
+use framework_comparison::{Order, Receipt, HELLO};
+use kernway_core::response::IntoResponse;
 use kernway_server::{KernwayApp, Multipart, UploadFile};
+use kernway_web::Json;
 
 fn main() -> std::io::Result<()> {
     let port = std::env::var("PORT").unwrap_or_else(|_| "8080".into());
@@ -55,6 +60,17 @@ fn main() -> std::io::Result<()> {
                 }
                 Err(e) => Response::new(StatusCode::BAD_REQUEST).body(e.to_string().into_bytes()),
             }
+        })
+        .post("/json", |req: Request, _s: &RequestScope| async move {
+            match Json::<Order>::from_request(&req) {
+                Ok(Json(order)) => Json(Receipt::for_order(order)).into_response(),
+                Err(e) => Response::new(StatusCode::BAD_REQUEST).body(e.into_bytes()),
+            }
+        })
+        .get("/plaintext", |_req: Request, _s: &RequestScope| async move {
+            Response::new(StatusCode::OK)
+                .content_type("text/plain; charset=utf-8")
+                .body(HELLO.as_bytes().to_vec())
         })
         .build()
         .run()
