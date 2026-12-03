@@ -1086,6 +1086,7 @@ dependencies = [
  "kernway-static",
  "kernway-validation",
  "kernway-web",
+ "memchr",
  "rt-core",
  "rt-net",
  "serde",

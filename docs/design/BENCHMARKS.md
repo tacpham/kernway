@@ -518,6 +518,8 @@ three alike; the table is the **median of three interleaved rounds**.
 | `download` (32 MiB) | **17.1 GB/s** | 9.8 | 7.8 | **1.74×** | **2.19×** |
 | `upload` (8 MiB → disk) | **9.97 GB/s** | 8.06 | 7.93 | **1.24×** | **1.26×** |
 | `multipart` (8 MiB → disk) | **8.71 GB/s** | 7.18 | 6.74 | **1.21×** | **1.29×** |
+| `json`, 256 connections | **659k req/s** | 485k | 624k | **1.36×** | **1.06×** |
+| `plaintext`, 256 connections | **694k req/s** | 534k | 665k | **1.30×** | **1.04×** |
 
 Latency of the same runs (p50 / p99):
 
@@ -525,6 +527,8 @@ Latency of the same runs (p50 / p99):
 |---|---|---|---|
 | `json` | 84 µs / 375 µs | 169 / 454 | 84 / 379 |
 | `plaintext` | 80 µs / 328 µs | 173 / 477 | 80 / 343 |
+| `json`, 256 conns | 287 µs / 1717 µs | 460 / 1555 | 286 / 1820 |
+| `plaintext`, 256 conns | 280 µs / 1479 µs | 438 / 1189 | 280 / 1599 |
 | `download` | 119 ms / 150 ms | 207 / 274 | 260 / 323 |
 | `upload` | 51 ms / 68 ms | 58 / 152 | 63 / 102 |
 | `multipart` | 59 ms / 76 ms | 65 / 176 | 76 / 115 |
@@ -535,8 +539,9 @@ read in place on the shard (`preadv2` with `RWF_NOWAIT`); overlayfs and tmpfs
 refuse that flag, so every read goes through the blocking pool and the table
 above is the slower of the two cases.
 
-**Reading it.** Kernway leads every workload. On small requests it is level with
-actix (+2%, within run-to-run noise) and 1.7–1.9× axum; on large bodies it is
+**Reading it.** Kernway leads every workload. On small requests it is 2–6% ahead
+of actix (at 64 connections that is within run-to-run noise; at 256 it holds)
+and 1.3–1.9× axum; on large bodies it is
 1.2–2.2× both, with a markedly lower p99. Where the numbers came from:
 
 - **Small requests** — one `recv` per request and no wasted `accept`/eventfd
