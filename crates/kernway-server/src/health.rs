@@ -200,7 +200,7 @@ mod tests {
     fn ready_when_every_check_passes() {
         let client = app(Arc::new(AtomicBool::new(true))).test_client();
         let r = client.get("/ready").send();
-        assert_eq!(r.status, StatusCode::OK);
+        assert_eq!(r.status(), StatusCode::OK);
         let h: Health = r.json();
         assert_eq!(h.status, "UP");
         assert_eq!(h.components.len(), 2);
@@ -211,14 +211,14 @@ mod tests {
     fn a_failing_check_makes_it_unready_but_not_dead() {
         let client = app(Arc::new(AtomicBool::new(false))).test_client();
         let r = client.get("/ready").send();
-        assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
         let h: Health = r.json();
         assert_eq!(h.status, "DOWN");
         assert_eq!(h.components["db"].status, "DOWN");
         assert_eq!(h.components["db"].error.as_deref(), Some("connection refused"));
         assert_eq!(h.components["slow-cache"].status, "UP");
         // Liveness checks nothing external.
-        assert_eq!(client.get("/health").send().status, StatusCode::OK);
+        assert_eq!(client.get("/health").send().status(), StatusCode::OK);
     }
 
     #[test]
@@ -233,7 +233,7 @@ mod tests {
             .build();
         let started = std::time::Instant::now();
         let r = app.test_client().get("/ready").send();
-        assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert!(started.elapsed() < Duration::from_secs(5));
         assert_eq!(r.json::<Health>().components["hung"].error.as_deref(), Some("timed out"));
     }
@@ -243,12 +243,12 @@ mod tests {
         let app = app(Arc::new(AtomicBool::new(true)));
         let shutdown = app.shutdown_handle();
         let client = app.test_client();
-        assert_eq!(client.get("/ready").send().status, StatusCode::OK);
+        assert_eq!(client.get("/ready").send().status(), StatusCode::OK);
         shutdown.trigger();
         let r = client.get("/ready").send();
-        assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(r.json::<Health>().status, "OUT_OF_SERVICE");
-        assert_eq!(client.get("/health").send().status, StatusCode::OK, "still alive while draining");
+        assert_eq!(client.get("/health").send().status(), StatusCode::OK, "still alive while draining");
     }
 
     #[test]

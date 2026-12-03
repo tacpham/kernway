@@ -15,6 +15,11 @@ fn url() -> String {
 }
 
 fn run<F: std::future::Future<Output = ()>>(f: F) {
+    // Like the other driver tests: no server configured, nothing to test against.
+    if std::env::var_os("KERNWAY_PG_URL").is_none() {
+        eprintln!("skipped: KERNWAY_PG_URL is not set");
+        return;
+    }
     rt_core::Executor::new().unwrap().block_on(f).unwrap();
 }
 
@@ -161,6 +166,9 @@ fn a_bad_schema_file_fails_in_the_scratch_and_leaves_nothing_behind() {
 
 #[test]
 fn two_instances_syncing_at_once_apply_each_change_once() {
+    if std::env::var_os("KERNWAY_PG_URL").is_none() {
+        return; // no server configured (see `run`)
+    }
     let _turn = serial();
     let db = {
         let mut out = None;

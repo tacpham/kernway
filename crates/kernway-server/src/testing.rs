@@ -48,6 +48,15 @@ use crate::conn::h1::serve_connection;
 use crate::conn::Transport;
 use crate::dispatch::{dispatch, Dispatched};
 
+impl KernwayApp {
+    /// A [`TestClient`] for this app: requests go through the real connection
+    /// loop over an in-memory stream ([`TestClient::new`]).
+    #[must_use]
+    pub fn test_client(self) -> TestClient {
+        TestClient::new(self)
+    }
+}
+
 /// Sends requests to a built [`KernwayApp`] in process. See the
 /// [module docs](self).
 pub struct TestClient {
