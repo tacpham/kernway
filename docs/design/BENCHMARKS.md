@@ -512,6 +512,25 @@ margin (2–6×) is far outside shared-runner noise. The rest is reported, not
 gated. The same workflow runs every criterion micro-benchmark against main's
 previous results, so each run shows what changed since.
 
+A `--privileged` container is root with every capability, and that hides what
+an ordinary deployment meets: without `CAP_SYS_RESOURCE` pipe buffers count
+against `pipe-user-pages-soft` (64 MiB a user). The runner found it — uploads
+spliced through two-page pipes, some connections starved into 408s — where the
+privileged container could not. Check upload changes in a default container too
+(`docker run --cpuset-cpus 0-3 …`, server on two cores).
+
+**Soak** (`soak.sh`, nightly for 30 minutes in the same workflow, 3 minutes on
+a push to `main`): 32 connections of mixed traffic — plaintext, JSON, 1 MiB
+uploads and forms, downloads, pipelined pairs, `Expect: 100-continue` — and one
+request in eight abandoned mid-head, mid-body or mid-download. Every 20 s the
+traffic pauses and the server's RSS, descriptors, threads and leftover spool
+files are read from `/proc`; the run fails on any request that should have
+succeeded, or on a trend past the first round. Five minutes in a 4-CPU
+container: 4.5 M requests and 0.6 M aborts, 0 failures, RSS 20–32 MiB flat,
+23 threads throughout, no spool file left. Its first run found a race in the
+splice path (an `Expect: 100-continue` body arriving between an empty-socket
+EAGAIN and the peek read as a full pipe, and the upload was dropped).
+
 **Environment**: Docker Linux on an Apple Silicon Mac, 12 vCPUs, loopback, temp
 files on the container's overlay filesystem. The server runs on cores 0–5 and the
 load driver on 6–11 (`taskset`). 64 keep-alive connections, 1 s warm-up, 6 s per

@@ -277,7 +277,8 @@ pub(crate) async fn splice_body<T: Transport>(
                     filled += n;
                     left -= n;
                 }
-                Ok(Ok(Some(SpliceStep::PipeFull))) if filled > 0 => pipe_full = true,
+                // An empty pipe always has room: nothing to drain, try again.
+                Ok(Ok(Some(SpliceStep::PipeFull))) => pipe_full = filled > 0,
                 Ok(Ok(_) | Err(_)) => return Err(BodyFailure::Gone),
             }
             first = false;

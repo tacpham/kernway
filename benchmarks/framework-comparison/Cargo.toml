@@ -45,6 +45,10 @@ path = "src/bin/serve_actix.rs"
 name = "load"
 path = "src/bin/load.rs"
 
+[[bin]]
+name = "soak"
+path = "src/bin/soak.rs"
+
 [profile.release]
 opt-level = 3
 lto       = true

@@ -200,6 +200,11 @@ pub enum SpliceStep {
 /// The splice's I/O error, or `WouldBlock`.
 #[cfg(target_os = "linux")]
 pub fn splice_from_socket(socket: std::os::fd::RawFd, pipe: &SplicePipe, len: usize) -> io::Result<SpliceStep> {
+    // EAGAIN from an empty socket, then bytes arriving before the peek, would
+    // read as a full pipe: so a peek that finds bytes is followed by one more
+    // splice, and only an EAGAIN with bytes known to be waiting (they do not
+    // go away) is a full pipe.
+    let mut peeked = false;
     loop {
         // SAFETY: both fds are open; no offsets (a socket and a pipe have none).
         let n = unsafe {
@@ -216,7 +221,11 @@ pub fn splice_from_socket(socket: std::os::fd::RawFd, pipe: &SplicePipe, len: us
         match err.raw_os_error() {
             Some(libc::EINTR) => continue,
             // Either side may be the one that cannot go on: ask the socket.
-            Some(libc::EAGAIN) => return socket_has_bytes(socket).map(|_| SpliceStep::PipeFull),
+            Some(libc::EAGAIN) if peeked => return Ok(SpliceStep::PipeFull),
+            Some(libc::EAGAIN) => {
+                socket_has_bytes(socket)?;
+                peeked = true;
+            }
             _ => return Err(err),
         }
     }

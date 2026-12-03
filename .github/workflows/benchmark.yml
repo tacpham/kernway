@@ -4,6 +4,7 @@
 # - On every push to main, so each change leaves a measured record.
 # - On a pull request labelled `benchmark` (benchmarks take a while; ask for them).
 # - By hand (Actions → benchmark → Run workflow), with rounds and seconds to choose.
+# - Nightly, a 30-minute soak (resources sampled under mixed, hostile traffic).
 #
 # Results land in the run's summary page and as artifacts. Shared runners are
 # noisy, so the comparison gates only what is far outside that noise (Kernway
@@ -15,8 +16,13 @@ on:
     branches: [main]
   pull_request:
     types: [labeled, synchronize, opened, reopened]
+  schedule:
+    - cron: "17 2 * * *"
   workflow_dispatch:
     inputs:
+      soak_secs:
+        description: Soak duration in seconds
+        default: "300"
       rounds:
         description: Interleaved rounds per server
         default: "3"
@@ -34,7 +40,7 @@ concurrency:
 jobs:
   micro:
     name: micro-benchmarks (criterion)
-    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'benchmark')
+    if: github.event_name != 'schedule' && (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'benchmark'))
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -84,7 +90,7 @@ jobs:
 
   framework-comparison:
     name: vs axum and actix-web
-    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'benchmark')
+    if: github.event_name != 'schedule' && (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'benchmark'))
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -110,3 +116,27 @@ jobs:
             benchmarks/framework-comparison/bench.log
             benchmarks/framework-comparison/summary.md
           retention-days: 90
+
+  soak:
+    name: soak (resources under mixed traffic)
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'benchmark')
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        working-directory: benchmarks/framework-comparison
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: benchmarks/framework-comparison
+      - name: Soak
+        env:
+          # Nightly: half an hour. A push to main: three minutes.
+          SOAK_SECS: ${{ inputs.soak_secs || (github.event_name == 'schedule' && '1800') || '180' }}
+        run: ./soak.sh 2>&1 | tee soak.log | grep -v '^failed:'; test "${PIPESTATUS[0]}" = 0
+      - name: Summary
+        if: always()
+        run: |
+          { echo "### Soak"; echo; echo '```'; grep -E '^(round|SOAK)' soak.log || true; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
