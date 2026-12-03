@@ -102,6 +102,8 @@ pub struct AppBuilder {
     drain: Duration,
     /// Set with `limits`; otherwise read from `server.limits.*` at `build`.
     limits: Option<ServerLimits>,
+    /// Beans to swap in at `build`, after every other registration (`override_bean`).
+    overrides: Vec<BeanOverride>,
     /// The application config; loaded from disk + env at `build` if not provided.
     config: Option<Config>,
     /// Deferred typed-config bean registrations, run once the config is resolved.
@@ -114,6 +116,8 @@ pub struct AppBuilder {
 
 /// A deferred typed-config bean registration, run once the config is resolved.
 type ConfigBean = Box<dyn FnOnce(&Config, &mut AppContext)>;
+/// A bean swap queued by `override_bean`, applied at the end of `build`.
+type BeanOverride = Box<dyn FnOnce(&mut AppContext)>;
 /// A caller-supplied response builder for a caught handler panic.
 type PanicFn = Box<dyn Fn(&str) -> Response + Send + Sync>;
 /// A per-shard start hook (`on_shard_start`), given the shard index.
@@ -137,6 +141,7 @@ impl AppBuilder {
             keep_alive: KeepAliveConfig::default(),
             drain: rt_net::DEFAULT_DRAIN_TIMEOUT,
             limits: None,
+            overrides: Vec::new(),
             config: None,
             config_beans: Vec::new(),
             panic_handler: None,
@@ -235,6 +240,20 @@ impl AppBuilder {
     /// those keys apply, over the defaults.
     pub fn limits(mut self, limits: ServerLimits) -> Self {
         self.limits = Some(limits);
+        self
+    }
+
+    /// Make `instance` the only bean of type `T`, replacing whatever the
+    /// context or config registered — for tests, to swap a real dependency
+    /// (a mail sender, a payment gateway) for a fake.
+    ///
+    /// Applied last in [`build`](Self::build), whatever order the builder
+    /// calls come in. Handlers that resolve `T` per request
+    /// (`scope.get::<T>()`) see the replacement; a bean built before `build`
+    /// that already holds a `T` keeps the original — to replace a dependency
+    /// of such a bean, use `AppContext::replace_instance` before `refresh`.
+    pub fn override_bean<T: std::any::Any + Send + Sync + 'static>(mut self, instance: Arc<T>) -> Self {
+        self.overrides.push(Box::new(move |context| context.replace_instance(instance)));
         self
     }
 
@@ -395,6 +414,9 @@ impl AppBuilder {
             register(&config, &mut self.context);
         }
         let _ = self.context.register_instance::<Config>(Arc::new(config));
+        for apply in std::mem::take(&mut self.overrides) {
+            apply(&mut self.context);
+        }
         // The custom panic response (if any), as a bean the dispatch resolves.
         if let Some(handler) = self.panic_handler.take() {
             let _ = self
@@ -521,11 +543,11 @@ pub struct KernwayApp {
     shards: Option<usize>,
     drain: Duration,
     shutdown: Shutdown,
-    router: Arc<Router>,
-    context: Arc<AppContext>,
-    middlewares: Arc<Vec<Arc<dyn Middleware>>>,
-    static_files: Option<Arc<StaticFiles>>,
-    conn: Arc<ConnConfig>,
+    pub(crate) router: Arc<Router>,
+    pub(crate) context: Arc<AppContext>,
+    pub(crate) middlewares: Arc<Vec<Arc<dyn Middleware>>>,
+    pub(crate) static_files: Option<Arc<StaticFiles>>,
+    pub(crate) conn: Arc<ConnConfig>,
     shard_init: Option<ShardInit>,
 }
 
@@ -977,7 +999,7 @@ mod tests {
         let router = items_router();
         let response = block_on(handle(options("/items"), &router, &AppContext::new(), &[]));
         assert_eq!(response.status, StatusCode::NO_CONTENT);
-        assert_eq!(response.headers.get("allow").unwrap(), "GET, POST, OPTIONS");
+        assert_eq!(response.headers.get("allow").unwrap(), "GET, HEAD, POST, OPTIONS");
         assert!(response.body_bytes().is_empty());
 
         let response = block_on(handle(
@@ -1049,7 +1071,7 @@ mod tests {
             got.starts_with("HTTP/1.1 204 No Content\r\n"),
             "got {got:?}"
         );
-        assert!(got.contains("allow: GET, POST, OPTIONS\r\n"), "got {got:?}");
+        assert!(got.contains("allow: GET, HEAD, POST, OPTIONS\r\n"), "got {got:?}");
         assert!(got.ends_with("\r\n\r\n"), "204 carries no body: {got:?}");
     }
 
@@ -1166,7 +1188,7 @@ mod tests {
         let req = with_headers(options("/items"), &[("origin", "https://app.example")]);
         let r = block_on(handle(req, &items_router(), &AppContext::new(), &layers));
         assert_eq!(r.status, StatusCode::NO_CONTENT);
-        assert_eq!(r.headers.get("allow").unwrap(), "GET, POST, OPTIONS");
+        assert_eq!(r.headers.get("allow").unwrap(), "GET, HEAD, POST, OPTIONS");
         assert_eq!(
             r.headers.get("access-control-allow-origin").unwrap(),
             "https://app.example"

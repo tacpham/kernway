@@ -124,6 +124,20 @@ impl AppContext {
         )
     }
 
+    /// Make `instance` the only bean of type `T`, replacing any registered so
+    /// far and any queued component that would provide `T`.
+    ///
+    /// For tests: swap a real dependency (a payment gateway, a mail sender) for
+    /// a fake. Do it before [`refresh`](Self::refresh) so components that
+    /// depend on `T` are built with the replacement; a bean already built keeps
+    /// whatever it was given.
+    pub fn replace_instance<T: Any + Send + Sync + 'static>(&mut self, instance: Arc<T>) {
+        let type_id = TypeId::of::<T>();
+        self.pending.retain(|def| !def.provides.contains(&type_id));
+        let entry = BeanEntry::new(type_id, std::any::type_name::<T>(), BeanOrigin::User);
+        self.instances.insert(type_id, vec![(entry, instance as BeanInstance)]);
+    }
+
     /// Register with complete metadata (used by di-macro).
     ///
     /// Validates that `instance`'s concrete type matches `entry.type_id` — this is
@@ -552,6 +566,17 @@ impl Default for AppContext {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replace_instance_leaves_exactly_the_replacement() {
+        let mut ctx = AppContext::new();
+        ctx.register_instance::<String>(Arc::new("real".to_string())).unwrap();
+        ctx.replace_instance::<String>(Arc::new("fake".to_string()));
+        assert_eq!(*ctx.get::<String>().unwrap(), "fake", "one bean, not an ambiguous pair");
+        // With nothing registered before, it simply registers.
+        ctx.replace_instance::<u32>(Arc::new(7));
+        assert_eq!(*ctx.get::<u32>().unwrap(), 7);
+    }
 
     #[test]
     fn register_and_get_simple_bean() {

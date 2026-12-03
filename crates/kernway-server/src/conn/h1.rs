@@ -9,21 +9,19 @@ use std::time::{Duration, Instant};
 use di_core::AppContext;
 use kernway_core::{
     error::StatusCode,
-    response::{Body, Response, Upgraded, UpgradedRead, UpgradedWrite},
+    response::{Body, Response, Upgraded},
 };
 use kernway_http::{
     encode_head, encode_head_chunked, encode_response, parse_head, Connection, ParsedHead,
 };
 use kernway_static::StaticFiles;
 use rt_core::Shutdown;
-use rt_net::AsyncTcpStream;
 
 use crate::{
     limits::BodyClock,
     middleware::Middleware,
     router::Router,
 };
-use kernway_core::layer::BoxFuture;
 use crate::app::*;
 use crate::conn::*;
 use crate::dispatch::*;
@@ -43,8 +41,8 @@ use crate::dispatch::*;
 ///   must take;
 /// - [`KeepAliveConfig::max_requests`] — requests per connection, so buffers
 ///   and per-connection state are eventually reclaimed.
-pub(crate) async fn serve_connection(
-    mut stream: AsyncTcpStream,
+pub(crate) async fn serve_connection<T: Transport>(
+    mut stream: T,
     router: Arc<Router>,
     context: Arc<AppContext>,
     middlewares: Arc<Vec<Arc<dyn Middleware>>>,
@@ -62,7 +60,7 @@ pub(crate) async fn serve_connection(
     let mut served: u32 = 0;
     // The peer address is per-connection; stamp it on each request so the app can
     // resolve the real client (directly, or via forwarded headers behind a proxy).
-    let peer = stream.peer_addr().ok();
+    let peer = stream.peer_addr();
 
     loop {
         // --- Read the head, then the body (small → memory, large → temp file) ---
@@ -226,15 +224,17 @@ pub(crate) async fn serve_connection(
             // (2 x READ_CHUNK) for its whole lifetime.
             drop(buf);
             drop(chunk);
-            let (reader, writer) = stream.into_split();
+            let Some((reader, writer)) = stream.upgrade() else {
+                return;
+            };
             // Run the new protocol as its own task on this shard and let this
             // HTTP task end: awaiting it here would keep the whole suspended
             // `serve_connection` future (its locals and state machine, ~2 KiB)
             // alive next to the WebSocket for the connection's lifetime. The
             // socket's connection count travels with its halves.
             rt_core::spawn(on_upgrade(Upgraded {
-                reader: Box::new(UpgradeReader(reader)),
-                writer: Box::new(UpgradeWriter(writer)),
+                reader,
+                writer,
                 buffered,
                 remote_addr: peer,
             }));
@@ -265,7 +265,7 @@ pub(crate) async fn serve_connection(
 
 /// Answer with `status` and a plain-text reason, then close: what follows on
 /// this connection can no longer be trusted (or waited for).
-pub(crate) async fn refuse(stream: &mut AsyncTcpStream, status: StatusCode, why: &str, write_timeout: Duration) {
+pub(crate) async fn refuse<T: Transport>(stream: &mut T, status: StatusCode, why: &str, write_timeout: Duration) {
     let response = Response::new(status)
         .content_type("text/plain")
         .body(why.as_bytes().to_vec());
@@ -273,36 +273,10 @@ pub(crate) async fn refuse(stream: &mut AsyncTcpStream, status: StatusCode, why:
     close(stream);
 }
 
-/// The read half of an upgraded connection, as `kernway-core` sees it.
-pub(crate) struct UpgradeReader(rt_net::stream::TcpReadHalf);
-
-impl UpgradedRead for UpgradeReader {
-    fn read<'a>(&'a mut self, buf: &'a mut [u8]) -> BoxFuture<'a, io::Result<usize>> {
-        Box::pin(self.0.read(buf))
-    }
-}
-
-/// The write half of an upgraded connection, as `kernway-core` sees it.
-pub(crate) struct UpgradeWriter(rt_net::stream::TcpWriteHalf);
-
-impl UpgradedWrite for UpgradeWriter {
-    fn write_all<'a>(&'a mut self, buf: &'a [u8]) -> BoxFuture<'a, io::Result<()>> {
-        Box::pin(self.0.write_all(buf))
-    }
-
-    fn write_all_vectored<'a>(&'a mut self, bufs: &'a [&'a [u8]]) -> BoxFuture<'a, io::Result<()>> {
-        Box::pin(self.0.write_all_vectored(bufs))
-    }
-
-    fn shutdown(&mut self) {
-        let _ = self.0.shutdown(std::net::Shutdown::Write);
-    }
-}
-
 /// Half-close the write side so the peer sees EOF at once instead of waiting on
 /// its own timeout for the `connection: close` we announced.
-pub(crate) fn close(stream: &mut AsyncTcpStream) {
-    let _ = stream.shutdown(std::net::Shutdown::Write);
+pub(crate) fn close<T: Transport>(stream: &mut T) {
+    stream.shutdown_write();
 }
 
 /// Largest part of a response written under one [`ServerLimits::write_timeout`].
@@ -317,7 +291,7 @@ pub(crate) fn write_stalled() -> io::Error {
 }
 
 /// Write all of `bytes`, each [`WRITE_SLICE`] within `deadline`.
-pub(crate) async fn send(stream: &mut AsyncTcpStream, mut bytes: &[u8], deadline: Duration) -> io::Result<()> {
+pub(crate) async fn send<T: Transport>(stream: &mut T, mut bytes: &[u8], deadline: Duration) -> io::Result<()> {
     while !bytes.is_empty() {
         let n = bytes.len().min(WRITE_SLICE);
         rt_core::timeout(deadline, stream.write_all(&bytes[..n]))
@@ -331,7 +305,7 @@ pub(crate) async fn send(stream: &mut AsyncTcpStream, mut bytes: &[u8], deadline
 /// [`send`] for a head and an in-memory body: the head and the first slice
 /// leave in one vectored write, as before, so a small response is still one
 /// syscall.
-pub(crate) async fn send_head_body(stream: &mut AsyncTcpStream, head: &[u8], body: &[u8], deadline: Duration) -> io::Result<()> {
+pub(crate) async fn send_head_body<T: Transport>(stream: &mut T, head: &[u8], body: &[u8], deadline: Duration) -> io::Result<()> {
     let first = body.len().min(WRITE_SLICE);
     rt_core::timeout(deadline, stream.write_head_body(head, &body[..first]))
         .await
@@ -355,8 +329,8 @@ pub(crate) enum BodyFailure {
 
 /// Read the next part of a body into `chunk`, holding the client to the idle
 /// timeout for each pause and to the body's minimum rate overall.
-pub(crate) async fn read_body(
-    stream: &mut AsyncTcpStream,
+pub(crate) async fn read_body<T: Transport>(
+    stream: &mut T,
     chunk: &mut [u8],
     idle_timeout: Duration,
     clock: &mut BodyClock,
@@ -420,8 +394,8 @@ pub(crate) fn grow_spool(spool: &mut kernway_core::request::SpooledBody, more: u
 ///
 /// Consumes the head and exactly `content_length` body bytes from `buf`, leaving any
 /// pipelined bytes of the *next* request at the front of `buf`.
-pub(crate) async fn spool_body(
-    stream: &mut AsyncTcpStream,
+pub(crate) async fn spool_body<T: Transport>(
+    stream: &mut T,
     buf: &mut Vec<u8>,
     head_end: usize,
     content_length: usize,
@@ -476,8 +450,8 @@ pub(crate) async fn spool_body(
 
 /// Read and decode a `Transfer-Encoding: chunked` body that starts at `head_end` in
 /// `buf`. On return `buf` holds only the bytes after the body (a pipelined request).
-pub(crate) async fn read_chunked_body(
-    stream: &mut AsyncTcpStream,
+pub(crate) async fn read_chunked_body<T: Transport>(
+    stream: &mut T,
     buf: &mut Vec<u8>,
     head_end: usize,
     conn: &ConnConfig,
@@ -586,8 +560,8 @@ pub(crate) const FILE_CHUNK: usize = 256 * 1024;
 /// Write a response. An in-memory body goes out in one buffer (head and bytes
 /// coalesced); a [`Body::File`] streams — the head first, then the file in
 /// bounded chunks, each read on the blocking pool so it never stalls the shard.
-pub(crate) async fn write_response(
-    stream: &mut AsyncTcpStream,
+pub(crate) async fn write_response<T: Transport>(
+    stream: &mut T,
     response: &mut Response,
     connection: Connection,
     is_head: bool,
@@ -660,8 +634,8 @@ pub(crate) async fn write_response(
 /// The head — with its `Content-Length` — is already on the wire, so a read
 /// failure mid-stream cannot be signalled in band; the connection is simply
 /// closed (returning `Ok`, since there is nothing more to do).
-pub(crate) async fn stream_file(
-    stream: &mut AsyncTcpStream,
+pub(crate) async fn stream_file<T: Transport>(
+    stream: &mut T,
     path: std::path::PathBuf,
     range: Option<(u64, u64)>,
     len: u64,

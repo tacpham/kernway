@@ -33,7 +33,16 @@ pub(crate) fn run_handler(
     router: &Router,
     scope: &RequestScope,
 ) -> BoxFuture<'static, Response> {
-    match router.find(&req.method, &req.path) {
+    // A HEAD with no route of its own is answered by the GET route (RFC 9110
+    // §9.3.2): the handler runs as for GET, and the transport sends the headers
+    // without the body.
+    let found = router.find(&req.method, &req.path).or_else(|| {
+        req.method
+            .eq_ignore_ascii_case("HEAD")
+            .then(|| router.find("GET", &req.path))
+            .flatten()
+    });
+    match found {
         Some((handler, params)) => {
             let mut req = req;
             req.path_params = params;
@@ -51,6 +60,12 @@ pub(crate) fn run_handler(
             // A path no route serves is still a 404, OPTIONS or not.
             if methods.is_empty() && !server_wide {
                 return not_found(&req);
+            }
+            // GET implies HEAD (answered by the GET route): list it beside GET.
+            if !methods.iter().any(|m| m == "HEAD") {
+                if let Some(at) = methods.iter().position(|m| m == "GET") {
+                    methods.insert(at + 1, "HEAD".to_string());
+                }
             }
             if !methods.iter().any(|m| m == "OPTIONS") {
                 methods.push("OPTIONS".to_string());
