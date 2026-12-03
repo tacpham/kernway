@@ -136,7 +136,8 @@ fn a_raw_upload_arrives_intact_at_every_size_and_write_pattern() {
     let dir = spool_dir("raw");
     let port = start(dir.clone());
     let chunk = 8 * 1024;
-    for len in [1025, chunk - 1, chunk, chunk + 1, 3 * chunk + 5, 300_000] {
+    // 3.5 MB spans several 1 MiB splice pipes on Linux.
+    for len in [1025, chunk - 1, chunk, chunk + 1, 3 * chunk + 5, 300_000, 3_500_000] {
         let body = tricky(len, 3);
         for piece in [1 << 20, 1000, 8191] {
             let resp = exchange(port, &request("/up", "application/octet-stream", &body, true), piece);

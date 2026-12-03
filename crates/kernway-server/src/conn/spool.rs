@@ -50,6 +50,12 @@ impl PoolWriter {
         self.settle().await.map(drop)
     }
 
+    /// Wait for the write in flight, then hand the file back.
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn into_file(mut self) -> io::Result<File> {
+        self.settle().await.map(|(file, _)| file)
+    }
+
     async fn settle(&mut self) -> io::Result<(File, Vec<u8>)> {
         match self.pending.take() {
             Some(write) => {
@@ -213,3 +219,93 @@ pub(crate) async fn spool_form<T: Transport>(
     }
     Ok(parts)
 }
+
+/// What [`splice_body`] did.
+#[cfg(target_os = "linux")]
+pub(crate) enum Spliced {
+    /// The body is in the file.
+    Done,
+    /// This transport cannot splice; nothing was read. The file comes back.
+    Unsupported(File),
+}
+
+/// The Linux upload path: socket → pipe on the shard (non-blocking, no copy
+/// through user space), pipe → file on the blocking pool, two pipes so the
+/// shard fills one while the pool drains the other. A pool job only ever
+/// drains bytes already in a pipe, so a slow client never holds a pool thread.
+#[cfg(target_os = "linux")]
+pub(crate) async fn splice_body<T: Transport>(
+    stream: &mut T,
+    file: File,
+    offset: u64,
+    mut left: usize,
+    conn: &ConnConfig,
+    clock: &mut BodyClock,
+) -> Result<Spliced, BodyFailure> {
+    use rt_core::fs::SplicePipe;
+    use std::sync::Arc;
+
+    let (Ok(a), Ok(b)) = (SplicePipe::new(PIPE_BYTES), SplicePipe::new(PIPE_BYTES)) else {
+        return Ok(Spliced::Unsupported(file));
+    };
+    let file = Arc::new(file);
+    let cap = a.capacity().min(b.capacity());
+    let mut filling = Some(a);
+    let mut spare = Some(b);
+    let mut pending: Option<rt_core::Blocking<(SplicePipe, io::Result<()>)>> = None;
+    let mut filled = 0usize;
+    let mut drain_at = offset;
+    let mut first = true;
+    loop {
+        if left > 0 && filled < cap {
+            let pipe = filling.as_ref().expect("a pipe is always filling");
+            let want = (cap - filled).min(left);
+            match rt_core::timeout(conn.keep_alive.idle_timeout, stream.splice_into(pipe, want)).await {
+                Err(_) => return Err(super::h1::too_slow()),
+                Ok(Ok(None)) if first => {
+                    drop(filling);
+                    let file = Arc::try_unwrap(file).map_err(|_| spool_failed(&io::Error::other("file still shared")))?;
+                    return Ok(Spliced::Unsupported(file));
+                }
+                Ok(Ok(Some(n))) if n > 0 => {
+                    if !clock.record(n) {
+                        return Err(super::h1::too_slow());
+                    }
+                    filled += n;
+                    left -= n;
+                }
+                Ok(Ok(_) | Err(_)) => return Err(BodyFailure::Gone),
+            }
+            first = false;
+        }
+        if filled == cap || (left == 0 && filled > 0) {
+            if let Some(job) = pending.take() {
+                let (pipe, result) = job.await.ok_or_else(|| spool_failed(&io::Error::other("blocking pool unavailable")))?;
+                result.map_err(|e| spool_failed(&e))?;
+                spare = Some(pipe);
+            }
+            let pipe = filling.take().expect("a pipe is always filling");
+            let (file, at, len) = (Arc::clone(&file), drain_at, filled);
+            pending = Some(rt_core::spawn_blocking(move || {
+                let result = pipe.drain_to_file(&file, at, len);
+                (pipe, result)
+            }));
+            drain_at += filled as u64;
+            filled = 0;
+            filling = spare.take();
+        }
+        if left == 0 && filled == 0 {
+            break;
+        }
+    }
+    if let Some(job) = pending.take() {
+        let (_, result) = job.await.ok_or_else(|| spool_failed(&io::Error::other("blocking pool unavailable")))?;
+        result.map_err(|e| spool_failed(&e))?;
+    }
+    Ok(Spliced::Done)
+}
+
+/// Bytes one splice pipe holds: the most an unprivileged process may ask
+/// for by default (`/proc/sys/fs/pipe-max-size`).
+#[cfg(target_os = "linux")]
+const PIPE_BYTES: usize = 1024 * 1024;

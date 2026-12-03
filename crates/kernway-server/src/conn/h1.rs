@@ -453,6 +453,30 @@ pub(crate) async fn spool_body<T: Transport>(
     let mut written = from_buf - filled; // handed to the writer
 
     let mut clock = BodyClock::start(&conn.limits);
+    // Linux, plain TCP: the rest of the body never passes through user space.
+    #[cfg(target_os = "linux")]
+    if written + filled < content_length {
+        let head_bytes = filled;
+        if head_bytes > 0 {
+            chunk = writer.write(chunk, head_bytes).await.map_err(|e| spool_failed(&e))?;
+            chunk.resize(cap, 0);
+        }
+        let file = writer.into_file().await.map_err(|e| spool_failed(&e))?;
+        let at = (written + head_bytes) as u64;
+        let left = content_length - written - head_bytes;
+        match super::spool::splice_body(stream, file, at, left, conn, &mut clock).await? {
+            super::spool::Spliced::Done => {
+                spool.len = content_length as u64;
+                return Ok(spool);
+            }
+            super::spool::Spliced::Unsupported(file) => {
+                writer = super::spool::PoolWriter::new(file);
+                written += head_bytes;
+                filled = 0;
+                // The writer appends; the file's cursor is at `written` already.
+            }
+        }
+    }
     while written + filled < content_length {
         let n = read_body(stream, &mut chunk[filled..], conn.keep_alive.idle_timeout, &mut clock).await?;
         let take = (content_length - written - filled).min(n);

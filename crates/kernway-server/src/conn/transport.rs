@@ -28,6 +28,14 @@ pub(crate) trait Transport: Sized {
         let _ = (file, offset, len);
         Ok(None)
     }
+    /// Move up to `len` body bytes into `pipe` without copying them through
+    /// user space, if this transport can (plain TCP on Linux). `Ok(None)`:
+    /// it cannot — read into a buffer instead.
+    #[cfg(target_os = "linux")]
+    async fn splice_into(&mut self, pipe: &rt_core::fs::SplicePipe, len: usize) -> io::Result<Option<usize>> {
+        let _ = (pipe, len);
+        Ok(None)
+    }
     /// Signal end of stream to the peer; reading may continue.
     fn shutdown_write(&mut self);
     /// The client's address, if there is one.
@@ -55,6 +63,11 @@ impl Transport for AsyncTcpStream {
             Err(e) if e.kind() == io::ErrorKind::Unsupported => Ok(None),
             other => other.map(Some),
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn splice_into(&mut self, pipe: &rt_core::fs::SplicePipe, len: usize) -> io::Result<Option<usize>> {
+        AsyncTcpStream::splice_into(self, pipe, len).await.map(Some)
     }
 
     fn shutdown_write(&mut self) {

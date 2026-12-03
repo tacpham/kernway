@@ -190,6 +190,20 @@ impl AsyncTcpStream {
         }
     }
 
+    /// Move up to `len` bytes from this socket into `pipe` without copying
+    /// them through user space, waiting until some arrive. `Ok(0)`: the peer
+    /// closed. Never ask for more than the pipe has room for.
+    #[cfg(target_os = "linux")]
+    pub async fn splice_into(&mut self, pipe: &rt_core::fs::SplicePipe, len: usize) -> io::Result<usize> {
+        use std::os::fd::AsRawFd;
+        loop {
+            match rt_core::fs::splice_from_socket(self.inner.as_raw_fd(), pipe, len) {
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => self.park(Direction::Read).await?,
+                other => return other,
+            }
+        }
+    }
+
     /// Send up to `len` bytes of `file` from `offset` straight from the page
     /// cache to this socket — no copy through user space — waiting until the
     /// socket can take some. Returns the bytes sent (at least one, unless the

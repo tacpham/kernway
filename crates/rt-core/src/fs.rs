@@ -87,6 +87,116 @@ pub fn send_file(socket: std::os::fd::RawFd, file: &File, offset: u64, len: usiz
     imp::send_file(socket, file, offset, len)
 }
 
+/// A kernel pipe used to move bytes between a socket and a file without
+/// copying them through user space (`splice`, Linux). Holds up to
+/// [`capacity`](Self::capacity) bytes.
+#[cfg(target_os = "linux")]
+pub struct SplicePipe {
+    read: std::os::fd::OwnedFd,
+    write: std::os::fd::OwnedFd,
+    capacity: usize,
+}
+
+#[cfg(target_os = "linux")]
+impl SplicePipe {
+    /// A pipe holding up to `want` bytes — the kernel may grant less (an
+    /// unprivileged process is capped at `/proc/sys/fs/pipe-max-size`, 1 MiB
+    /// by default); [`capacity`](Self::capacity) says what it got.
+    ///
+    /// # Errors
+    /// The pipe could not be created.
+    pub fn new(want: usize) -> io::Result<Self> {
+        use std::os::fd::{FromRawFd, OwnedFd};
+        let mut fds = [0; 2];
+        // SAFETY: `fds` has room for the two descriptors pipe2 writes.
+        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: both descriptors were just created and are owned only here.
+        let (read, write) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+        let want = libc::c_int::try_from(want).unwrap_or(libc::c_int::MAX);
+        // SAFETY: fcntl on an owned pipe fd; failure just leaves the default size.
+        let granted = unsafe {
+            libc::fcntl(fds[1], libc::F_SETPIPE_SZ, want);
+            libc::fcntl(fds[1], libc::F_GETPIPE_SZ)
+        };
+        let capacity = usize::try_from(granted).unwrap_or(64 * 1024).max(4096);
+        Ok(Self { read, write, capacity })
+    }
+
+    /// How many bytes the pipe holds when full.
+    #[must_use]
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    /// The write end, for splicing a socket into the pipe.
+    #[must_use]
+    pub fn write_fd(&self) -> std::os::fd::RawFd {
+        use std::os::fd::AsRawFd;
+        self.write.as_raw_fd()
+    }
+
+    /// Move exactly `len` bytes, already in the pipe, into `file` at
+    /// `offset`. Blocking (the file side may wait for the disk): run it on
+    /// the blocking pool.
+    ///
+    /// # Errors
+    /// The splice's I/O error, or `UnexpectedEof` if the pipe held less.
+    pub fn drain_to_file(&self, file: &File, mut offset: u64, mut len: usize) -> io::Result<()> {
+        use std::os::fd::AsRawFd;
+        while len > 0 {
+            let mut off = libc::loff_t::try_from(offset).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+            // SAFETY: both fds are open; `off` is a live local the call updates.
+            let n = unsafe {
+                libc::splice(self.read.as_raw_fd(), std::ptr::null_mut(), file.as_raw_fd(), &mut off, len, libc::SPLICE_F_MOVE)
+            };
+            if n < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err);
+            }
+            if n == 0 {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            #[allow(clippy::cast_sign_loss)] // checked positive
+            let n = n as usize;
+            len -= n;
+            offset += n as u64;
+        }
+        Ok(())
+    }
+}
+
+/// Move up to `len` bytes from the non-blocking socket `socket` into `pipe`
+/// without copying them through user space. `Ok(0)`: the peer closed;
+/// [`WouldBlock`](io::ErrorKind::WouldBlock): nothing to read yet (or the
+/// pipe is full — callers never ask for more than it has room for).
+///
+/// # Errors
+/// The splice's I/O error, or `WouldBlock`.
+#[cfg(target_os = "linux")]
+pub fn splice_from_socket(socket: std::os::fd::RawFd, pipe: &SplicePipe, len: usize) -> io::Result<usize> {
+    loop {
+        // SAFETY: both fds are open; no offsets (a socket and a pipe have none).
+        let n = unsafe {
+            libc::splice(socket, std::ptr::null_mut(), pipe.write_fd(), std::ptr::null_mut(), len, libc::SPLICE_F_MOVE | libc::SPLICE_F_NONBLOCK)
+        };
+        if n >= 0 {
+            #[allow(clippy::cast_sign_loss)] // checked non-negative
+            return Ok(n as usize);
+        }
+        let err = io::Error::last_os_error();
+        match err.raw_os_error() {
+            Some(libc::EINTR) => continue,
+            Some(libc::EAGAIN) => return Err(io::ErrorKind::WouldBlock.into()),
+            _ => return Err(err),
+        }
+    }
+}
+
 #[cfg(unix)]
 mod imp {
     use std::fs::File;
@@ -333,6 +443,44 @@ mod tests {
         read_at(&file, &mut one, 0).unwrap();
         let warm = r.resident(0, 1 << 20);
         assert!(warm > 0 && warm < 1 << 20, "a 1-byte read warmed {warm} bytes");
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// Bytes go socket → pipe → file at the right offset, untouched; an
+    /// empty socket says `WouldBlock`, a closed one `0`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn splice_moves_socket_bytes_into_a_file() {
+        use std::io::Write as _;
+        use std::os::fd::AsRawFd;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut tx = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (rx, _) = listener.accept().unwrap();
+        rx.set_nonblocking(true).unwrap();
+        let pipe = SplicePipe::new(1 << 20).unwrap();
+        assert!(pipe.capacity() >= 4096);
+        let err = splice_from_socket(rx.as_raw_fd(), &pipe, pipe.capacity()).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+        let data: Vec<u8> = (0..50_000u32).map(|i| (i % 249) as u8).collect();
+        tx.write_all(&data).unwrap();
+        drop(tx);
+        let (path, _) = file_with("splice", b"");
+        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        let mut moved = 0;
+        loop {
+            match splice_from_socket(rx.as_raw_fd(), &pipe, pipe.capacity().min(data.len() + 1 - moved)) {
+                Ok(0) => break,
+                Ok(n) => {
+                    pipe.drain_to_file(&file, 10 + moved as u64, n).unwrap();
+                    moved += n;
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => std::thread::sleep(std::time::Duration::from_millis(5)),
+                Err(e) => panic!("{e}"),
+            }
+        }
+        assert_eq!(moved, data.len());
+        let written = std::fs::read(&path).unwrap();
+        assert_eq!(&written[10..], &data[..]);
         std::fs::remove_file(&path).ok();
     }
 
