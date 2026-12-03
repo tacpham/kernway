@@ -561,6 +561,76 @@ and 1.3–1.9× axum; on large bodies it is
   the whole body, read it back and wrote the part again: it measured 0.22× the
   best incumbent; it is now 1.21× axum.
 
+### Using what each platform offers
+
+The table above is Kernway doing what the incumbents do, better. The next step
+was to stop doing what they do: Kernway owns its runtime, so each I/O path asks
+the platform what it supports and takes the best route there. What the Docker
+Linux environment (kernel 7.0, default seccomp) turned out to offer, probed per
+file system rather than assumed:
+
+| | overlayfs (container root, `/tmp`) | ext4 volume | tmpfs |
+|---|---|---|---|
+| `preadv2(RWF_NOWAIT)` | refused | yes | refused |
+| `cachestat` | wrong (always 0 pages) | yes | yes |
+| `mmap` + `mincore` | **right** | right | right |
+| `sendfile`, `splice`, `copy_file_range` | yes | yes | yes |
+| io_uring | **blocked by Docker's default seccomp** (EPERM; `--privileged` only) | | |
+
+So io_uring is not a foundation a framework can assume in a container, and the
+residency check that is right everywhere is `mincore`. What was built on that:
+
+- **Downloads: zero-copy from the page cache.** `rt_core::fs::Residency` asks
+  which run of the file is in memory (`mincore`; tmpfs needs no check) and the
+  shard `sendfile`s that run straight to the socket (Linux and macOS), reads it
+  in place for TLS, and sends only cold ranges through the blocking pool.
+  Docker overlay, 3 interleaved rounds: **59.8 GB/s** (axum 9.7, actix 7.9) —
+  6.2× axum, up from 17.1 with buffered reads.
+- **Connection placement.** The shard that accepts a connection hands it to the
+  least-loaded shard (open connections plus hand-offs in flight) before any task
+  exists for it. On Linux it evens out the `SO_REUSEPORT` hash: requests per
+  connection in one download run went from 158–854 to 134–212, p99 from 285 to
+  77 ms. On macOS, whose `SO_REUSEPORT` does not balance (the last listener bound
+  takes every connection), one listener plus placement now uses every shard —
+  before, a Kernway server on a Mac served from one core.
+- **Uploads: `splice` socket → pipe → file (Linux).** The body never passes
+  through user space: the shard splices the socket into a 1 MiB pipe while a
+  bounded pool job splices the other pipe into the spool file. A/B in one
+  container, same build: **16.1 GB/s vs 8.7** without splice (256 KiB pipes:
+  12.6; 64 KiB: 8.3 — the pipe size is the lever).
+
+**Measurement noise, said plainly.** Upload and multipart write and delete
+8 MiB files on a virtual disk mounted with `discard`: every delete is a TRIM to
+the host, and runs drift over minutes for every server alike (Kernway *without*
+splice fell from 8.3 to 3.2 GB/s across four consecutive runs). A later full
+5-round comparison ran while the host's load average was 12–17 from other work
+and every server lost a third to half of its throughput (actix json 558k → 299k);
+it is not quoted. Interleaving keeps the comparison fair; absolute numbers need
+a quiet machine — the dedicated CI box is still to come.
+
+### macOS, natively
+
+Same three servers and driver on the Mac itself (Apple Silicon, 8 performance +
+4 efficiency cores, a loaded desktop), 3 interleaved rounds, 64 connections:
+
+| Workload | Kernway | axum | actix-web |
+|---|---|---|---|
+| `download` (32 MiB) | **6.35 GB/s** | 3.70 | 3.51 |
+| `upload` (8 MiB → disk) | **0.89 GB/s** | 0.68 | 0.60 |
+| `multipart` (8 MiB → disk) | **0.82 GB/s** | 0.42 | 0.41 |
+| `json` | 102k req/s | 101k | 102k |
+| `plaintext` | 103k req/s | **125k** | 103k |
+
+Small requests hit a ceiling of the macOS loopback stack, not of the servers:
+two load drivers together got no more than one (≈100k in total, all three
+servers). Under that ceiling *fewer* threads do better — Kernway plaintext went
+127k / 111k / 107k / 105k / 93–102k at 2 / 4 / 6 / 8 / 12 shards, and axum
+gained the same way from fewer Tokio workers — because the threads contend in
+the kernel rather than add work done. A user-interactive QoS class (to keep
+shards on performance cores) made no difference measurable through the noise and
+was not kept. macOS is a development platform for Kernway; its default stays one
+shard per CPU.
+
 Caveats:
 
 - **Closed-loop latency.** Each connection sends its next request only after the

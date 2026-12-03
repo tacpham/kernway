@@ -36,6 +36,7 @@ fn main() -> std::io::Result<()> {
         // Small threshold so an upload streams to disk — the realistic large-body path.
         .max_inmemory_body(64 * 1024)
         // Experiments only: the default is what the comparison measures.
+        .workers(std::env::var("KW_SHARDS").ok().and_then(|s| s.parse().ok()).unwrap_or_else(rt_core_default_shards))
         .file_chunk_size(std::env::var("KW_FILE_CHUNK").ok().and_then(|s| s.parse().ok()).unwrap_or(256 * 1024))
         .get("/download", move |_req: Request, _s: &RequestScope| {
             let path = dl_path.clone();
@@ -76,4 +77,9 @@ fn main() -> std::io::Result<()> {
         })
         .build()
         .run()
+}
+
+/// One shard per CPU — what Kernway does when `KW_SHARDS` is not set.
+fn rt_core_default_shards() -> usize {
+    std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get)
 }

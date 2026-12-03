@@ -288,7 +288,7 @@ build. Full table and reproduction steps in
 | kernleaf render vs minijinja | 2.22× faster |
 | Precompressed static negotiation overhead | ~200 ns; −50–55% payload |
 | End-to-end JSON / plaintext req/s, 64 conns (vs axum / actix-web) | 1.72× / 1.91× axum; 1.02× / 1.02× actix (level) |
-| File download / upload / multipart throughput (vs best of axum, actix) | **1.74× / 1.24× / 1.21×**, with a lower p99 |
+| File download / upload / multipart throughput (vs best of axum, actix) | **6.2×** (zero-copy `sendfile`) / **1.24×** (≈2× with `splice`, A/B) / **1.21×**, with a lower p99 |
 
 Measured against the incumbent, not just ourselves. The router is a radix trie
 tuned over three rounds against `matchit` (axum's): **static routing is within

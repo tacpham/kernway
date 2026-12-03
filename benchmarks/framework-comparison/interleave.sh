@@ -16,7 +16,7 @@ SECS=${SECS:-10}
 WARM=${WARM:-1}
 FILE_MIB=${FILE_MIB:-32}       # /download file size
 PAYLOAD_MIB=${PAYLOAD_MIB:-8}  # upload / multipart body size
-NCPU=$(nproc)
+NCPU=$(nproc 2>/dev/null || sysctl -n hw.ncpu)
 if [ "${SPLIT:-1}" = 1 ] && command -v taskset >/dev/null && [ "$NCPU" -ge 2 ]; then
   HALF=$((NCPU / 2))
   ON_SERVER="taskset -c 0-$((HALF - 1))"; ON_LOAD="taskset -c $HALF-$((NCPU - 1))"
