@@ -101,6 +101,9 @@ pub struct AppBuilder {
     pin_shards: Option<bool>,
     /// Set with `access_log`; otherwise read from `server.access-log` at `build`.
     access_log: Option<crate::access_log::AccessLog>,
+    /// Set with `tls_files` / `tls_config`; otherwise read from `server.tls.*` at `build`.
+    #[cfg(feature = "tls")]
+    tls: Option<crate::tls::TlsSource>,
     keep_alive: KeepAliveConfig,
     drain: Duration,
     /// Set with `limits`; otherwise read from `server.limits.*` at `build`.
@@ -143,6 +146,8 @@ impl AppBuilder {
             shards: None,
             pin_shards: None,
             access_log: None,
+            #[cfg(feature = "tls")]
+            tls: None,
             keep_alive: KeepAliveConfig::default(),
             drain: rt_net::DEFAULT_DRAIN_TIMEOUT,
             limits: None,
@@ -390,6 +395,25 @@ impl AppBuilder {
         self
     }
 
+    /// Serve HTTPS with the certificate chain and key in these PEM files
+    /// (read when the server starts; it does not start if they cannot be
+    /// used). See [`crate::tls`]. Overrides `server.tls.*`.
+    #[cfg(feature = "tls")]
+    pub fn tls_files(mut self, cert: impl Into<std::path::PathBuf>, key: impl Into<std::path::PathBuf>) -> Self {
+        self.tls = Some(crate::tls::TlsSource::Files { cert: cert.into(), key: key.into(), client_ca: None });
+        self
+    }
+
+    /// Serve HTTPS with a TLS config you built — any rustls
+    /// [`ServerConfig`](crate::tls::ServerConfig): several certificates by
+    /// SNI, a resolver that reloads them, mutual TLS, chosen versions. Used as
+    /// it is (set its `alpn_protocols` to `[b"http/1.1"]` to negotiate ALPN).
+    #[cfg(feature = "tls")]
+    pub fn tls_config(mut self, config: Arc<crate::tls::ServerConfig>) -> Self {
+        self.tls = Some(crate::tls::TlsSource::Config(config));
+        self
+    }
+
     /// Register a GET route.
     pub fn get<M>(mut self, pattern: &str, handler: impl crate::router::IntoHandler<M>) -> Self {
         self.router.add("GET", pattern, handler.into_handler());
@@ -447,6 +471,8 @@ impl AppBuilder {
             .or_else(|| config.get_str("server.pin_shards").map(|v| v.trim() == "true"))
             .unwrap_or(false);
         let access_log = self.access_log.take().or_else(|| access_log_from_config(&config));
+        #[cfg(feature = "tls")]
+        let tls = self.tls.take().or_else(|| crate::tls::TlsSource::from_config(&config));
         if !self.addr_explicit {
             if let Some(addr) = address_from_config(&config) {
                 self.addr = addr;
@@ -489,6 +515,8 @@ impl AppBuilder {
                 ..ConnConfig::new(self.keep_alive, self.file_chunk, self.upload, limits)
             }),
             shard_init: self.shard_init,
+            #[cfg(feature = "tls")]
+            tls,
         }
     }
 }
@@ -662,6 +690,8 @@ pub struct KernwayApp {
     pub(crate) static_files: Option<Arc<StaticFiles>>,
     pub(crate) conn: Arc<ConnConfig>,
     shard_init: Option<ShardInit>,
+    #[cfg(feature = "tls")]
+    tls: Option<crate::tls::TlsSource>,
 }
 
 impl KernwayApp {
@@ -743,7 +773,13 @@ impl KernwayApp {
         // Before the shards start: only executors created after this are watched.
         rt_core::watch_slow_polls(SLOW_POLL, report_slow_poll);
 
-        println!("🚀  Kernway listening on http://{addr}");
+        #[cfg(feature = "tls")]
+        let tls = self.tls.map(crate::tls::TlsSource::resolve).transpose()?;
+        #[cfg(feature = "tls")]
+        let scheme = if tls.is_some() { "https" } else { "http" };
+        #[cfg(not(feature = "tls"))]
+        let scheme = "http";
+        println!("🚀  Kernway listening on {scheme}://{addr}");
         println!("     {} shard(s), press Ctrl+C to stop\n", config.shards);
 
         let router = Arc::clone(&self.router);
@@ -767,7 +803,19 @@ impl KernwayApp {
             let static_files = static_files.clone();
             let conn = Arc::clone(&conn);
             let shutdown = shutdown.clone();
+            #[cfg(feature = "tls")]
+            let tls = tls.clone();
             async move {
+                #[cfg(feature = "tls")]
+                if let Some(tls) = tls {
+                    // A client that stalls mid-handshake is let go like one
+                    // that stalls mid-head.
+                    let accept = kernway_tls::ServerTlsStream::accept(stream, tls);
+                    if let Ok(Ok(stream)) = rt_core::timeout(conn.limits.head_timeout, accept).await {
+                        serve_connection(stream, router, context, middlewares, static_files, conn, shutdown).await;
+                    }
+                    return;
+                }
                 serve_connection(stream, router, context, middlewares, static_files, conn, shutdown).await;
             }
         });

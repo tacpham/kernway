@@ -1,5 +1,6 @@
-//! Client TLS on the Kernway runtime: `rustls` driven over the async socket
-//! ([`AsyncTlsStream`]) plus the [`ClientConfig`]s to drive it with.
+//! TLS on the Kernway runtime: `rustls` driven over the async socket — dialing
+//! ([`AsyncTlsStream`], with the [`ClientConfig`]s to drive it) and accepting
+//! ([`ServerTlsStream`], with [`server_config`]).
 //!
 //! Shared by the HTTP client (`https://`) and the MySQL driver (which upgrades an
 //! already-open plaintext connection to TLS mid-handshake — hence
@@ -30,10 +31,11 @@ use rustls::client::WebPkiServerVerifier;
 use rustls::crypto::{verify_tls12_signature, verify_tls13_signature, CryptoProvider};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
-use rustls::{CertificateError, ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme};
+use rustls::server::WebPkiClientVerifier;
+use rustls::{CertificateError, ClientConfig, DigitallySignedStruct, RootCertStore, ServerConfig, SignatureScheme};
 
 pub use rustls;
-pub use stream::AsyncTlsStream;
+pub use stream::{AsyncTlsStream, ServerTlsStream, TlsReadHalf, TlsStream, TlsWriteHalf};
 
 /// How much of the server certificate to check. See the [crate docs](crate).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -129,6 +131,57 @@ pub fn client_config_versions(
             wants_cert.with_client_auth_cert(certs, key).map_err(|e| bad("client certificate / key pair", &e))?
         }
     };
+    Ok(Arc::new(config))
+}
+
+/// What a server presents, and whom it lets in.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ServerIdentity<'a> {
+    /// The certificate chain, leaf first, PEM.
+    pub cert_pem: &'a [u8],
+    /// The private key (PKCS#8, PKCS#1 or SEC1), PEM.
+    pub key_pem: &'a [u8],
+    /// Require a client certificate issued by one of these CAs (mutual TLS).
+    /// `None`: no client certificate is asked for.
+    pub client_ca_pem: Option<&'a [u8]>,
+}
+
+/// A server config presenting `identity`, offering the ALPN protocols in
+/// `alpn` in order of preference (`&[b"h2", b"http/1.1"]`; empty: no ALPN).
+///
+/// TLS 1.2 and 1.3, rustls's safe defaults. Sessions resume: TLS 1.3 by
+/// stateless tickets (keys rotated every six hours), TLS 1.2 by an
+/// in-memory cache — a returning client skips the certificate and the key
+/// exchange's signature, the dearest part of a handshake.
+///
+/// For anything else — several certificates chosen by SNI, other versions,
+/// a certificate reloaded without a restart — build a [`ServerConfig`]
+/// yourself; [`ServerTlsStream`] takes any.
+pub fn server_config(identity: ServerIdentity<'_>, alpn: &[&[u8]]) -> io::Result<Arc<ServerConfig>> {
+    let bad = |what: &str, e: &dyn std::fmt::Display| io::Error::new(io::ErrorKind::InvalidData, format!("bad {what}: {e}"));
+    let certs = CertificateDer::pem_slice_iter(identity.cert_pem)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| bad("certificate PEM", &e))?;
+    if certs.is_empty() {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "no certificate in the certificate PEM"));
+    }
+    let key = PrivateKeyDer::from_pem_slice(identity.key_pem).map_err(|e| bad("key PEM", &e))?;
+    let builder = ServerConfig::builder_with_provider(provider())
+        .with_safe_default_protocol_versions()
+        .map_err(io::Error::other)?;
+    let builder = match identity.client_ca_pem {
+        None => builder.with_no_client_auth(),
+        Some(pem) => {
+            let verifier = WebPkiClientVerifier::builder_with_provider(Arc::new(root_store(Some(pem))?), provider())
+                .build()
+                .map_err(io::Error::other)?;
+            builder.with_client_cert_verifier(verifier)
+        }
+    };
+    let mut config = builder.with_single_cert(certs, key).map_err(|e| bad("certificate / key pair", &e))?;
+    config.alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect();
+    config.ticketer = rustls::crypto::ring::Ticketer::new().map_err(io::Error::other)?;
+    config.session_storage = rustls::server::ServerSessionMemoryCache::new(4096);
     Ok(Arc::new(config))
 }
 

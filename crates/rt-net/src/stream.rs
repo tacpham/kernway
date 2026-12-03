@@ -179,6 +179,19 @@ impl AsyncTcpStream {
         Ok(())
     }
 
+    /// Write what the socket takes now, without waiting: `Err` of kind
+    /// [`WouldBlock`](io::ErrorKind::WouldBlock) when its buffer is full. For
+    /// a last word on a connection being dropped (a TLS `close_notify`).
+    pub fn try_write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        loop {
+            match self.inner.write(buf) {
+                Err(e) if would_block(&e) => return Err(io::ErrorKind::WouldBlock.into()),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                other => return other,
+            }
+        }
+    }
+
     /// Write from `buf`, returning the number of bytes accepted (may be short).
     pub async fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         loop {

@@ -110,3 +110,65 @@ impl UpgradedWrite for UpgradeWriter {
         let _ = self.0.shutdown(std::net::Shutdown::Write);
     }
 }
+
+#[cfg(feature = "tls")]
+mod tls {
+    use super::{BoxFuture, SocketAddr, Transport, UpgradedRead, UpgradedWrite};
+    use kernway_tls::rustls::ServerConnection;
+    use kernway_tls::{ServerTlsStream, TlsReadHalf, TlsWriteHalf};
+    use std::io;
+
+    /// HTTP over TLS. No `sendfile` or `splice`: the bytes must pass through
+    /// user space to be encrypted, so files and uploads take the buffered path.
+    impl Transport for ServerTlsStream {
+        async fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            ServerTlsStream::read(self, buf).await
+        }
+
+        async fn write_all(&mut self, buf: &[u8]) -> io::Result<()> {
+            ServerTlsStream::write_all(self, buf).await
+        }
+
+        async fn write_head_body(&mut self, head: &[u8], body: &[u8]) -> io::Result<()> {
+            // One set of records, one socket write.
+            self.write_all_vectored(&[head, body]).await
+        }
+
+        fn shutdown_write(&mut self) {
+            self.close_now();
+        }
+
+        fn peer_addr(&self) -> Option<SocketAddr> {
+            self.get_ref().peer_addr().ok()
+        }
+
+        fn upgrade(self) -> Option<(Box<dyn UpgradedRead>, Box<dyn UpgradedWrite>)> {
+            let (read, write) = self.into_split();
+            Some((Box::new(TlsUpgradeReader(read)), Box::new(TlsUpgradeWriter(write))))
+        }
+    }
+
+    struct TlsUpgradeReader(TlsReadHalf<ServerConnection>);
+
+    impl UpgradedRead for TlsUpgradeReader {
+        fn read<'a>(&'a mut self, buf: &'a mut [u8]) -> BoxFuture<'a, io::Result<usize>> {
+            Box::pin(self.0.read(buf))
+        }
+    }
+
+    struct TlsUpgradeWriter(TlsWriteHalf<ServerConnection>);
+
+    impl UpgradedWrite for TlsUpgradeWriter {
+        fn write_all<'a>(&'a mut self, buf: &'a [u8]) -> BoxFuture<'a, io::Result<()>> {
+            Box::pin(self.0.write_all(buf))
+        }
+
+        fn write_all_vectored<'a>(&'a mut self, bufs: &'a [&'a [u8]]) -> BoxFuture<'a, io::Result<()>> {
+            Box::pin(self.0.write_all_vectored(bufs))
+        }
+
+        fn shutdown(&mut self) {
+            let _ = self.0.shutdown();
+        }
+    }
+}

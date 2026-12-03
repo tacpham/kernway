@@ -246,7 +246,6 @@ Report: [`docs/acceptance/ws.md`](acceptance/ws.md) · catalog: `acceptance/ws.f
 |---|---|---|---|
 | Compression | Real compression with a server window below 15 bits | Not built | miniz_oxide (flate2's pure-Rust backend) compresses with a 32 KiB window only; such clients — browsers never ask — get stored blocks |
 | Compression | PreparedMessage broadcasts compressed | Not built | a shared frame cannot use each connection's own compressor; broadcasts go uncompressed (RFC 7692 lets every message choose) |
-| Transport | wss:// (TLS) on the server itself | Not built | kernway-server has no TLS listener yet; terminate TLS at a reverse proxy |
 | Transport | WebSockets over HTTP/2 (RFC 8441, extended CONNECT) | Not built | kernway-server speaks HTTP/1.1 only |
 | Transport | A WebSocket client | Not built | kernway-ws is a server; no client yet |
 

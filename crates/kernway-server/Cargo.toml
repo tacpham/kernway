@@ -19,6 +19,7 @@ kernway-config   = { workspace = true }   # auto-load config, bind + logging fro
 kernway-security = { workspace = true }   # SecurityContext for #[require_role]
 kernway-compress = { workspace = true, optional = true } # dynamic response compression (feature)
 kernway-metrics  = { workspace = true, optional = true } # Prometheus /metrics + request metrics (feature)
+kernway-tls      = { workspace = true, optional = true } # HTTPS: rustls over the shard's socket (feature)
 rt-net         = { workspace = true }
 rt-core        = { workspace = true }
 di-core        = { workspace = true }
@@ -42,9 +43,15 @@ compression = ["dep:kernway-compress"]
 # `AppBuilder::metrics(path)`: the Prometheus registry served at a path, plus
 # per-request counts (by status class) and a latency histogram.
 metrics = ["dep:kernway-metrics"]
+# HTTPS: serve TLS directly (rustls, ring), from `server.tls.*` or
+# `AppBuilder::tls_files` / `tls_config`.
+tls = ["dep:kernway-tls"]
 
 [dev-dependencies]
 criterion = { workspace = true }
+# tests/tls.rs: a client for the HTTPS tests, and certificates minted per run.
+kernway-tls = { workspace = true }
+rcgen       = { version = "0.13", default-features = false, features = ["ring", "pem"] }
 kernway-core = { workspace = true }
 # Benchmark-only: the radix-trie router axum uses, as the incumbent to measure
 # our own router against (KEP-0000 §2, the per-core loop). Never a real dep.

@@ -55,6 +55,9 @@ pub mod backends;
 #[cfg(feature = "compression")]
 pub mod compression;
 
+/// HTTPS without a proxy (feature = `tls`).
+#[cfg(feature = "tls")]
+pub mod tls;
 /// Prometheus metrics: `AppBuilder::metrics(path)` (feature = `metrics`).
 #[cfg(feature = "metrics")]
 pub mod metrics;

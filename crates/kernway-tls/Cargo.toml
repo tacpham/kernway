@@ -1,6 +1,6 @@
 [package]
 name        = "kernway-tls"
-description = "Client TLS on the Kernway runtime — rustls driven over the async socket (no tokio), with full / CA-only / no certificate verification; shared by the HTTP client and the MySQL driver"
+description = "TLS on the Kernway runtime — rustls driven over the async socket (no tokio): the client side with full / CA-only / no certificate verification, shared by the HTTP client and the database drivers, and the server side for kernway-server"
 version.workspace    = true
 edition.workspace    = true
 license.workspace    = true
