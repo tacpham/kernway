@@ -616,6 +616,10 @@ them: actix alone ranged 289k–661k between rounds, Kernway 308k–636k, median
 within 10% of each other in either order. Small-request results on this host
 are inside the noise; the file workloads are not (2–6× apart).
 
+**To do:** re-measure `plaintext` (and `json`) on a quiet, dedicated Linux
+machine — no Docker Desktop VM, no IDE — with placement on and off, before
+claiming either way on small requests.
+
 **Measurement noise, said plainly.** Upload and multipart write and delete
 8 MiB files on a virtual disk mounted with `discard`: every delete is a TRIM to
 the host, and runs drift over minutes for every server alike (Kernway *without*
