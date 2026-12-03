@@ -66,6 +66,26 @@ mod tests {
         assert_eq!(rc, 0, "{}", io::Error::last_os_error());
     }
 
+    /// A pinned shard asking for the CPU count must get the process's, not its
+    /// own one CPU: the blocking pool sizes itself from it, lazily, usually
+    /// from a shard (it came up with 4 threads on a 12-core box).
+    #[test]
+    fn a_pinned_thread_still_sees_the_process_cpu_count() {
+        let all = allowed_cpus().unwrap();
+        let expected = super::super::default_shard_count();
+        assert_eq!(expected, all.len());
+        if all.len() < 2 {
+            return;
+        }
+        let seen = std::thread::spawn(move || {
+            set_affinity(&all[..1]);
+            super::super::default_shard_count()
+        })
+        .join()
+        .unwrap();
+        assert_eq!(seen, expected);
+    }
+
     /// Under a restricted set (`taskset`, a cpuset), shard `i` lands on the i-th
     /// allowed CPU — never on CPU `i` outside the set.
     #[test]

@@ -98,6 +98,7 @@ pub struct AppBuilder {
     file_chunk: usize,
     upload: UploadConfig,
     shards: Option<usize>,
+    pin_shards: Option<bool>,
     keep_alive: KeepAliveConfig,
     drain: Duration,
     /// Set with `limits`; otherwise read from `server.limits.*` at `build`.
@@ -138,6 +139,7 @@ impl AppBuilder {
             file_chunk: FILE_CHUNK,
             upload: UploadConfig::default(),
             shards: None,
+            pin_shards: None,
             keep_alive: KeepAliveConfig::default(),
             drain: rt_net::DEFAULT_DRAIN_TIMEOUT,
             limits: None,
@@ -214,6 +216,19 @@ impl AppBuilder {
     /// Number of shards (threads). Defaults to one per CPU.
     pub fn workers(mut self, workers: usize) -> Self {
         self.shards = Some(workers);
+        self
+    }
+
+    /// Pin each shard's thread to one CPU (default: off; config key
+    /// `server.pin_shards`).
+    ///
+    /// Off, the OS scheduler may move a shard to an idle core when something
+    /// else — the blocking pool, another process — crowds its current one. On,
+    /// it cannot: measured, a download benchmark halved and its p99 went from
+    /// 70 ms to 0.7 s when the blocking pool's threads piled onto one shard's
+    /// core. Turn it on only where the cores are Kernway's alone, and measure.
+    pub fn pin_shards(mut self, pin: bool) -> Self {
+        self.pin_shards = Some(pin);
         self
     }
 
@@ -314,9 +329,10 @@ impl AppBuilder {
         self
     }
 
-    /// Chunk size for streaming a file body, in bytes (default 64 KiB).
+    /// Chunk size for streaming a file body, in bytes (default 256 KiB).
     ///
-    /// Each chunk is one `read` on the blocking pool and one socket `write`, so
+    /// Each chunk is one file read (in place when cached, else on the blocking
+    /// pool) and one socket `write`, so
     /// this trades syscall count against per-connection memory. The default was
     /// measured against a large-file download — see
     /// [BENCHMARKS.md](https://github.com/tacpham/kernway/blob/main/docs/design/BENCHMARKS.md);
@@ -403,6 +419,10 @@ impl AppBuilder {
             .limits
             .take()
             .unwrap_or_else(|| ServerLimits::from_config(&config));
+        let pin_shards = self
+            .pin_shards
+            .or_else(|| config.get_str("server.pin_shards").map(|v| v.trim() == "true"))
+            .unwrap_or(false);
         if !self.addr_explicit {
             if let Some(addr) = address_from_config(&config) {
                 self.addr = addr;
@@ -433,6 +453,7 @@ impl AppBuilder {
         KernwayApp {
             addr: self.addr,
             shards: self.shards,
+            pin_shards,
             drain: self.drain,
             shutdown: Shutdown::new(),
             router: Arc::new(self.router),
@@ -582,6 +603,7 @@ pub fn unauthorized() -> Response {
 pub struct KernwayApp {
     addr: String,
     shards: Option<usize>,
+    pin_shards: bool,
     drain: Duration,
     shutdown: Shutdown,
     pub(crate) router: Arc<Router>,
@@ -662,7 +684,8 @@ impl KernwayApp {
 
         let mut config = ShardConfig::new(addr)
             .drain_timeout(self.drain)
-            .max_connections(self.conn.limits.max_connections);
+            .max_connections(self.conn.limits.max_connections)
+            .pin_threads(self.pin_shards);
         if let Some(shards) = self.shards {
             config = config.shards(shards);
         }
@@ -808,6 +831,17 @@ mod tests {
             app.addr, "127.0.0.1:2222",
             "explicit bind is not overridden by config"
         );
+    }
+
+    /// Shards float by default; config can pin them; code wins over config.
+    #[test]
+    fn shards_are_unpinned_unless_asked() {
+        let empty = || Config::builder().parse("").build();
+        assert!(!KernwayApp::builder().config(empty()).build().pin_shards);
+        let pinned = Config::builder().parse("server.pin_shards = true").build();
+        assert!(KernwayApp::builder().config(pinned).build().pin_shards);
+        let pinned = Config::builder().parse("server.pin_shards = true").build();
+        assert!(!KernwayApp::builder().config(pinned).pin_shards(false).build().pin_shards);
     }
 
     #[test]

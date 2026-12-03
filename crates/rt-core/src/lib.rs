@@ -37,6 +37,8 @@ pub mod blocking;
 pub mod executor;
 pub mod mailbox;
 pub mod reactor;
+mod fasthash;
+pub mod fs;
 pub mod shutdown;
 pub mod sys;
 pub mod task;

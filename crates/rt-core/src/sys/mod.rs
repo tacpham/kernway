@@ -47,10 +47,17 @@ pub fn pin_current_thread_to_core(core: usize) -> io::Result<()> {
 ///
 /// Falls back to 1 when the OS cannot report it (containers with no cgroup
 /// quota exposed, exotic targets).
+///
+/// Read once and remembered. The OS answers for the *calling thread's* CPU
+/// affinity, and a shard is pinned to one CPU: asked from a shard, it said 1 —
+/// which is how the blocking pool, created lazily by the first
+/// `spawn_blocking` (usually on a shard), came up with 4 threads on any
+/// machine. The first call is made before any shard is pinned (the shard count
+/// is decided before the shards start), so the remembered value is the
+/// process's.
 pub fn default_shard_count() -> usize {
-    std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1)
+    static COUNT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *COUNT.get_or_init(|| std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1))
 }
 
 /// The error the unsupported platforms return.

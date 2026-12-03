@@ -35,6 +35,8 @@ fn main() -> std::io::Result<()> {
         .bind(&format!("0.0.0.0:{port}"))
         // Small threshold so an upload streams to disk — the realistic large-body path.
         .max_inmemory_body(64 * 1024)
+        // Experiments only: the default is what the comparison measures.
+        .file_chunk_size(std::env::var("KW_FILE_CHUNK").ok().and_then(|s| s.parse().ok()).unwrap_or(256 * 1024))
         .get("/download", move |_req: Request, _s: &RequestScope| {
             let path = dl_path.clone();
             async move { Response::new(StatusCode::OK).file(path, download_len) }

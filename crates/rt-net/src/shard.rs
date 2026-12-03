@@ -23,7 +23,16 @@ pub struct ShardConfig {
     /// `listen(2)` backlog per shard.
     pub backlog: i32,
     /// Pin each shard's thread to a core. Advisory — see
-    /// [`rt_core::pin_current_thread_to_core`].
+    /// [`rt_core::pin_current_thread_to_core`]. Off by default.
+    ///
+    /// A pinned shard cannot leave its core when something else wants it — the
+    /// blocking pool's threads, another process, a neighbouring container.
+    /// Measured: during a file download benchmark the scheduler put all 24
+    /// blocking-pool threads on one shard's core; that shard's connections got
+    /// a fifth of the others' throughput, p99 went to 0.6–0.8 s, and the server
+    /// moved half the bytes it moved unpinned (9 vs 17 GB/s). Small requests
+    /// were the same either way. Pin only on a box whose cores are Kernway's
+    /// alone, and measure.
     pub pin_threads: bool,
     /// Disable Nagle on accepted connections.
     pub nodelay: bool,
@@ -66,7 +75,7 @@ impl ShardConfig {
             addr,
             shards: rt_core::default_shard_count(),
             backlog: 1024,
-            pin_threads: true,
+            pin_threads: false,
             nodelay: true,
             drain_timeout: DEFAULT_DRAIN_TIMEOUT,
             max_connections: DEFAULT_MAX_CONNECTIONS,
@@ -91,7 +100,7 @@ impl ShardConfig {
         self
     }
 
-    /// Turn thread pinning on or off.
+    /// Turn thread pinning on or off (default off — see the field).
     pub fn pin_threads(mut self, pin: bool) -> Self {
         self.pin_threads = pin;
         self

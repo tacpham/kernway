@@ -139,12 +139,13 @@ impl AsyncTcpStream {
     /// call would return `EAGAIN` almost every time (≈0.8 wasted syscalls per
     /// request, measured). Tokio clears readiness on a short read for the same
     /// reason. The edge count, not a flag, decides: data that arrived in between
-    /// moved it, and then the read goes ahead at once.
+    /// moved it, and then the read goes ahead at once. A closed read side always
+    /// goes ahead: end of stream can ride in on the same edge as the last data.
     pub async fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         // `take`: if this future is cancelled while parked (a timeout), the
         // next read goes straight to the syscall — never a wait on a stale state.
         if let Some(seen) = self.drained_at.take() {
-            if rt_core::with_reactor(|r| r.read_edges(self.token)) == seen {
+            if !rt_core::with_reactor(|r| r.readable_since(self.token, seen)) {
                 self.park(Direction::Read).await?;
             }
         }
@@ -620,6 +621,38 @@ mod split_tests {
                 "the drained reader missed an edge and waited {:?}",
                 started.elapsed()
             );
+        })
+        .unwrap();
+    }
+
+    /// Data and the peer's FIN arriving together: the read that takes the data
+    /// is short, yet the stream is not "drained" — end of file is still to be
+    /// read, and its edge came before that read. The next read must return 0 at
+    /// once, not park for an edge that will never come (found by a TLS test that
+    /// hung: "bye", close_notify and FIN in one burst).
+    #[test]
+    fn end_of_stream_after_a_short_read_is_seen_at_once() {
+        use std::io::Write as _;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut client = std::net::TcpStream::connect(addr).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        let ex = Executor::new().unwrap();
+        ex.block_on(async move {
+            let mut s = AsyncTcpStream::from_std(server).unwrap();
+            client.write_all(b"bye").unwrap();
+            client.shutdown(Shutdown::Write).unwrap();
+            // Let the reactor see the data-and-FIN edge before anyone reads.
+            rt_core::sleep(Duration::from_millis(20)).await;
+            let mut buf = [0u8; 64];
+            assert_eq!(s.read(&mut buf).await.unwrap(), 3);
+            let started = std::time::Instant::now();
+            let n = rt_core::timeout(Duration::from_secs(2), s.read(&mut buf))
+                .await
+                .expect("end of stream never seen: the read parked")
+                .unwrap();
+            assert_eq!(n, 0);
+            assert!(started.elapsed() < Duration::from_millis(500), "EOF took {:?}", started.elapsed());
         })
         .unwrap();
     }

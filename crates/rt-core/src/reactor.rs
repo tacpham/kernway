@@ -41,41 +41,18 @@ struct Parked {
     /// remembers this number; while it has not moved, no new data has arrived
     /// and a read would only return `EAGAIN` — see [`Reactor::drained`].
     read_edges: u32,
+    /// The peer closed its sending side, or the socket failed — sticky. A read
+    /// then returns 0 or the error at once, whatever the edge count says: the
+    /// close can arrive in the same edge as the last data, so a short read that
+    /// took that data has *not* left nothing to read.
+    read_closed: bool,
 }
-
-/// Hashes a [`Token`] with one multiply (Fibonacci hashing).
-///
-/// The map is looked up on every park and every event, and the default SipHash
-/// showed up in profiles of the request path. Its DoS resistance buys nothing
-/// here: tokens are sequential numbers this reactor hands out itself, never
-/// input. The multiply spreads them into the high bits the table probes with.
-#[derive(Default, Clone, Copy)]
-struct TokenHasher(u64);
-
-impl std::hash::Hasher for TokenHasher {
-    fn finish(&self) -> u64 {
-        self.0
-    }
-
-    fn write(&mut self, bytes: &[u8]) {
-        // Not reached for `Token` (a `usize`); kept correct for completeness.
-        for &b in bytes {
-            self.0 = (self.0.rotate_left(8) ^ u64::from(b)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        }
-    }
-
-    fn write_usize(&mut self, n: usize) {
-        self.0 = (n as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    }
-}
-
-type BuildTokenHasher = std::hash::BuildHasherDefault<TokenHasher>;
 
 /// I/O event demultiplexer for a single shard.
 pub struct Reactor {
     poll: Poll,
     events: Events,
-    parked: HashMap<Token, Parked, BuildTokenHasher>,
+    parked: HashMap<Token, Parked, crate::fasthash::BuildIdHasher>,
     /// Token 0 is the unparker, so real sources start at 1.
     next_token: usize,
 }
@@ -175,9 +152,9 @@ impl Reactor {
 
     /// The caller just drained `token`'s receive queue (a read returned fewer
     /// bytes than it asked for, so the kernel had no more). Returns the
-    /// readable-edge count to compare against [`read_edges`](Self::read_edges)
-    /// before the next read: unchanged means no data arrived since, so the
-    /// reader can park without first paying for a `recv` that returns `EAGAIN`.
+    /// readable-edge count to pass to [`readable_since`](Self::readable_since)
+    /// before the next read: if nothing arrived since, the reader can park
+    /// without first paying for a `recv` that returns `EAGAIN`.
     ///
     /// A remembered edge (`read_ready`) is dropped too: it announced data the
     /// drain has just consumed. Data arriving after the drain raises a fresh
@@ -193,9 +170,13 @@ impl Reactor {
         }
     }
 
-    /// Readable edges seen on `token` so far; see [`drained`](Self::drained).
-    pub fn read_edges(&self, token: Token) -> u32 {
-        self.parked.get(&token).map_or(0, |slot| slot.read_edges)
+    /// Whether a read on `token` may find something since [`drained`](Self::drained)
+    /// returned `seen`: a new readable edge arrived, or the read side is closed
+    /// (end of stream and errors stay readable — they are never "drained").
+    pub fn readable_since(&self, token: Token, seen: u32) -> bool {
+        self.parked
+            .get(&token)
+            .map_or(true, |slot| slot.read_closed || slot.read_edges != seen)
     }
 
     /// Number of sources currently registered — the executor uses this to tell
@@ -238,6 +219,9 @@ impl Reactor {
             // An error/HUP wakes both halves so the task observes the failure on
             // whichever side it happens to be waiting.
             let failed = event.is_error() || event.is_read_closed() || event.is_write_closed();
+            if event.is_error() || event.is_read_closed() {
+                slot.read_closed = true;
+            }
             if event.is_readable() || failed {
                 // Counted even when a waker takes the edge: a stale waker (left by
                 // a cancelled read) must not hide new data from a drained reader.

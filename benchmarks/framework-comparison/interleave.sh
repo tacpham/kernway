@@ -14,6 +14,8 @@ MODES=${MODES:-json plaintext}
 CONC=${CONC:-64}
 SECS=${SECS:-10}
 WARM=${WARM:-1}
+FILE_MIB=${FILE_MIB:-32}       # /download file size
+PAYLOAD_MIB=${PAYLOAD_MIB:-8}  # upload / multipart body size
 NCPU=$(nproc)
 if [ "${SPLIT:-1}" = 1 ] && command -v taskset >/dev/null && [ "$NCPU" -ge 2 ]; then
   HALF=$((NCPU / 2))
@@ -35,12 +37,12 @@ echo "cores=$NCPU rounds=$ROUNDS modes=[$MODES] conc=$CONC secs=$SECS"
 for round in $(seq 1 "$ROUNDS"); do
   for entry in "kernway serve_kernway 8080" "actix serve_actix 8082" "axum serve_axum 8081"; do
     set -- $entry
-    BENCH_FILE_MIB=1 PORT=$3 $ON_SERVER "$BIN/$2" >/dev/null 2>&1 &
+    BENCH_FILE_MIB=$FILE_MIB PORT=$3 $ON_SERVER "$BIN/$2" >/dev/null 2>&1 &
     pid=$!
     wait_ready "$3" || { echo "!! $1 failed to start"; kill "$pid"; continue; }
     for mode in $MODES; do
-      [ "$WARM" -gt 0 ] && $ON_LOAD "$BIN/load" "127.0.0.1:$3" "$mode" "$CONC" "$WARM" >/dev/null
-      $ON_LOAD "$BIN/load" "127.0.0.1:$3" "$mode" "$CONC" "$SECS" | sed "s/^RESULT mode=/$1 round=$round mode=/" | tee -a "$OUT"
+      [ "$WARM" -gt 0 ] && $ON_LOAD "$BIN/load" "127.0.0.1:$3" "$mode" "$CONC" "$WARM" "$PAYLOAD_MIB" >/dev/null
+      $ON_LOAD "$BIN/load" "127.0.0.1:$3" "$mode" "$CONC" "$SECS" "$PAYLOAD_MIB" | sed "s/^RESULT mode=/$1 round=$round mode=/" | tee -a "$OUT"
     done
     kill "$pid" 2>/dev/null; sleep 1; kill -9 "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
   done
@@ -49,9 +51,9 @@ done
 echo
 echo "== median over $ROUNDS rounds =="
 awk '{ for (i = 1; i <= NF; i++) { split($i, kv, "="); v[kv[1]] = kv[2] }
-       key = $1 " " v["mode"]; rps[key] = rps[key] " " v["rps"]; p99[key] = p99[key] " " v["p99_us"]; p50[key] = p50[key] " " v["p50_us"] }
+       key = $1 " " v["mode"]; rps[key] = rps[key] " " v["rps"]; p99[key] = p99[key] " " v["p99_us"]; p50[key] = p50[key] " " v["p50_us"]; mb[key] = mb[key] " " v["mbps"] }
      function median(list,   n, a, i, j, t) { n = split(list, a, " ");
        for (i = 1; i <= n; i++) for (j = i + 1; j <= n; j++) if (a[j] + 0 < a[i] + 0) { t = a[i]; a[i] = a[j]; a[j] = t }
        return a[int((n + 1) / 2)] }
-     END { for (k in rps) printf "%-18s rps=%-8s p50_us=%-6s p99_us=%s\n", k, median(rps[k]), median(p50[k]), median(p99[k]) }' "$OUT" | sort
+     END { for (k in rps) printf "%-18s rps=%-8s mbps=%-8s p50_us=%-6s p99_us=%s\n", k, median(rps[k]), median(mb[k]), median(p50[k]), median(p99[k]) }' "$OUT" | sort
 rm -f "$OUT"

@@ -46,6 +46,9 @@ fn main() {
     let errors = Arc::new(AtomicU64::new(0));
     let reconnects = Arc::new(AtomicU64::new(0));
     let latencies: Arc<std::sync::Mutex<Vec<u64>>> = Arc::default();
+    // Requests each connection completed: a fair server gives every connection
+    // about the same share; a skew means some connections were starved.
+    let per_conn: Arc<std::sync::Mutex<Vec<u64>>> = Arc::default();
 
     let start = Instant::now();
     let mut handles = Vec::new();
@@ -58,6 +61,7 @@ fn main() {
         let errors = Arc::clone(&errors);
         let latencies = Arc::clone(&latencies);
         let reconnects = Arc::clone(&reconnects);
+        let per_conn = Arc::clone(&per_conn);
         let download = mode == "download";
         handles.push(std::thread::spawn(move || {
             let connect = || -> Option<(TcpStream, BufReader<TcpStream>)> {
@@ -101,6 +105,7 @@ fn main() {
                     }
                 }
             }
+            per_conn.lock().unwrap().push(reqs);
             total_reqs.fetch_add(reqs, Ordering::Relaxed);
             total_bytes.fetch_add(bytes, Ordering::Relaxed);
             latencies.lock().unwrap().extend_from_slice(&lat);
@@ -130,10 +135,17 @@ fn main() {
     };
     let (p50, p99, p999) = (pct(0.50), pct(0.99), pct(0.999));
     let max = lat.last().map_or(0.0, |&n| n as f64 / 1000.0);
+    let mut shares = std::mem::take(&mut *per_conn.lock().unwrap());
+    shares.sort_unstable();
+    let share = |p: f64| shares.get(((shares.len().saturating_sub(1)) as f64 * p) as usize).copied().unwrap_or(0);
+    let (conn_min, conn_med, conn_max) = (share(0.0), share(0.5), share(1.0));
+    if std::env::var_os("LOAD_SHARES").is_some() {
+        eprintln!("shares: {shares:?}");
+    }
 
     // One machine-readable line the orchestration parses.
     println!(
-        "RESULT mode={mode} conc={concurrency} secs={secs} payload_mib={payload_mib} reqs={reqs} rps={rps:.0} mbps={mbps:.1} errors={errs} reconnects={} p50_us={p50:.0} p99_us={p99:.0} p999_us={p999:.0} max_us={max:.0}",
+        "RESULT mode={mode} conc={concurrency} secs={secs} payload_mib={payload_mib} reqs={reqs} rps={rps:.0} mbps={mbps:.1} errors={errs} reconnects={} p50_us={p50:.0} p99_us={p99:.0} p999_us={p999:.0} max_us={max:.0} conn_reqs={conn_min}/{conn_med}/{conn_max}",
         reconnects.load(Ordering::Relaxed)
     );
 }

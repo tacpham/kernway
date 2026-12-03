@@ -631,9 +631,20 @@ pub(crate) async fn write_response<T: Transport>(
     Ok(())
 }
 
-/// Stream a file (or a byte range of it) to the socket, chunk by chunk. Each
-/// open, seek, and read runs on the blocking pool via `spawn_blocking`; only the
-/// socket write is on the shard. Memory is O(chunk), not O(file).
+/// Stream a file (or a byte range of it) to the socket, chunk by chunk.
+/// Memory is O(chunk), not O(file): one chunk buffer, reused.
+///
+/// A chunk already in the page cache is read right here on the shard
+/// ([`rt_core::fs::read_at_nowait`]: Linux `preadv2(RWF_NOWAIT)`, which cannot
+/// block). A chunk that would wait for the disk — and every chunk on a file
+/// system or platform that cannot tell, such as a container's overlayfs — is
+/// read on the blocking pool, into the same buffer. The open is on the pool
+/// too. Before, every chunk made the pool round trip with a freshly zeroed
+/// buffer, and on a hot file the hop cost more than the read.
+///
+/// Reading the next chunk on the pool while this one is written (double
+/// buffering) was tried and measured slower (7.6 vs 8.9 GB/s): the extra pool
+/// threads it keeps busy take CPU from the shards doing the socket writes.
 ///
 /// The head — with its `Content-Length` — is already on the wire, so a read
 /// failure mid-stream cannot be signalled in band; the connection is simply
@@ -646,54 +657,73 @@ pub(crate) async fn stream_file<T: Transport>(
     file_chunk: usize,
     write_timeout: Duration,
 ) -> std::io::Result<()> {
-    use std::io::{Read, Seek, SeekFrom};
-
     let start = range.map_or(0, |(s, _)| s);
     let total = range.map_or(len, |(s, e)| e - s);
 
-    // Open and seek on the blocking pool.
-    let opened = rt_core::spawn_blocking(move || {
-        let mut f = std::fs::File::open(&path)?;
-        if start > 0 {
-            f.seek(SeekFrom::Start(start))?;
-        }
-        std::io::Result::Ok(f)
-    })
-    .await;
-    let mut file = match opened {
-        Some(Ok(f)) => f,
+    // Open on the blocking pool: an open can wait on the disk (or a network
+    // file system) as long as a read can.
+    let file = match rt_core::spawn_blocking(move || std::fs::File::open(&path)).await {
+        Some(Ok(f)) => Arc::new(f),
         _ => return Ok(()), // open failed after the head went out — close
     };
 
+    let cap = usize::try_from(total).unwrap_or(usize::MAX).min(file_chunk).max(1);
+    let mut buf = vec![0u8; cap];
+    let mut offset = start;
     let mut remaining = total;
     while remaining > 0 {
-        let want = remaining.min(file_chunk as u64) as usize;
-        // Read one chunk on the blocking pool; move the file in and back out.
-        let read = rt_core::spawn_blocking(move || {
-            let mut buf = vec![0u8; want];
-            let mut got = 0;
-            while got < buf.len() {
-                match file.read(&mut buf[got..])? {
-                    0 => break, // EOF
-                    n => got += n,
+        let want = usize::try_from(remaining).unwrap_or(usize::MAX).min(cap);
+        let got = match rt_core::fs::read_at_nowait(&file, &mut buf[..want], offset) {
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                match read_on_pool(&file, std::mem::take(&mut buf), want, offset).await {
+                    Some((owned, Ok(n))) => {
+                        buf = owned;
+                        n
+                    }
+                    _ => return Ok(()),
                 }
             }
-            buf.truncate(got);
-            std::io::Result::Ok((buf, file))
-        })
-        .await;
-        let (chunk, returned) = match read {
-            Some(Ok(x)) => x,
-            _ => return Ok(()),
+            Err(_) => return Ok(()),
         };
-        if chunk.is_empty() {
+        if got == 0 {
             break; // EOF before the expected length — stop
         }
-        file = returned;
-        send(stream, &chunk, write_timeout).await?;
-        remaining -= chunk.len() as u64;
+        send(stream, &buf[..got], write_timeout).await?;
+        offset += got as u64;
+        remaining -= got as u64;
     }
     Ok(())
+}
+
+/// A chunk read on the blocking pool: the buffer comes back with the result.
+type PoolRead = (Vec<u8>, std::io::Result<usize>);
+
+/// Start reading `want` bytes at `offset` into `buf` on the blocking pool.
+fn read_on_pool(file: &Arc<std::fs::File>, mut buf: Vec<u8>, want: usize, offset: u64) -> rt_core::Blocking<PoolRead> {
+    let file = Arc::clone(file);
+    rt_core::spawn_blocking(move || {
+        let got = read_full_at(&file, &mut buf[..want], offset);
+        (buf, got)
+    })
+}
+
+/// Read `buf.len()` bytes at `offset`, or fewer at end of file. Blocking.
+fn read_full_at(file: &std::fs::File, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
+    let mut got = 0;
+    while got < buf.len() {
+        #[cfg(unix)]
+        let n = std::os::unix::fs::FileExt::read_at(file, &mut buf[got..], offset + got as u64);
+        #[cfg(windows)]
+        let n = std::os::windows::fs::FileExt::seek_read(file, &mut buf[got..], offset + got as u64);
+        match n {
+            Ok(0) => break,
+            Ok(n) => got += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(got)
 }
 
 

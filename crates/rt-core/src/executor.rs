@@ -182,8 +182,11 @@ impl Inner {
             .reactor
             .borrow_mut()
             .poll_then(timeout, || self.shared.set_parked(false));
-        self.mark_io_polled(); // the reactor is current again
-        self.fire_timers();
+        // One clock read serves both: the reactor is current as of `now`, and
+        // the timers due by `now` fire (it was three reads per wake-up).
+        let now = Instant::now();
+        self.mark_io_polled_at(now); // the reactor is current again
+        self.fire_timers_at(now);
         result.map(|_| ())
     }
 
@@ -195,10 +198,16 @@ impl Inner {
         if self.timers.borrow().is_empty() {
             return;
         }
+        self.fire_timers_at(Instant::now());
+    }
+
+    /// [`fire_timers`](Self::fire_timers) with the clock already read.
+    fn fire_timers_at(&self, now: Instant) {
+        if self.timers.borrow().is_empty() {
+            return;
+        }
         let mut expired = Vec::new();
-        self.timers
-            .borrow_mut()
-            .fire_expired(Instant::now(), &mut expired);
+        self.timers.borrow_mut().fire_expired(now, &mut expired);
         // Wake outside the borrow: a woken task may register a new timer.
         for waker in expired {
             waker.wake();
@@ -222,15 +231,17 @@ impl Inner {
             .map(|_| ());
         // Timers must advance here too, or a busy run queue would postpone every
         // deadline for as long as it stays busy.
-        self.mark_io_polled();
-        self.fire_timers();
+        let now = Instant::now();
+        self.mark_io_polled_at(now);
+        self.fire_timers_at(now);
         result
     }
 
-    /// Restart the I/O budget: the reactor's view of readiness is current.
-    fn mark_io_polled(&self) {
+    /// Restart the I/O budget: the reactor's view of readiness is current as
+    /// of `now`.
+    fn mark_io_polled_at(&self, now: Instant) {
         self.io_tick.set(0);
-        self.last_io_poll.set(Instant::now());
+        self.last_io_poll.set(now);
     }
 
     /// Service I/O from a *busy* run queue: a real reactor poll once the
