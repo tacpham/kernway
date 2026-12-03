@@ -39,6 +39,9 @@
 #![forbid(unsafe_code)]
 
 pub mod app;
+mod conn;
+mod dispatch;
+mod static_serve;
 /// Per-shard free-list of connection I/O buffers (internal).
 mod bufpool;
 /// JWT bearer authentication middleware (`BearerAuth`, feature = `jwt`).
@@ -92,7 +95,7 @@ pub use kernway_core::response::Response;
 pub use app::{forbidden, role_allowed, unauthorized};
 
 #[doc(inline)]
-pub use app::serve_file;
+pub use static_serve::serve_file;
 // Central, path-based access rules (Spring's HttpSecurity), and the SecurityHeaders
 // middleware (kernway-server implements `Middleware` for it — see security.rs).
 #[cfg(feature = "compression")]
