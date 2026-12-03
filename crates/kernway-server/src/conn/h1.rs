@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use di_core::AppContext;
 use kernway_core::{
     error::StatusCode,
+    request::{HttpVersion, Request},
     response::{Body, Response, Upgraded},
 };
 use kernway_http::{
@@ -135,6 +136,23 @@ pub(crate) async fn serve_connection<T: Transport>(
                     }
                 }
             };
+
+            // `Expect: 100-continue` (RFC 9110 §10.1.1): the client holds the
+            // body back until told to send it. Refusals (413 below, 417 here)
+            // go out instead of the 100, so a refused upload never crosses the
+            // network; a body that is already arriving needs no invitation.
+            match expectation(&head_req, content_length, chunked) {
+                Expectation::None => {}
+                Expectation::Unsupported => {
+                    return refuse(&mut stream, StatusCode(417), "only 100-continue can be expected", write_timeout).await;
+                }
+                Expectation::Continue => {
+                    let refused = !chunked && content_length as u64 > conn.upload.max_upload_size;
+                    if !refused && buf.len() == head_end && send(&mut stream, CONTINUE, write_timeout).await.is_err() {
+                        return close(&mut stream);
+                    }
+                }
+            }
 
             let body = if chunked {
                 // A chunked body: decode it as it arrives — in memory up to
@@ -281,6 +299,35 @@ pub(crate) async fn serve_connection<T: Transport>(
 
 /// Answer with `status` and a plain-text reason, then close: what follows on
 /// this connection can no longer be trusted (or waited for).
+/// The interim response that invites an expecting client to send its body.
+const CONTINUE: &[u8] = b"HTTP/1.1 100 Continue\r\n\r\n";
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Expectation {
+    /// No `Expect`, an HTTP/1.0 client (which cannot send one), or no body.
+    None,
+    /// `100-continue` on a request with a body.
+    Continue,
+    /// An expectation other than `100-continue`: 417.
+    Unsupported,
+}
+
+/// What a request's `Expect` header asks of the server.
+pub(crate) fn expectation(req: &Request, content_length: usize, chunked: bool) -> Expectation {
+    let Some(value) = req.header("expect") else { return Expectation::None };
+    // RFC 9110 §10.1.1: a server ignores Expect from an HTTP/1.0 client.
+    if req.version == HttpVersion::Http10 {
+        return Expectation::None;
+    }
+    if !value.trim().eq_ignore_ascii_case("100-continue") {
+        return Expectation::Unsupported;
+    }
+    if content_length == 0 && !chunked {
+        return Expectation::None;
+    }
+    Expectation::Continue
+}
+
 pub(crate) async fn refuse<T: Transport>(stream: &mut T, status: StatusCode, why: &str, write_timeout: Duration) {
     let response = Response::new(status)
         .content_type("text/plain")
