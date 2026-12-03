@@ -287,8 +287,8 @@ build. Full table and reproduction steps in
 | htmx header read vs axum-htmx 0.8 | 1.11× faster (91 ns vs 101 ns) |
 | kernleaf render vs minijinja | 2.22× faster |
 | Precompressed static negotiation overhead | ~200 ns; −50–55% payload |
-| End-to-end JSON req/s, 64 conns (vs axum / actix-web) | 1.50× axum; **0.89× actix** |
-| File download/upload/multipart throughput (vs best of axum, actix) | **0.77× / 0.47× / 0.22×** — trails |
+| End-to-end JSON / plaintext req/s, 64 conns (vs axum / actix-web) | 1.72× / 1.91× axum; 1.02× / 1.02× actix (level) |
+| File download / upload / multipart throughput (vs best of axum, actix) | **1.74× / 1.24× / 1.21×**, with a lower p99 |
 
 Measured against the incumbent, not just ourselves. The router is a radix trie
 tuned over three rounds against `matchit` (axum's): **static routing is within

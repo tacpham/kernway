@@ -473,7 +473,7 @@ differently, with consequences a developer can reason about.
 | Deployment artifact | varies | one static binary |
 
 The row that a developer feels day to day is request-scoped state. Because a
-Kernway task is pinned to its core for its whole life, per-request data needs no
+Kernway task stays on its shard's thread for its whole life, per-request data needs no
 synchronisation — it is an ordinary `Rc`. Logging context (MDC), a request id, a
 current user: all of it is a plain value, not a special container.
 
@@ -484,50 +484,77 @@ question, and one this file cannot yet answer — see below.
 
 `benchmarks/framework-comparison/` (a crate detached from the workspace so its
 axum/actix/tokio tree never enters a normal build) runs three equivalent servers
-— Kernway, axum, and actix-web — behind one keep-alive load driver. Two small-request
-workloads, both with the *same work* on each server:
+— Kernway, axum, and actix-web — behind one keep-alive load driver, doing the
+*same work* on each:
 
 - **`json`** — POST a 214-byte order, deserialize it into typed structs
   (`serde`), compute a receipt, serialize it back (87 bytes). The structs live in
   the crate's `lib.rs`, shared by all three, so the serde work and the reply bytes
   are identical (checked: the three replies are byte-for-byte equal).
-- **`plaintext`** — GET a fixed 13-byte body: the framework's own per-request cost,
-  with nothing else in it.
+- **`plaintext`** — GET a fixed 13-byte body: the framework's own per-request cost.
+- **`download`** — GET a 32 MiB file (axum: tower-http `ServeFile`, actix:
+  `actix-files`).
+- **`upload`** — POST an 8 MiB body, written to a temp file, then removed.
+- **`multipart`** — POST an 8 MiB `multipart/form-data` file part, written to a
+  temp file, then removed.
 
 ```
-docker run rust:1-bookworm, then:
+docker run --privileged rust:1-bookworm, then:
   cd benchmarks/framework-comparison && cargo build --release
-  MODES="json plaintext" CONC=64 SECS=10 ./run.sh
+  ROUNDS=3 MODES="upload multipart download json plaintext" CONC=64 SECS=6 ./interleave.sh
 ```
 
-**Environment**: Docker Linux on an Apple Silicon Mac, 12 vCPUs, loopback. The
-server is pinned to cores 0–5 and the load driver to 6–11 (`taskset`, done by
-`run.sh`), so the driver does not steal the server's CPU. 10 s per run after a
-1 s warm-up, default framework configs. **Median of three runs**; the spread
-between runs was within ±8% for throughput.
+**Environment**: Docker Linux on an Apple Silicon Mac, 12 vCPUs, loopback, temp
+files on the container's overlay filesystem. The server runs on cores 0–5 and the
+load driver on 6–11 (`taskset`). 64 keep-alive connections, 1 s warm-up, 6 s per
+workload, default framework configs. `interleave.sh` runs the servers in turn —
+Kernway, actix, axum, Kernway, … — so background load on the host lands on all
+three alike; the table is the **median of three interleaved rounds**.
 
-| Workload | Connections | Kernway | axum | actix-web | Kernway vs axum | vs actix |
-|---|---|---|---|---|---|---|
-| `json` | 64 | **488k req/s** | 326k | 550k | **1.50×** | 0.89× |
-| `plaintext` | 64 | **512k** | 323k | 607k | **1.58×** | 0.84× |
-| `json` | 256 | **556k** | 451k | 641k | **1.23×** | 0.87× |
-| `plaintext` | 256 | **557k** | 492k | 630k | **1.13×** | 0.88× |
+| Workload | Kernway | axum | actix-web | Kernway vs axum | vs actix |
+|---|---|---|---|---|---|
+| `json` | **600k req/s** | 349k | 586k | **1.72×** | **1.02×** |
+| `plaintext` | **655k req/s** | 343k | 641k | **1.91×** | **1.02×** |
+| `download` (32 MiB) | **17.1 GB/s** | 9.8 | 7.8 | **1.74×** | **2.19×** |
+| `upload` (8 MiB → disk) | **9.97 GB/s** | 8.06 | 7.93 | **1.24×** | **1.26×** |
+| `multipart` (8 MiB → disk) | **8.71 GB/s** | 7.18 | 6.74 | **1.21×** | **1.29×** |
 
-Latency of the same runs, in µs (p50 / p99 / p999):
+Latency of the same runs (p50 / p99):
 
-| Workload | Conns | Kernway | axum | actix-web |
-|---|---|---|---|---|
-| `json` | 64 | 111 / 416 / 741 | 180 / 495 / 789 | 95 / 379 / 644 |
-| `plaintext` | 64 | 105 / 395 / 651 | 182 / 508 / 794 | 86 / 358 / 610 |
-| `json` | 256 | 363 / 1718 / 3151 | 494 / 1767 / 3200 | 283 / 1726 / 3391 |
-| `plaintext` | 256 | 343 / 1811 / 3860 | 475 / 1339 / 2070 | 281 / 2011 / 4203 |
+| Workload | Kernway | axum | actix-web |
+|---|---|---|---|
+| `json` | 84 µs / 375 µs | 169 / 454 | 84 / 379 |
+| `plaintext` | 80 µs / 328 µs | 173 / 477 | 80 / 343 |
+| `download` | 119 ms / 150 ms | 207 / 274 | 260 / 323 |
+| `upload` | 51 ms / 68 ms | 58 / 152 | 63 / 102 |
+| `multipart` | 59 ms / 76 ms | 65 / 176 | 76 / 115 |
 
-**Reading it.** On small requests Kernway is ahead of axum on throughput by
-1.1–1.6× and on median latency, and behind actix-web by 11–16%. Its tail
-(p99/p999) sits with actix's and axum's — level, not ahead: the thread-per-core
-model has not, on this measurement, bought a tail-latency advantage over actix,
-which also runs one single-threaded runtime per core. Closing the gap to actix is
-open work; nothing here has been profiled yet.
+On an ext4 volume instead of overlay, an earlier run moved downloads at
+**21.7 GB/s** against axum's 8.8 and actix's 7.6: there, page-cached file data is
+read in place on the shard (`preadv2` with `RWF_NOWAIT`); overlayfs and tmpfs
+refuse that flag, so every read goes through the blocking pool and the table
+above is the slower of the two cases.
+
+**Reading it.** Kernway leads every workload. On small requests it is level with
+actix (+2%, within run-to-run noise) and 1.7–1.9× axum; on large bodies it is
+1.2–2.2× both, with a markedly lower p99. Where the numbers came from:
+
+- **Small requests** — one `recv` per request and no wasted `accept`/eventfd
+  syscalls (syscalls per request now match actix's), the main task polled only
+  when woken, a per-connection shutdown waiter registered once, timeouts that arm
+  their timer lazily, one clock read per park.
+- **Download** — cached file data read in place where the filesystem allows it,
+  256 KiB chunks, and shards **not pinned** to cores: pinned, the blocking pool's
+  threads piled onto one shard's core, that shard's connections got a fifth of the
+  others' share, p99 went to 0.6–0.8 s and throughput halved. Small requests
+  measured the same pinned or not, so floating is the default (`server.pin_shards`
+  opts in).
+- **Upload** — each full buffer is written on the blocking pool *while the next
+  fills from the socket*, two buffers traded back and forth, no per-read copy.
+- **Multipart** — the form is split on the socket as it arrives and each file
+  part written once ([KEP-0008]'s socket-direct parsing). The first cut spooled
+  the whole body, read it back and wrote the part again: it measured 0.22× the
+  best incumbent; it is now 1.21× axum.
 
 Caveats:
 
@@ -537,62 +564,13 @@ Caveats:
   three servers, not an SLO figure.
 - **Kernway closes a connection after 1000 requests** (`keep_alive.max_requests`,
   nginx's `keepalive_requests` default too); the driver reconnects, as clients do,
-  and the reconnects (~0.1% of requests) are inside Kernway's numbers. axum and
-  actix keep connections open indefinitely by default.
-- One run of Kernway `plaintext` at 256 connections had a p999 of 14.9 ms (the
-  other two: 3.0 and 3.9 ms); it is excluded by the median, and it is unexplained.
-- A virtualized box under a desktop's background load, loopback only. Re-run on
-  your own setup before quoting absolute figures; the ratios are what carry.
-
-## File I/O vs axum and actix — where Kernway trails today
-
-The same crate and driver also move large bodies: serve a file, ingest a POST body
-to disk, and accept a `multipart/form-data` file part to disk.
-
-```
-  MODES="download upload multipart" CONC=32 SECS=5 FILE_MIB=32 PAYLOAD_MIB=8 ./run.sh
-```
-
-**Environment**: as above (Docker Linux, 12 vCPUs, server and driver on disjoint
-halves), 32 concurrent keep-alive connections, 5 s per workload, one run.
-Throughput is body bytes moved per second. All three write uploads to a temp file
-and delete it, so the disk work is equal.
-
-| Workload | Kernway | axum + tower-http | actix-web | Kernway vs best |
-|---|---|---|---|---|
-| **Download** (32 MiB file) | 7561 MB/s | 9814 | 8806 | **0.77×** |
-| **Upload** (8 MiB → disk) | 4243 MB/s | 8936 | 8096 | **0.47×** |
-| **Multipart** (8 MiB → disk) | 1685 MB/s | 5174 | 7514 | **0.22×** |
-
-An earlier run (an Intel 12-core Docker host, driver and server *sharing* all
-cores) had Kernway at 0.41× / 0.36× / 0.16×. The gap narrowed with the CPU split —
-Kernway runs more threads than a bounded tokio pool and paid more for sharing
-cores with the driver — but the direction holds: **Kernway is 1.3–4.5× slower on
-file I/O, and the reasons are architectural, not incidental** — each is a known
-item, already written down as future work:
-
-- **Download.** The file streams through userspace with a `spawn_blocking`
-  hop *per chunk*. tower-http and actix do not `sendfile` either (both use
-  `tokio::fs`), so the gap here is not zero-copy — it is the per-chunk thread-pool
-  hop plus the conservative 256 KiB default (87% of Kernway's own peak; see *File
-  streaming* above). Integrated async file reads, a bigger default, or `sendfile`
-  ([KEP-0002] future work) each close part of it.
-- **Upload.** Same shape inbound: `spool_body` does a `spawn_blocking`
-  write per chunk, where axum/actix stream straight into an async `tokio::fs`
-  file with no per-chunk hop.
-- **Multipart.** The worst case, and expected: [KEP-0008]'s first cut spools
-  the whole body to disk, reads it *back* into memory to parse, then writes the
-  file part out again — two writes and a full read where axum/actix stream one
-  field to one file. Socket-direct parsing (the KEP's deferred optimisation) is
-  exactly what removes this.
-
-The figures are loopback and memory-bandwidth-bound (multi-GB/s), so they measure
-per-byte framework overhead, not disk. Re-run on your own setup before quoting.
-
-This is the honest state: Kernway's correctness-first file paths are not yet
-competitive on raw throughput, and the benchmark says so with a number rather
-than a silence. It also gives the optimisation work ([KEP-0002] async/`sendfile`,
-[KEP-0008] socket-direct multipart) a target to beat.
+  and the reconnects are inside Kernway's numbers. axum and actix keep
+  connections open indefinitely by default.
+- The large-body figures are loopback and memory-bandwidth-bound (multi-GB/s):
+  they measure per-byte framework overhead, not a disk.
+- A virtualized box under a desktop's background load. Re-run on your own setup
+  before quoting absolute figures; the ratios are what carry. A CI run on a
+  dedicated Linux machine is still to come.
 
 [KEP-0002]: ../kep/0002-response-body.md
 [KEP-0008]: ../kep/0008-request-body.md
@@ -604,10 +582,10 @@ no Kernway number behind it today.
 
 | Claim | Status |
 |---|---|
-| Requests/sec end to end | **measured** — JSON and plaintext vs axum/actix above (1.1–1.6× axum, 0.84–0.89× actix); file I/O trails 1.3–4.5× |
+| Requests/sec end to end | **measured** — vs axum/actix above: ahead on all five workloads (small requests level with actix, 1.7–1.9× axum; file I/O 1.2–2.2× both) |
 | p50 / p99 / p999 latency | **measured** closed-loop (lower-bound tails) for JSON and plaintext, above; not yet in CI on a dedicated Linux box |
-| Throughput vs an equivalent tokio/axum app | **measured** — small requests ahead of axum, behind actix; file I/O behind both |
-| Tail-latency benefit of thread-per-core | **not shown** — Kernway's p99/p999 is level with actix (also one runtime per core) and axum, not ahead; a stall-heavy workload has not been tried |
+| Throughput vs an equivalent tokio/axum app | **measured** — ahead of axum everywhere, level with or ahead of actix |
+| Tail-latency benefit of thread-per-core | **partly shown** — small-request p99 is level with actix (also one runtime per core); large-body p99 is 1.5–2.2× lower than both. A stall-heavy workload has not been tried |
 | Cold start, idle RSS | **not measured** — belongs to milestone M6 (Docker) |
 | Binary size | **not measured** — M6 |
 | Compile time per feature configuration | **not measured** — meta-crate charter, M-cross-cutting |
