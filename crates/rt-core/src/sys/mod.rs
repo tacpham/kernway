@@ -26,6 +26,11 @@ pub use signal::on_interrupt;
 /// Pin the calling thread to `core`, so a shard's tasks, its reactor, and its
 /// socket buffers stay on one CPU's caches.
 ///
+/// `core` is an index into the CPUs the thread is *allowed* to use (its affinity
+/// mask, as `taskset`, a cgroup cpuset or a container runtime set it), not a CPU
+/// number: shard 0 goes to the first allowed CPU. That keeps a process inside the
+/// CPUs it was given, and two processes that were given disjoint CPUs apart.
+///
 /// # Portability
 /// Only Linux can actually do this. macOS/iOS removed thread-affinity control
 /// (`THREAD_AFFINITY_POLICY` is ignored on Apple Silicon), and the Windows
