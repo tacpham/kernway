@@ -5,7 +5,7 @@
 
 use kernway_core::request::Request;
 use kernway_core::response::Response;
-use kernway_server::{AppBuilder, Cors, CsrfProtection, HttpSecurity, KeepAliveConfig, KernwayApp, RateLimit, RequestScope, SecurityHeaders, StatusCode};
+use kernway_server::{AppBuilder, Cors, CsrfProtection, HttpSecurity, KeepAliveConfig, KernwayApp, RateLimit, RequestScope, SecurityHeaders, ServerLimits, StatusCode};
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -178,6 +178,169 @@ fn a_slow_client_is_cut_off_at_the_idle_timeout() {
     assert_eq!(n, 0, "closed without an answer");
     assert!(started.elapsed() < Duration::from_secs(4));
     assert_eq!(hits.load(Ordering::SeqCst), 0);
+}
+
+/// Send `bytes` one at a time, `gap` apart, until the server answers or closes;
+/// returns what it answered and how long that took.
+fn trickle(port: u16, head: &[u8], bytes: &[u8], gap: Duration) -> (String, Duration) {
+    let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    s.set_nonblocking(false).unwrap();
+    let started = Instant::now();
+    s.write_all(head).unwrap();
+    let mut out = Vec::new();
+    let mut buf = [0u8; 4096];
+    for b in bytes {
+        s.set_read_timeout(Some(gap)).unwrap();
+        match s.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                out.extend_from_slice(&buf[..n]);
+                break;
+            }
+            Err(_) => {}
+        }
+        if s.write_all(std::slice::from_ref(b)).is_err() {
+            break;
+        }
+        if started.elapsed() > Duration::from_secs(8) {
+            break;
+        }
+    }
+    s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let _ = s.read_to_end(&mut out);
+    (String::from_utf8_lossy(&out).into_owned(), started.elapsed())
+}
+
+#[test]
+fn a_head_trickled_inside_every_pause_is_cut_off_at_the_head_timeout() {
+    // Each byte lands well inside the 5s idle timeout; only the head deadline
+    // can stop this one.
+    let limits = ServerLimits { head_timeout: Duration::from_millis(700), ..ServerLimits::default() };
+    let (port, hits) = start(move |b| b.limits(limits));
+    let filler = "X-Slow: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\n".repeat(10);
+    let (resp, took) = trickle(port, b"GET /hit HTTP/1.1\r\n", filler.as_bytes(), Duration::from_millis(50));
+    assert!(status(&resp).starts_with("HTTP/1.1 408"), "{resp:?}");
+    assert!(took < Duration::from_secs(3), "took {took:?}");
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn a_body_trickled_below_the_minimum_rate_is_cut_off() {
+    let limits = ServerLimits {
+        body_min_rate: 1000,
+        body_rate_grace: Duration::from_millis(300),
+        ..ServerLimits::default()
+    };
+    let (port, _) = start(move |b| b.limits(limits));
+    let body = vec![b'x'; 10_000];
+    let (resp, took) = trickle(
+        port,
+        b"POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 10000\r\n\r\n",
+        &body,
+        Duration::from_millis(50),
+    );
+    assert!(status(&resp).starts_with("HTTP/1.1 408"), "{resp:?}");
+    assert!(took < Duration::from_secs(3), "took {took:?}");
+}
+
+#[test]
+fn a_handler_that_never_returns_gets_a_503_at_the_request_timeout() {
+    let limits = ServerLimits { request_timeout: Some(Duration::from_millis(300)), ..ServerLimits::default() };
+    let (port, _) = start(move |b| {
+        b.limits(limits).get("/hang", |_req: Request, _s: &RequestScope| async {
+            std::future::pending::<Response>().await
+        })
+    });
+    let started = Instant::now();
+    let resp = exchange(port, b"GET /hang HTTP/1.1\r\nHost: x\r\n\r\n");
+    assert!(status(&resp).starts_with("HTTP/1.1 503"), "{resp:?}");
+    assert!(started.elapsed() < Duration::from_secs(3));
+    // The shard is still serving.
+    assert!(status(&exchange(port, b"GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")).contains("200"));
+}
+
+/// A fresh, empty directory for one test's spooled uploads.
+fn spool_dir(name: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("kw-spool-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// Wait up to 3s for `dir` to hold no files.
+fn becomes_empty(dir: &std::path::Path) -> bool {
+    for _ in 0..150 {
+        if std::fs::read_dir(dir).unwrap().next().is_none() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    false
+}
+
+#[test]
+fn an_upload_abandoned_mid_body_leaves_no_temp_file() {
+    let dir = spool_dir("abandon");
+    let d = dir.clone();
+    let (port, _) = start(move |b| b.max_inmemory_body(100).upload_temp_dir(d));
+    // Content-Length and chunked both spool past 100 bytes; hang up half-way.
+    let cases: [&[u8]; 2] = [
+        b"POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 100000\r\n\r\n",
+        b"POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n1388\r\n",
+    ];
+    for head in cases {
+        let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        s.write_all(head).unwrap();
+        s.write_all(&[b'x'; 5000]).unwrap();
+        std::thread::sleep(Duration::from_millis(150)); // let the spool file appear
+        drop(s);
+        assert!(becomes_empty(&dir), "a temp file outlived its connection: {:?}", std::fs::read_dir(&dir).unwrap().collect::<Vec<_>>());
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn uploads_past_the_total_spool_budget_are_refused() {
+    let dir = spool_dir("budget");
+    let d = dir.clone();
+    let limits = ServerLimits { max_spool_bytes_total: 4000, ..ServerLimits::default() };
+    let (port, _) = start(move |b| b.max_inmemory_body(100).upload_temp_dir(d).limits(limits));
+    let mut ok = b"POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 3000\r\nConnection: close\r\n\r\n".to_vec();
+    ok.extend_from_slice(&[b'x'; 3000]);
+    assert!(exchange(port, &ok).contains("spooled 3000"), "one upload fits the budget");
+    let resp = exchange(port, b"POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 5000\r\n\r\n");
+    assert!(status(&resp).starts_with("HTTP/1.1 503"), "{resp:?}");
+    assert!(becomes_empty(&dir));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_client_that_stops_reading_is_let_go_at_the_write_timeout() {
+    // One connection per shard: the second client is served only once the
+    // server has given up on the first, which never reads its 32 MiB.
+    let limits = ServerLimits {
+        write_timeout: Duration::from_millis(300),
+        max_connections: 1,
+        ..ServerLimits::default()
+    };
+    let (port, hits) = start(move |b| {
+        b.limits(limits).get("/big", |_req: Request, _s: &RequestScope| async {
+            Response::new(StatusCode::OK).body(vec![b'x'; 32 * 1024 * 1024])
+        })
+    });
+    // `start` probed the port with a connection that is now closed; let the
+    // shard see it go before the limit of one matters.
+    std::thread::sleep(Duration::from_millis(100));
+    let mut stalled = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    stalled.write_all(b"GET /big HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+
+    let started = Instant::now();
+    let resp = exchange(port, b"GET /hit HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+    assert!(status(&resp).contains("200"), "{resp:?}");
+    assert!(started.elapsed() < Duration::from_secs(4), "waited {:?}", started.elapsed());
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    drop(stalled);
 }
 
 #[test]

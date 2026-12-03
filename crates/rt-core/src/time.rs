@@ -47,7 +47,7 @@ pub(crate) struct Timers {
     heap: BinaryHeap<Reverse<Entry>>,
     /// Live timers only — a cancelled id is absent here even while its heap
     /// entry lingers.
-    wakers: HashMap<TimerId, Waker>,
+    wakers: HashMap<TimerId, Waker, crate::fasthash::BuildIdHasher>,
     next_id: TimerId,
 }
 
@@ -117,6 +117,18 @@ impl Sleep {
     /// The instant this sleep completes.
     pub fn deadline(&self) -> Instant {
         self.deadline
+    }
+}
+
+impl Sleep {
+    /// Register a sleep whose deadline is known to lie in the future, without
+    /// reading the clock again to check it.
+    fn register(&mut self, cx: &Context<'_>) {
+        let id = crate::executor::with_timers(|t| t.allocate());
+        self.id = Some(id);
+        let deadline = self.deadline;
+        let waker = cx.waker().clone();
+        crate::executor::with_timers(|t| t.park(id, deadline, waker));
     }
 }
 
@@ -190,7 +202,11 @@ impl From<Elapsed> for std::io::Error {
 /// Future returned by [`timeout`].
 pub struct Timeout<F> {
     future: F,
-    sleep: Sleep,
+    limit: Duration,
+    /// Started the first time `future` is pending: a future that finishes on
+    /// its first poll — a write the socket takes at once, a handler that does
+    /// not wait — never reads the clock or touches the timer heap.
+    sleep: Option<Sleep>,
 }
 
 impl<F: Future> Future for Timeout<F> {
@@ -208,14 +224,29 @@ impl<F: Future> Future for Timeout<F> {
         }
         // The inner future is checked first, so work that completes in the same
         // tick as the deadline is reported as success rather than a timeout.
-        match Pin::new(&mut this.sleep).poll(cx) {
-            Poll::Ready(()) => Poll::Ready(Err(Elapsed)),
-            Poll::Pending => Poll::Pending,
+        match &mut this.sleep {
+            Some(sleep) => match Pin::new(sleep).poll(cx) {
+                Poll::Ready(()) => Poll::Ready(Err(Elapsed)),
+                Poll::Pending => Poll::Pending,
+            },
+            None if this.limit.is_zero() => Poll::Ready(Err(Elapsed)),
+            None => {
+                // One clock read starts the limit; the deadline is in the future
+                // by construction, so the sleep registers without a second one.
+                let sleep = this.sleep.insert(sleep_until(Instant::now() + this.limit));
+                sleep.register(cx);
+                Poll::Pending
+            }
         }
     }
 }
 
 /// Run `future`, giving up after `duration`.
+///
+/// The limit starts when the timeout is first polled and `future` is not yet
+/// done — in practice when it is awaited, as it nearly always is right where
+/// it is built. A future that finishes on its first poll costs no clock read
+/// and no timer.
 ///
 /// ```
 /// # use rt_core::{Executor, time};
@@ -229,7 +260,8 @@ impl<F: Future> Future for Timeout<F> {
 pub fn timeout<F: Future>(duration: Duration, future: F) -> Timeout<F> {
     Timeout {
         future,
-        sleep: sleep(duration),
+        limit: duration,
+        sleep: None,
     }
 }
 

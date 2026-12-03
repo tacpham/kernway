@@ -1204,9 +1204,11 @@ dependencies = [
  "kernway-validation",
  "kernway-web",
  "matchit",
+ "memchr",
  "rt-core",
  "rt-net",
  "serde",
+ "serde_json",
  "thiserror",
 ]
 

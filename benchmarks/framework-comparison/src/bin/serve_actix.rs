@@ -3,6 +3,8 @@
 //!   GET  /download   → actix-files NamedFile (streamed)
 //!   POST /upload     → stream the body to a temp file, then remove it, 200
 //!   POST /multipart  → actix-multipart, write the file field to a temp file, 200
+//!   POST /json       → deserialize an Order, reply with a Receipt as JSON
+//!   GET  /plaintext  → a fixed 13-byte text body
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -10,6 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use actix_files::NamedFile;
 use actix_multipart::Multipart;
 use actix_web::{web, App, HttpServer, Responder};
+use framework_comparison::{Order, Receipt, HELLO};
 use futures_util::StreamExt;
 use tokio::io::AsyncWriteExt;
 
@@ -58,6 +61,14 @@ async fn multipart(mut payload: Multipart) -> impl Responder {
     format!("ok {saved}")
 }
 
+async fn json(order: web::Json<Order>) -> impl Responder {
+    web::Json(Receipt::for_order(order.into_inner()))
+}
+
+async fn plaintext() -> impl Responder {
+    HELLO
+}
+
 #[actix_web::main]
 async fn main() -> std::io::Result<()> {
     let port = std::env::var("PORT").unwrap_or_else(|_| "8082".into());
@@ -74,6 +85,8 @@ async fn main() -> std::io::Result<()> {
             .route("/download", web::get().to(download))
             .route("/upload", web::post().to(upload))
             .route("/multipart", web::post().to(multipart))
+            .route("/json", web::post().to(json))
+            .route("/plaintext", web::get().to(plaintext))
     })
     .bind(format!("0.0.0.0:{port}"))?
     .run()

@@ -3,6 +3,8 @@
 //!   GET  /download   → stream a fixed file (Response::file, off the blocking pool)
 //!   POST /upload     → ingest the body (spooled to disk) and 200
 //!   POST /multipart  → parse the form, spool the file part to disk, 200
+//!   POST /json       → deserialize an Order, reply with a Receipt as JSON
+//!   GET  /plaintext  → a fixed 13-byte text body
 //!
 //! PORT and BENCH_FILE_MIB come from the environment so the orchestration controls them.
 
@@ -12,7 +14,10 @@ use di_core::RequestScope;
 use kernway_core::error::StatusCode;
 use kernway_core::request::Request;
 use kernway_core::response::Response;
+use framework_comparison::{Order, Receipt, HELLO};
+use kernway_core::response::IntoResponse;
 use kernway_server::{KernwayApp, Multipart, UploadFile};
+use kernway_web::Json;
 
 fn main() -> std::io::Result<()> {
     let port = std::env::var("PORT").unwrap_or_else(|_| "8080".into());
@@ -30,6 +35,9 @@ fn main() -> std::io::Result<()> {
         .bind(&format!("0.0.0.0:{port}"))
         // Small threshold so an upload streams to disk — the realistic large-body path.
         .max_inmemory_body(64 * 1024)
+        // Experiments only: the default is what the comparison measures.
+        .workers(std::env::var("KW_SHARDS").ok().and_then(|s| s.parse().ok()).unwrap_or_else(rt_core_default_shards))
+        .file_chunk_size(std::env::var("KW_FILE_CHUNK").ok().and_then(|s| s.parse().ok()).unwrap_or(256 * 1024))
         .get("/download", move |_req: Request, _s: &RequestScope| {
             let path = dl_path.clone();
             async move { Response::new(StatusCode::OK).file(path, download_len) }
@@ -56,6 +64,22 @@ fn main() -> std::io::Result<()> {
                 Err(e) => Response::new(StatusCode::BAD_REQUEST).body(e.to_string().into_bytes()),
             }
         })
+        .post("/json", |req: Request, _s: &RequestScope| async move {
+            match Json::<Order>::from_request(&req) {
+                Ok(Json(order)) => Json(Receipt::for_order(order)).into_response(),
+                Err(e) => Response::new(StatusCode::BAD_REQUEST).body(e.into_bytes()),
+            }
+        })
+        .get("/plaintext", |_req: Request, _s: &RequestScope| async move {
+            Response::new(StatusCode::OK)
+                .content_type("text/plain; charset=utf-8")
+                .body(HELLO.as_bytes().to_vec())
+        })
         .build()
         .run()
+}
+
+/// One shard per CPU — what Kernway does when `KW_SHARDS` is not set.
+fn rt_core_default_shards() -> usize {
+    std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get)
 }

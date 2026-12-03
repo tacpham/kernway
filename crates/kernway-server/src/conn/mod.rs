@@ -1,0 +1,37 @@
+//! Serving a connection: what every connection shares, and the protocols.
+
+pub(crate) mod h1;
+pub(crate) mod spool;
+pub(crate) mod transport;
+
+pub(crate) use transport::Transport;
+
+
+
+use crate::limits::ServerLimits;
+use crate::app::*;
+
+/// What every connection on the server is configured with, shared by all of
+/// them (one `Arc`, cloned per connection).
+pub(crate) struct ConnConfig {
+    pub(crate) keep_alive: KeepAliveConfig,
+    pub(crate) file_chunk: usize,
+    pub(crate) upload: UploadConfig,
+    pub(crate) limits: ServerLimits,
+    /// Bytes all spooled bodies hold on disk together, against
+    /// [`ServerLimits::max_spool_bytes_total`].
+    pub(crate) spool: kernway_core::request::SpoolBudget,
+}
+
+impl ConnConfig {
+    pub(crate) fn new(keep_alive: KeepAliveConfig, file_chunk: usize, upload: UploadConfig, limits: ServerLimits) -> Self {
+        let spool = kernway_core::request::SpoolBudget::new(limits.max_spool_bytes_total);
+        Self {
+            keep_alive,
+            file_chunk,
+            upload,
+            limits,
+            spool,
+        }
+    }
+}

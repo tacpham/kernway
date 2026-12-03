@@ -70,6 +70,12 @@ fn bind_shared(addr: SocketAddr) -> io::Result<TcpListener> {
 - macOS = development environment, not production
 - Thread-per-core has 2 benefits: (1) cache locality (requires pinning), (2) zero lock contention (does not require pinning)
 - Benefit #2 works on all platforms
+- Pinning is **off by default** on every platform (`server.pin_shards = true`
+  opts in). Measured on Linux: pinned, the blocking pool's threads piled onto
+  one shard's core and starved it — download p99 0.6–0.8 s and half the
+  throughput; small requests were the same either way. Unpinned, the kernel
+  still keeps a busy shard on its core, and moves it only when the core is
+  crowded. See [BENCHMARKS.md](BENCHMARKS.md#requestss-and-latency-vs-axum-and-actix).
 
 **Implementation** (`rt-core/src/sys/`):
 

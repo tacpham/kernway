@@ -10,18 +10,178 @@ use std::path::PathBuf;
 /// (bodies over `max_inmemory_body`). Handlers reach it through the `UploadFile` /
 /// `Multipart` extractors; the file is removed when this is dropped unless it was moved
 /// out (e.g. `UploadFile::persist`). Memory stays O(chunk), not O(body).
+///
+/// The server builds one the moment it creates the temp file, so a client that
+/// disconnects mid-upload (or an upload refused part-way) never leaves a file
+/// behind: dropping the half-written body removes it.
 #[derive(Debug)]
 pub struct SpooledBody {
     /// Path to the temp file holding the body.
     pub path: PathBuf,
     /// Full body length in bytes.
     pub len: u64,
+    /// The share of the server's spool budget this body holds, returned on drop.
+    /// `None` when no budget applies.
+    pub lease: Option<SpoolLease>,
+}
+
+/// A process-wide ceiling on bytes held in spooled request bodies at once.
+///
+/// `max_upload_size` bounds one upload; this bounds them all together, so many
+/// concurrent large uploads cannot fill the disk between them. Cheap to clone
+/// (an `Arc`); every clone draws on the same total.
+#[derive(Debug, Clone)]
+pub struct SpoolBudget {
+    used: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    max: u64,
+}
+
+impl SpoolBudget {
+    /// A budget of `max` bytes in total.
+    pub fn new(max: u64) -> Self {
+        Self {
+            used: std::sync::Arc::default(),
+            max,
+        }
+    }
+
+    /// Bytes currently held by live leases.
+    pub fn used(&self) -> u64 {
+        self.used.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The configured ceiling.
+    pub fn max(&self) -> u64 {
+        self.max
+    }
+
+    /// Take an empty lease to grow as bytes arrive.
+    pub fn lease(&self) -> SpoolLease {
+        SpoolLease {
+            budget: self.clone(),
+            bytes: 0,
+        }
+    }
+}
+
+/// Bytes of a [`SpoolBudget`] held by one spooled body; released on drop.
+#[derive(Debug)]
+pub struct SpoolLease {
+    budget: SpoolBudget,
+    bytes: u64,
+}
+
+impl SpoolLease {
+    /// Claim `more` bytes. `false` (and nothing claimed) if that would take the
+    /// budget past its ceiling.
+    pub fn try_grow(&mut self, more: u64) -> bool {
+        use std::sync::atomic::Ordering;
+        let used = &self.budget.used;
+        let mut current = used.load(Ordering::Acquire);
+        loop {
+            let Some(total) = current.checked_add(more).filter(|&t| t <= self.budget.max) else {
+                return false;
+            };
+            match used.compare_exchange_weak(current, total, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => {
+                    self.bytes += more;
+                    return true;
+                }
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
+    /// Bytes this lease holds.
+    pub fn bytes(&self) -> u64 {
+        self.bytes
+    }
+}
+
+impl Drop for SpoolLease {
+    fn drop(&mut self) {
+        self.budget
+            .used
+            .fetch_sub(self.bytes, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+/// One part of a `multipart/form-data` body that the server split off while the
+/// body arrived — so a large form is written to disk once, part by part, instead
+/// of spooled whole and parsed afterwards. Read through `Multipart`.
+#[derive(Debug)]
+pub struct FormPart {
+    /// `Content-Disposition`'s `name`.
+    pub name: String,
+    /// `Content-Disposition`'s `filename`, present on a file part.
+    pub filename: Option<String>,
+    /// The part's own `Content-Type`, if it sent one.
+    pub content_type: Option<String>,
+    /// The part's bytes.
+    pub body: FormPartBody,
+}
+
+/// Where a [`FormPart`]'s bytes are.
+#[derive(Debug)]
+pub enum FormPartBody {
+    /// A form field, in memory.
+    Memory(Vec<u8>),
+    /// A file part, in its own temp file (removed when dropped).
+    Spooled(SpooledBody),
+}
+
+/// The parts of a `multipart/form-data` body the server already split — see
+/// [`FormPart`]. Taken once, by the extractor that reads the form.
+///
+/// Behind a lock only because extractors see the request by reference; it is
+/// never contended (one request, one task).
+#[derive(Debug, Default)]
+pub struct ParsedForm(std::sync::Mutex<Option<Vec<FormPart>>>);
+
+impl ParsedForm {
+    /// Hold `parts` for the extractor.
+    #[must_use]
+    pub fn new(parts: Vec<FormPart>) -> Self {
+        Self(std::sync::Mutex::new(Some(parts)))
+    }
+
+    /// The parts, if the server split the body and nobody took them yet.
+    pub fn take(&self) -> Option<Vec<FormPart>> {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take()
+    }
+
+    /// Whether the server split the body into parts (and they are still here).
+    #[must_use]
+    pub fn is_present(&self) -> bool {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_some()
+    }
 }
 
 impl Drop for SpooledBody {
     fn drop(&mut self) {
         // Best-effort cleanup: if the body was persisted (renamed) this is already gone.
         let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+#[cfg(test)]
+mod spool_budget_tests {
+    use super::*;
+
+    #[test]
+    fn leases_share_one_ceiling_and_return_bytes_on_drop() {
+        let budget = SpoolBudget::new(100);
+        let mut a = budget.lease();
+        let mut b = budget.lease();
+        assert!(a.try_grow(60));
+        assert!(!b.try_grow(50), "60 + 50 is past the ceiling");
+        assert_eq!(b.bytes(), 0, "a refused claim takes nothing");
+        assert!(b.try_grow(40));
+        assert_eq!(budget.used(), 100);
+        drop(a);
+        assert_eq!(budget.used(), 40);
+        drop(b);
+        assert_eq!(budget.used(), 0);
     }
 }
 
@@ -74,6 +234,10 @@ pub struct Request {
     /// and was streamed to a temporary file. Reached via the `UploadFile`/`Multipart`
     /// extractors; [`body_bytes`](Self::body_bytes) reads it for the buffered extractors.
     pub body_spool: Option<SpooledBody>,
+    /// A large `multipart/form-data` body, already split into its parts as it
+    /// arrived (then `body` is empty and `body_spool` is `None`). Read through
+    /// the `Multipart` extractor.
+    pub form: ParsedForm,
     /// The TCP peer address the request arrived on — the direct client, or a
     /// reverse proxy when one sits in front. `None` on a hand-built request. The
     /// *real* client IP behind a proxy is resolved from this plus the forwarded
@@ -93,6 +257,7 @@ impl Request {
             path_params: HashMap::new(),
             body: Vec::new(),
             body_spool: None,
+            form: ParsedForm::default(),
             remote_addr: None,
         }
     }

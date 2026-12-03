@@ -52,6 +52,11 @@
 | A head over 8 KiB refused (431) without buffering it; a body over max_upload_size refused (413) before it is read; a chunked upload past the ceiling stopped mid-way | ✅ PASS | `oversized_heads_and_bodies_are_refused_before_they_are_read`<br>`a_large_chunked_upload_is_spooled_and_one_past_the_ceiling_refused`<br>`parser::byte_parser_tests::a_head_that_never_ends_is_rejected_rather_than_buffered_forever`<br>`app::tests::an_upload_over_the_ceiling_is_refused_with_413` |
 | Large bodies (Content-Length or chunked) spooled to disk, not memory | ✅ PASS | `a_large_chunked_upload_is_spooled_and_one_past_the_ceiling_refused`<br>`app::tests::a_large_body_spools_to_disk_not_memory` |
 | Slow clients (slowloris) cut off at the idle timeout without an answer | ✅ PASS | `a_slow_client_is_cut_off_at_the_idle_timeout`<br>`app::keep_alive_tests::an_idle_connection_is_closed_after_the_timeout` |
+| A head trickled a byte inside every pause cut off at the head timeout (408); a body below the minimum rate cut off (408) | ✅ PASS | `a_head_trickled_inside_every_pause_is_cut_off_at_the_head_timeout`<br>`a_body_trickled_below_the_minimum_rate_is_cut_off`<br>`limits::tests::a_trickled_body_falls_below_the_floor_after_its_grace` |
+| A handler that never returns answered 503 at the request timeout; the shard keeps serving | ✅ PASS | `a_handler_that_never_returns_gets_a_503_at_the_request_timeout` |
+| A client that stops reading its response let go at the write timeout | ✅ PASS | `a_client_that_stops_reading_is_let_go_at_the_write_timeout` |
+| An upload abandoned mid-body leaves no temp file (Content-Length and chunked); uploads past the total spool budget refused (503) | ✅ PASS | `an_upload_abandoned_mid_body_leaves_no_temp_file`<br>`uploads_past_the_total_spool_budget_are_refused`<br>`request::spool_budget_tests::leases_share_one_ceiling_and_return_bytes_on_drop` |
+| A shard out of file descriptors backs off and recovers instead of exiting; at max_connections new clients wait in the backlog | ✅ PASS | `rt-net/tests/fd_exhaustion.rs`<br>`shard::tests::at_the_connection_limit_the_shard_waits_until_one_closes` |
 | Request floods slowed with 429 per client; a forged X-Forwarded-For does not escape the limit; repeat offenders banned | ✅ PASS | `a_flood_from_one_client_is_slowed_down`<br>`a_forged_x_forwarded_for_does_not_escape_the_rate_limit`<br>`rate_limit::tests::escalates_to_a_ban_after_repeated_violations`<br>`rate_limit::tests::separate_clients_have_separate_buckets` |
 | Client IP behind proxies: X-Forwarded-For trusted only from configured proxies; a spoofed left-hand entry defeated | ✅ PASS | `tracking::tests::a_direct_client_uses_the_peer_and_ignores_forwarded_headers`<br>`tracking::tests::a_spoofed_left_hand_entry_is_defeated`<br>`tracking::tests::behind_a_trusted_proxy_uses_the_forwarded_client` |
 
@@ -473,6 +478,12 @@
 | `a_header_built_from_user_input_cannot_split_the_response` | PASS | yes |
 | `a_large_chunked_upload_is_spooled_and_one_past_the_ceiling_refused` | PASS | yes |
 | `a_slow_client_is_cut_off_at_the_idle_timeout` | PASS | yes |
+| `a_head_trickled_inside_every_pause_is_cut_off_at_the_head_timeout` | PASS | yes |
+| `a_body_trickled_below_the_minimum_rate_is_cut_off` | PASS | yes |
+| `a_handler_that_never_returns_gets_a_503_at_the_request_timeout` | PASS | yes |
+| `a_client_that_stops_reading_is_let_go_at_the_write_timeout` | PASS | yes |
+| `an_upload_abandoned_mid_body_leaves_no_temp_file` | PASS | yes |
+| `uploads_past_the_total_spool_budget_are_refused` | PASS | yes |
 | `chunked_request_bodies_are_decoded_and_the_next_request_stays_in_step` | PASS | yes |
 | `cross_origin_reads_are_granted_only_to_listed_origins` | PASS | yes |
 | `forged_cross_site_writes_are_refused` | PASS | yes |

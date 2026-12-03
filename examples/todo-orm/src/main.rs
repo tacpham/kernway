@@ -11,12 +11,7 @@ use kernway_server::{
 };
 use kernway_web::{Json, Path, ProblemDetail};
 use serde::{Deserialize, Serialize};
-use std::future::Future;
 use std::sync::Arc;
-
-fn block_on<F: Future>(future: F) -> F::Output {
-    rt_core::Executor::new().unwrap().block_on(future).unwrap()
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[entity(table = "todos")]
@@ -44,20 +39,20 @@ impl TodoRepository {
         }
     }
 
-    pub fn find_all(&self) -> Vec<Todo> {
-        block_on(self.inner.find_all()).unwrap_or_default()
+    pub async fn find_all(&self) -> Vec<Todo> {
+        self.inner.find_all().await.unwrap_or_default()
     }
 
-    pub fn find_by_id(&self, id: u64) -> Option<Todo> {
-        block_on(self.inner.find_by_id(&id)).unwrap_or(None)
+    pub async fn find_by_id(&self, id: u64) -> Option<Todo> {
+        self.inner.find_by_id(&id).await.unwrap_or(None)
     }
 
-    pub fn save(&self, todo: Todo) -> Todo {
-        block_on(self.inner.save(todo)).unwrap()
+    pub async fn save(&self, todo: Todo) -> Todo {
+        self.inner.save(todo).await.unwrap()
     }
 
-    pub fn delete_by_id(&self, id: u64) {
-        let _ = block_on(self.inner.delete_by_id(&id));
+    pub async fn delete_by_id(&self, id: u64) {
+        let _ = self.inner.delete_by_id(&id).await;
     }
 }
 
@@ -68,30 +63,30 @@ pub struct TodoService {
 }
 
 impl TodoService {
-    pub fn list(&self) -> Vec<Todo> {
-        self.repo.find_all()
+    pub async fn list(&self) -> Vec<Todo> {
+        self.repo.find_all().await
     }
 
-    pub fn get(&self, id: u64) -> Option<Todo> {
-        self.repo.find_by_id(id)
+    pub async fn get(&self, id: u64) -> Option<Todo> {
+        self.repo.find_by_id(id).await
     }
 
-    pub fn create(&self, title: String) -> Todo {
+    pub async fn create(&self, title: String) -> Todo {
         self.repo.save(Todo {
             id: 0,
             title,
             done: false,
-        })
+        }).await
     }
 
-    pub fn complete(&self, id: u64) -> Option<Todo> {
-        let mut todo = self.repo.find_by_id(id)?;
+    pub async fn complete(&self, id: u64) -> Option<Todo> {
+        let mut todo = self.repo.find_by_id(id).await?;
         todo.done = true;
-        Some(self.repo.save(todo))
+        Some(self.repo.save(todo).await)
     }
 
-    pub fn delete(&self, id: u64) {
-        self.repo.delete_by_id(id)
+    pub async fn delete(&self, id: u64) {
+        self.repo.delete_by_id(id).await
     }
 }
 
@@ -110,7 +105,7 @@ fn main() {
         .layer(LoggingMiddleware::new())
         .get("/todos", |_req: Request, ctx: &RequestScope| {
             let svc = ctx.get::<TodoService>().unwrap();
-            async move { Json(svc.list()).into_response() }
+            async move { Json(svc.list().await).into_response() }
         })
         .get("/todos/{id}", |req: Request, ctx: &RequestScope| {
             let svc = ctx.get::<TodoService>().unwrap();
@@ -119,7 +114,7 @@ fn main() {
                     Ok(path) => *path,
                     Err(err) => return ProblemDetail::bad_request(err),
                 };
-                match svc.get(id) {
+                match svc.get(id).await {
                     Some(todo) => Json(todo).into_response(),
                     None => ProblemDetail::not_found(format!("todo {} not found", id)),
                 }
@@ -140,7 +135,7 @@ fn main() {
                     }
                 };
 
-                Json(svc.create(body.title)).into_response()
+                Json(svc.create(body.title).await).into_response()
             }
         })
         .put(
@@ -152,7 +147,7 @@ fn main() {
                         Ok(path) => *path,
                         Err(err) => return ProblemDetail::bad_request(err),
                     };
-                    match svc.complete(id) {
+                    match svc.complete(id).await {
                         Some(todo) => Json(todo).into_response(),
                         None => ProblemDetail::not_found(format!("todo {} not found", id)),
                     }
@@ -166,7 +161,7 @@ fn main() {
                     Ok(path) => *path,
                     Err(err) => return ProblemDetail::bad_request(err),
                 };
-                svc.delete(id);
+                svc.delete(id).await;
                 kernway_core::error::StatusCode::NO_CONTENT.into_response()
             }
         })

@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 use crate::reactor::{Reactor, UNPARK_TOKEN};
 use crate::task::{waker_for, Shared, Task, TaskId, MAIN_TASK};
 use crate::time::Timers;
+use crate::watchdog::Beat;
 
 thread_local! {
     /// The executor driving this thread, if any — backs [`spawn`] and
@@ -80,6 +81,10 @@ struct Inner {
     io_tick: Cell<u32>,
     /// When the reactor was last polled, for the [`IO_POLL_INTERVAL`] budget.
     last_io_poll: Cell<Instant>,
+    /// Poll counter the slow-poll watchdog samples (odd while a poll runs).
+    beat: Arc<Beat>,
+    /// This executor's copy of the counter, so bumping it is a plain store.
+    epoch: Cell<u64>,
 }
 
 /// How long a busy run queue may go without the reactor being polled.
@@ -111,9 +116,25 @@ impl Inner {
         let Some(task) = self.tasks.borrow().get(id) else {
             return; // already finished; a late wake is a no-op
         };
+        self.beat();
         if task.poll() {
             self.tasks.borrow_mut().remove(id);
         }
+    }
+
+    /// Mark a poll starting, for the slow-poll watchdog: one plain store, no
+    /// clock read (see `watchdog`). The poll's end is implied by the next
+    /// poll's start, or by [`idle`](Self::idle).
+    #[inline]
+    fn beat(&self) {
+        let epoch = self.epoch.get().wrapping_add(1);
+        self.epoch.set(epoch);
+        self.beat.publish_running(epoch);
+    }
+
+    /// Mark the executor as not polling: about to sleep, or no longer driven.
+    fn idle(&self) {
+        self.beat.publish_idle(self.epoch.get());
     }
 
     /// Run every task woken so far. Returns how many were polled.
@@ -147,6 +168,7 @@ impl Inner {
             self.shared.set_parked(false);
             return Ok(());
         }
+        self.idle();
         // Sleep no longer than the nearest deadline, so timers fire on time
         // without a dedicated thread: the reactor's own timeout is the clock.
         let timeout = self
@@ -154,10 +176,17 @@ impl Inner {
             .borrow_mut()
             .next_deadline()
             .map(|d| d.saturating_duration_since(Instant::now()));
-        let result = self.reactor.borrow_mut().poll(timeout);
-        self.shared.set_parked(false);
-        self.mark_io_polled(); // the reactor is current again
-        self.fire_timers();
+        // Awake again before the wakes go out: a same-thread wake then needs no
+        // unpark (it was one `eventfd` write per wake-up, measured).
+        let result = self
+            .reactor
+            .borrow_mut()
+            .poll_then(timeout, || self.shared.set_parked(false));
+        // One clock read serves both: the reactor is current as of `now`, and
+        // the timers due by `now` fire (it was three reads per wake-up).
+        let now = Instant::now();
+        self.mark_io_polled_at(now); // the reactor is current again
+        self.fire_timers_at(now);
         result.map(|_| ())
     }
 
@@ -169,10 +198,16 @@ impl Inner {
         if self.timers.borrow().is_empty() {
             return;
         }
+        self.fire_timers_at(Instant::now());
+    }
+
+    /// [`fire_timers`](Self::fire_timers) with the clock already read.
+    fn fire_timers_at(&self, now: Instant) {
+        if self.timers.borrow().is_empty() {
+            return;
+        }
         let mut expired = Vec::new();
-        self.timers
-            .borrow_mut()
-            .fire_expired(Instant::now(), &mut expired);
+        self.timers.borrow_mut().fire_expired(now, &mut expired);
         // Wake outside the borrow: a woken task may register a new timer.
         for waker in expired {
             waker.wake();
@@ -196,15 +231,17 @@ impl Inner {
             .map(|_| ());
         // Timers must advance here too, or a busy run queue would postpone every
         // deadline for as long as it stays busy.
-        self.mark_io_polled();
-        self.fire_timers();
+        let now = Instant::now();
+        self.mark_io_polled_at(now);
+        self.fire_timers_at(now);
         result
     }
 
-    /// Restart the I/O budget: the reactor's view of readiness is current.
-    fn mark_io_polled(&self) {
+    /// Restart the I/O budget: the reactor's view of readiness is current as
+    /// of `now`.
+    fn mark_io_polled_at(&self, now: Instant) {
         self.io_tick.set(0);
-        self.last_io_poll.set(Instant::now());
+        self.last_io_poll.set(now);
     }
 
     /// Service I/O from a *busy* run queue: a real reactor poll once the
@@ -279,6 +316,8 @@ impl Executor {
                 shared: Arc::new(Shared::new(unparker)),
                 io_tick: Cell::new(0),
                 last_io_poll: Cell::new(Instant::now()),
+                beat: Beat::register(),
+                epoch: Cell::new(0),
             }),
         })
     }
@@ -375,22 +414,34 @@ impl Executor {
         let mut cx = Context::from_waker(&waker);
         let mut buf = VecDeque::new();
 
+        // The future is polled when it was woken — not on every round. A shard's
+        // `block_on` future is its accept loop, and re-polling it after every
+        // other connection's I/O turned each wake-up into an `accept` that
+        // returned `EAGAIN` (thousands a second under load, measured).
+        let mut woken = true; // the first poll
         loop {
-            // Consume any pending wake first: polling clears it, and a wake that
-            // arrives during the poll must survive to the next iteration.
-            self.inner.shared.take_main_woken();
-            if let Poll::Ready(output) = Pin::new(&mut future).poll(&mut cx) {
-                return Ok(output);
+            if woken {
+                // Consume the pending wake first: polling clears it, and a wake
+                // that arrives during the poll must survive to the next round.
+                self.inner.shared.take_main_woken();
+                self.inner.beat();
+                if let Poll::Ready(output) = Pin::new(&mut future).poll(&mut cx) {
+                    return Ok(output);
+                }
             }
             self.inner.drain_ready(&mut buf);
-            if self.inner.shared.take_main_woken() || self.inner.shared.has_ready() {
+            woken = self.inner.shared.take_main_woken();
+            if woken || self.inner.shared.has_ready() {
                 // Progress is possible without sleeping — but still collect I/O
                 // periodically, or a self-waking task starves every socket on
                 // this shard.
                 self.inner.poll_io_periodic()?;
+                // I/O or a timer collected just now may have woken the future.
+                woken |= self.inner.shared.take_main_woken();
                 continue;
             }
             self.inner.park()?;
+            woken = self.inner.shared.take_main_woken();
         }
     }
 }
@@ -400,7 +451,10 @@ struct EnterGuard;
 
 impl Drop for EnterGuard {
     fn drop(&mut self) {
-        CURRENT.with(|c| *c.borrow_mut() = None);
+        // No longer driven: the watchdog must not read the last poll as running.
+        if let Some(inner) = CURRENT.with(|c| c.borrow_mut().take()) {
+            inner.idle();
+        }
     }
 }
 
@@ -485,6 +539,47 @@ mod tests {
                 Poll::Pending
             }
         }
+    }
+
+    /// The `block_on` future is polled when woken, not on every round of the
+    /// loop: busy spawned tasks must not re-poll it (on a shard, that future is
+    /// the accept loop, and each spurious poll was an `accept` → `EAGAIN`).
+    #[test]
+    fn block_on_polls_its_future_only_when_woken() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        use std::task::Waker;
+
+        let ex = Executor::new().unwrap();
+        let polls = Rc::new(Cell::new(0u32));
+        let done = Rc::new(Cell::new(false));
+        let waker: Rc<RefCell<Option<Waker>>> = Rc::default();
+        let (p, d, w) = (Rc::clone(&polls), Rc::clone(&done), Rc::clone(&waker));
+        ex.block_on(async move {
+            let (d2, w2) = (Rc::clone(&d), Rc::clone(&w));
+            // 500 rounds of a self-waking task, then wake the root future once.
+            spawn(async move {
+                for _ in 0..500 {
+                    YieldOnce(false).await;
+                }
+                d2.set(true);
+                if let Some(waker) = w2.borrow_mut().take() {
+                    waker.wake();
+                }
+            });
+            std::future::poll_fn(|cx| {
+                p.set(p.get() + 1);
+                if d.get() {
+                    Poll::Ready(())
+                } else {
+                    *w.borrow_mut() = Some(cx.waker().clone());
+                    Poll::Pending
+                }
+            })
+            .await;
+        })
+        .unwrap();
+        assert_eq!(polls.get(), 2, "the first poll, then the one wake");
     }
 
     #[test]

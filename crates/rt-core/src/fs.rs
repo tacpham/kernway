@@ -1,0 +1,518 @@
+//! File I/O a shard may do itself — because it cannot block — and the
+//! zero-copy send that goes with it.
+//!
+//! A shard must never wait on a disk: every other connection on it would wait
+//! too. That is why file I/O goes through [`spawn_blocking`](crate::spawn_blocking).
+//! But data already in the page cache costs no disk wait, and handing such a
+//! read to the pool and back costs more than the read. So the runtime asks the
+//! kernel *which part of a file is in memory* ([`Residency`]) and serves that
+//! part on the shard — zero-copy with [`send_file`] where the socket allows —
+//! and only the cold part on the pool.
+//!
+//! How residency is known, per platform (probed, not assumed):
+//!
+//! | Platform / file system | Method |
+//! |---|---|
+//! | Linux tmpfs, ramfs | always in memory — no check |
+//! | Linux, any other (ext4, xfs, overlayfs, …) | `mmap` + `mincore` |
+//! | macOS | `mmap` + `mincore` |
+//! | Windows, or a file that cannot be mapped | unknown: everything goes to the pool |
+//!
+//! `mincore` and not the alternatives, because it is the one that is right
+//! everywhere we run: `preadv2(RWF_NOWAIT)` is refused by overlayfs (Docker's
+//! root file system) and tmpfs, and `cachestat` reports an overlayfs file as
+//! never cached (its pages belong to the inode underneath). A mapping of an
+//! overlayfs file is a mapping of the real file, so `mincore` sees its pages.
+//!
+//! Residency is a snapshot: a page can be evicted between the check and the
+//! send, and then that one send waits for the disk. Under memory pressure that
+//! is rare and short; the alternative — every send on the pool — is the cost
+//! this module exists to avoid.
+
+use std::fs::File;
+use std::io;
+
+/// Which parts of one file are in memory now.
+///
+/// Built once per file being served (one `mmap`, released on drop); each
+/// [`resident`](Self::resident) call is one `mincore`.
+pub struct Residency {
+    imp: imp::Residency,
+}
+
+impl Residency {
+    /// Prepare to ask about the first `len` bytes of `file`.
+    #[must_use]
+    pub fn new(file: &File, len: u64) -> Self {
+        Self {
+            imp: imp::Residency::new(file, len),
+        }
+    }
+
+    /// How many bytes from `offset` on (at most `max`) are in memory, counted
+    /// as an unbroken run from `offset`. `0` means the first page is not —
+    /// read it on the blocking pool.
+    #[must_use]
+    pub fn resident(&self, offset: u64, max: usize) -> usize {
+        self.imp.resident(offset, max)
+    }
+}
+
+/// Read up to `buf.len()` bytes of `file` at `offset` — blocking only if the
+/// data is not in memory, so call it on the shard only for what
+/// [`Residency::resident`] reported.
+///
+/// # Errors
+/// The read's I/O error.
+pub fn read_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+    #[cfg(unix)]
+    return std::os::unix::fs::FileExt::read_at(file, buf, offset);
+    #[cfg(windows)]
+    return std::os::windows::fs::FileExt::seek_read(file, buf, offset);
+}
+
+/// Send up to `len` bytes of `file` from `offset` to the non-blocking socket
+/// `socket` without copying them through user space (`sendfile`). Returns the
+/// bytes sent; [`WouldBlock`](io::ErrorKind::WouldBlock) when the socket's
+/// buffer is full; [`Unsupported`](io::ErrorKind::Unsupported) where the
+/// platform has no such call (send from a buffer instead).
+///
+/// The file side is read from the page cache: send only what
+/// [`Residency::resident`] reported, or the call waits for the disk.
+///
+/// # Errors
+/// The send's I/O error, `WouldBlock`, or `Unsupported`.
+#[cfg(unix)]
+pub fn send_file(socket: std::os::fd::RawFd, file: &File, offset: u64, len: usize) -> io::Result<usize> {
+    imp::send_file(socket, file, offset, len)
+}
+
+/// A kernel pipe used to move bytes between a socket and a file without
+/// copying them through user space (`splice`, Linux). Holds up to
+/// [`capacity`](Self::capacity) bytes.
+#[cfg(target_os = "linux")]
+pub struct SplicePipe {
+    read: std::os::fd::OwnedFd,
+    write: std::os::fd::OwnedFd,
+    capacity: usize,
+}
+
+#[cfg(target_os = "linux")]
+impl SplicePipe {
+    /// A pipe holding up to `want` bytes — the kernel may grant less (an
+    /// unprivileged process is capped at `/proc/sys/fs/pipe-max-size`, 1 MiB
+    /// by default); [`capacity`](Self::capacity) says what it got.
+    ///
+    /// # Errors
+    /// The pipe could not be created.
+    pub fn new(want: usize) -> io::Result<Self> {
+        use std::os::fd::{FromRawFd, OwnedFd};
+        let mut fds = [0; 2];
+        // SAFETY: `fds` has room for the two descriptors pipe2 writes.
+        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: both descriptors were just created and are owned only here.
+        let (read, write) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+        let want = libc::c_int::try_from(want).unwrap_or(libc::c_int::MAX);
+        // SAFETY: fcntl on an owned pipe fd; failure just leaves the default size.
+        let granted = unsafe {
+            libc::fcntl(fds[1], libc::F_SETPIPE_SZ, want);
+            libc::fcntl(fds[1], libc::F_GETPIPE_SZ)
+        };
+        let capacity = usize::try_from(granted).unwrap_or(64 * 1024).max(4096);
+        Ok(Self { read, write, capacity })
+    }
+
+    /// How many bytes the pipe holds when full.
+    #[must_use]
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    /// The write end, for splicing a socket into the pipe.
+    #[must_use]
+    pub fn write_fd(&self) -> std::os::fd::RawFd {
+        use std::os::fd::AsRawFd;
+        self.write.as_raw_fd()
+    }
+
+    /// Move exactly `len` bytes, already in the pipe, into `file` at
+    /// `offset`. Blocking (the file side may wait for the disk): run it on
+    /// the blocking pool.
+    ///
+    /// # Errors
+    /// The splice's I/O error, or `UnexpectedEof` if the pipe held less.
+    pub fn drain_to_file(&self, file: &File, mut offset: u64, mut len: usize) -> io::Result<()> {
+        use std::os::fd::AsRawFd;
+        while len > 0 {
+            let mut off = libc::loff_t::try_from(offset).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+            // SAFETY: both fds are open; `off` is a live local the call updates.
+            let n = unsafe {
+                libc::splice(self.read.as_raw_fd(), std::ptr::null_mut(), file.as_raw_fd(), &mut off, len, libc::SPLICE_F_MOVE)
+            };
+            if n < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err);
+            }
+            if n == 0 {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            #[allow(clippy::cast_sign_loss)] // checked positive
+            let n = n as usize;
+            len -= n;
+            offset += n as u64;
+        }
+        Ok(())
+    }
+}
+
+/// Move up to `len` bytes from the non-blocking socket `socket` into `pipe`
+/// without copying them through user space. `Ok(0)`: the peer closed;
+/// [`WouldBlock`](io::ErrorKind::WouldBlock): nothing to read yet (or the
+/// pipe is full — callers never ask for more than it has room for).
+///
+/// # Errors
+/// The splice's I/O error, or `WouldBlock`.
+#[cfg(target_os = "linux")]
+pub fn splice_from_socket(socket: std::os::fd::RawFd, pipe: &SplicePipe, len: usize) -> io::Result<usize> {
+    loop {
+        // SAFETY: both fds are open; no offsets (a socket and a pipe have none).
+        let n = unsafe {
+            libc::splice(socket, std::ptr::null_mut(), pipe.write_fd(), std::ptr::null_mut(), len, libc::SPLICE_F_MOVE | libc::SPLICE_F_NONBLOCK)
+        };
+        if n >= 0 {
+            #[allow(clippy::cast_sign_loss)] // checked non-negative
+            return Ok(n as usize);
+        }
+        let err = io::Error::last_os_error();
+        match err.raw_os_error() {
+            Some(libc::EINTR) => continue,
+            Some(libc::EAGAIN) => return Err(io::ErrorKind::WouldBlock.into()),
+            _ => return Err(err),
+        }
+    }
+}
+
+#[cfg(unix)]
+mod imp {
+    use std::fs::File;
+    use std::io;
+    use std::os::fd::AsRawFd;
+
+    fn page_size() -> usize {
+        static PAGE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        // SAFETY: sysconf has no preconditions.
+        *PAGE.get_or_init(|| usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap_or(4096).max(1))
+    }
+
+    pub(super) enum Residency {
+        /// tmpfs / ramfs: the file *is* memory.
+        Always { len: u64 },
+        /// A read-only shared mapping, never touched — only asked about.
+        Mapped { addr: *mut libc::c_void, len: usize },
+        /// Cannot tell: treat everything as cold.
+        Unknown,
+    }
+
+    // SAFETY: the mapping is never dereferenced, only passed to `mincore`
+    // and `munmap`; sharing or moving the address between threads is fine.
+    unsafe impl Send for Residency {}
+    unsafe impl Sync for Residency {}
+
+    #[cfg(target_os = "linux")]
+    fn in_memory_fs(file: &File) -> bool {
+        const TMPFS_MAGIC: i64 = 0x0102_1994;
+        const RAMFS_MAGIC: i64 = 0x8584_58f6;
+        // SAFETY: `st` is a plain C struct the call fills; the fd is open.
+        let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstatfs(file.as_raw_fd(), &mut st) } != 0 {
+            return false;
+        }
+        #[allow(clippy::unnecessary_cast, clippy::cast_lossless)]
+        let kind = st.f_type as i64;
+        kind == TMPFS_MAGIC || kind == RAMFS_MAGIC
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn in_memory_fs(_file: &File) -> bool {
+        false
+    }
+
+    impl Residency {
+        pub(super) fn new(file: &File, len: u64) -> Self {
+            if len == 0 {
+                return Self::Unknown;
+            }
+            if in_memory_fs(file) {
+                return Self::Always { len };
+            }
+            let Ok(map_len) = usize::try_from(len) else {
+                return Self::Unknown;
+            };
+            // SAFETY: a fresh read-only shared mapping of an open fd; the
+            // result is checked, and the mapping is only ever passed to
+            // `mincore`/`munmap` — never read, so a later truncation of the
+            // file cannot fault us.
+            let addr = unsafe {
+                libc::mmap(std::ptr::null_mut(), map_len, libc::PROT_READ, libc::MAP_SHARED, file.as_raw_fd(), 0)
+            };
+            if addr == libc::MAP_FAILED {
+                Self::Unknown
+            } else {
+                Self::Mapped { addr, len: map_len }
+            }
+        }
+
+        pub(super) fn resident(&self, offset: u64, max: usize) -> usize {
+            match *self {
+                Self::Unknown => 0,
+                Self::Always { len } => usize::try_from(len.saturating_sub(offset)).unwrap_or(usize::MAX).min(max),
+                Self::Mapped { addr, len } => {
+                    let Ok(offset) = usize::try_from(offset) else { return 0 };
+                    if offset >= len || max == 0 {
+                        return 0;
+                    }
+                    let end = len.min(offset.saturating_add(max));
+                    let page = page_size();
+                    let first = offset / page * page;
+                    let pages = (end - first).div_ceil(page);
+                    let mut vec = vec![0u8; pages];
+                    // SAFETY: [first, first + pages*page) lies within the
+                    // mapping (rounded up to its last page, which the kernel
+                    // maps whole); `vec` holds one byte per page.
+                    let rc = unsafe { libc::mincore(addr.cast::<u8>().add(first).cast(), end - first, vec.as_mut_ptr().cast()) };
+                    if rc != 0 {
+                        return 0;
+                    }
+                    let hot = vec.iter().take_while(|b| **b & 1 == 1).count();
+                    (first + hot * page).min(end).saturating_sub(offset)
+                }
+            }
+        }
+    }
+
+    impl Drop for Residency {
+        fn drop(&mut self) {
+            if let Self::Mapped { addr, len } = *self {
+                // SAFETY: the mapping this value created, unmapped once.
+                unsafe { libc::munmap(addr, len) };
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn send_file(socket: std::os::fd::RawFd, file: &File, offset: u64, len: usize) -> io::Result<usize> {
+        let Ok(mut off) = libc::off_t::try_from(offset) else {
+            return Err(io::ErrorKind::InvalidInput.into());
+        };
+        loop {
+            // SAFETY: both fds are open; `off` is a live local the call updates.
+            let n = unsafe { libc::sendfile(socket, file.as_raw_fd(), &mut off, len) };
+            if n >= 0 {
+                #[allow(clippy::cast_sign_loss)] // checked non-negative
+                return Ok(n as usize);
+            }
+            let err = io::Error::last_os_error();
+            match err.raw_os_error() {
+                Some(libc::EINTR) => continue,
+                Some(libc::EAGAIN) => return Err(io::ErrorKind::WouldBlock.into()),
+                Some(libc::EINVAL | libc::ENOSYS) => return Err(io::ErrorKind::Unsupported.into()),
+                _ => return Err(err),
+            }
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
+    pub(super) fn send_file(socket: std::os::fd::RawFd, file: &File, offset: u64, len: usize) -> io::Result<usize> {
+        let Ok(off) = libc::off_t::try_from(offset) else {
+            return Err(io::ErrorKind::InvalidInput.into());
+        };
+        loop {
+            let mut sent = libc::off_t::try_from(len).unwrap_or(libc::off_t::MAX);
+            // SAFETY: both fds are open; `sent` is a live local the call
+            // reads (bytes wanted) and writes (bytes sent); no header/trailer.
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            let rc = unsafe { libc::sendfile(file.as_raw_fd(), socket, off, &mut sent, std::ptr::null_mut(), 0) };
+            #[cfg(target_os = "freebsd")]
+            let rc = unsafe {
+                let mut out: libc::off_t = 0;
+                let rc = libc::sendfile(file.as_raw_fd(), socket, off, len, std::ptr::null_mut(), &mut out, 0);
+                sent = out;
+                rc
+            };
+            #[allow(clippy::cast_sign_loss)] // `sent` is a byte count, never negative
+            let sent = sent.max(0) as usize;
+            if rc == 0 {
+                return Ok(sent);
+            }
+            let err = io::Error::last_os_error();
+            match err.raw_os_error() {
+                // A non-blocking socket that took part of it reports EAGAIN
+                // *and* the count it took.
+                Some(libc::EAGAIN) if sent > 0 => return Ok(sent),
+                Some(libc::EAGAIN) => return Err(io::ErrorKind::WouldBlock.into()),
+                Some(libc::EINTR) if sent > 0 => return Ok(sent),
+                Some(libc::EINTR) => continue,
+                Some(libc::ENOTSOCK | libc::EOPNOTSUPP | libc::EINVAL) => return Err(io::ErrorKind::Unsupported.into()),
+                _ => return Err(err),
+            }
+        }
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "ios", target_os = "freebsd")))]
+    pub(super) fn send_file(_socket: std::os::fd::RawFd, _file: &File, _offset: u64, _len: usize) -> io::Result<usize> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+}
+
+#[cfg(not(unix))]
+mod imp {
+    use std::fs::File;
+
+    /// No residency query here yet (Windows): every read goes to the pool.
+    pub(super) struct Residency;
+
+    impl Residency {
+        pub(super) fn new(_file: &File, _len: u64) -> Self {
+            Self
+        }
+
+        pub(super) fn resident(&self, _offset: u64, _max: usize) -> usize {
+            0
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    fn file_with(name: &str, data: &[u8]) -> (std::path::PathBuf, File) {
+        let path = std::env::temp_dir().join(format!("rt-core-fs-{name}-{}", std::process::id()));
+        std::fs::File::create(&path).unwrap().write_all(data).unwrap();
+        let file = File::open(&path).unwrap();
+        (path, file)
+    }
+
+    /// A file just written is in the page cache, so it reports resident —
+    /// within its length, from any offset, never past the end.
+    #[test]
+    fn a_freshly_written_file_is_resident_within_its_length() {
+        let data: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
+        let (path, file) = file_with("resident", &data);
+        let r = Residency::new(&file, data.len() as u64);
+        if cfg!(unix) {
+            assert_eq!(r.resident(0, 100_000), 100_000);
+            assert_eq!(r.resident(5, 1_000), 1_000, "an unaligned offset");
+            assert_eq!(r.resident(299_000, 100_000), 1_000, "clipped at the end");
+            assert_eq!(r.resident(300_000, 10), 0, "past the end");
+            let mut buf = vec![0u8; 1000];
+            assert_eq!(read_at(&file, &mut buf, 5).unwrap(), 1000);
+            assert_eq!(&buf[..], &data[5..1005]);
+        } else {
+            assert_eq!(r.resident(0, 100_000), 0);
+        }
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// Pages the kernel has dropped are not resident, and the run stops at the
+    /// first cold page. (Evicted with `POSIX_FADV_DONTNEED` over the whole
+    /// file: with large folios, advice over part of a folio drops nothing.)
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_evicted_file_is_cold_and_a_read_warms_only_its_range() {
+        use std::os::fd::AsRawFd;
+        let data = vec![7u8; 1 << 20];
+        let (path, file) = file_with("evict", &data);
+        file.sync_all().unwrap();
+        let r = Residency::new(&file, data.len() as u64);
+        if matches!(r.imp, imp::Residency::Always { .. }) {
+            std::fs::remove_file(&path).ok();
+            return; // temp dir on tmpfs: nothing can be evicted
+        }
+        assert_eq!(r.resident(0, 1 << 20), 1 << 20);
+        // SAFETY: plain advice on an open fd.
+        unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
+        assert_eq!(r.resident(0, 1 << 20), 0, "evicted, yet reported in memory");
+        let mut one = [0u8; 1];
+        read_at(&file, &mut one, 0).unwrap();
+        let warm = r.resident(0, 1 << 20);
+        assert!(warm > 0 && warm < 1 << 20, "a 1-byte read warmed {warm} bytes");
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// Bytes go socket → pipe → file at the right offset, untouched; an
+    /// empty socket says `WouldBlock`, a closed one `0`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn splice_moves_socket_bytes_into_a_file() {
+        use std::io::Write as _;
+        use std::os::fd::AsRawFd;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut tx = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (rx, _) = listener.accept().unwrap();
+        rx.set_nonblocking(true).unwrap();
+        let pipe = SplicePipe::new(1 << 20).unwrap();
+        assert!(pipe.capacity() >= 4096);
+        let err = splice_from_socket(rx.as_raw_fd(), &pipe, pipe.capacity()).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+        let data: Vec<u8> = (0..50_000u32).map(|i| (i % 249) as u8).collect();
+        tx.write_all(&data).unwrap();
+        drop(tx);
+        let (path, _) = file_with("splice", b"");
+        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        let mut moved = 0;
+        loop {
+            match splice_from_socket(rx.as_raw_fd(), &pipe, pipe.capacity().min(data.len() + 1 - moved)) {
+                Ok(0) => break,
+                Ok(n) => {
+                    pipe.drain_to_file(&file, 10 + moved as u64, n).unwrap();
+                    moved += n;
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => std::thread::sleep(std::time::Duration::from_millis(5)),
+                Err(e) => panic!("{e}"),
+            }
+        }
+        assert_eq!(moved, data.len());
+        let written = std::fs::read(&path).unwrap();
+        assert_eq!(&written[10..], &data[..]);
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// `send_file` moves file bytes into a socket, from an offset, and says
+    /// `WouldBlock` once the socket's buffer is full.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn send_file_moves_bytes_and_stops_at_a_full_socket() {
+        use std::io::Read;
+        use std::os::fd::AsRawFd;
+        let data: Vec<u8> = (0..8_000_000u32).map(|i| (i % 253) as u8).collect();
+        let (path, file) = file_with("sendfile", &data);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let tx = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut rx, _) = listener.accept().unwrap();
+        tx.set_nonblocking(true).unwrap();
+        let mut offset = 100u64;
+        let mut full = false;
+        while offset < data.len() as u64 {
+            match send_file(tx.as_raw_fd(), &file, offset, data.len() - offset as usize) {
+                Ok(n) => offset += n as u64,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    full = true;
+                    break;
+                }
+                Err(e) => panic!("{e}"),
+            }
+        }
+        assert!(full, "8 MB never filled the socket buffer");
+        let mut got = vec![0u8; usize::try_from(offset - 100).unwrap()];
+        rx.read_exact(&mut got).unwrap();
+        assert!(got == data[100..usize::try_from(offset).unwrap()], "bytes differ");
+        std::fs::remove_file(&path).ok();
+    }
+}

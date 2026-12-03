@@ -67,6 +67,9 @@ impl Slots {
 struct State {
     triggered: AtomicBool,
     waiters: Mutex<Slots>,
+    /// Times `waiters` was locked — tests assert the hot path skips it.
+    #[cfg(test)]
+    locks: std::sync::atomic::AtomicUsize,
 }
 
 impl State {
@@ -76,6 +79,8 @@ impl State {
     /// observed half-updated — so refusing the lock afterwards would turn one
     /// task's panic into a server that can no longer be shut down.
     fn waiters(&self) -> std::sync::MutexGuard<'_, Slots> {
+        #[cfg(test)]
+        self.locks.fetch_add(1, Ordering::Relaxed);
         self.waiters.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
@@ -106,6 +111,8 @@ impl Shutdown {
             state: Arc::new(State {
                 triggered: AtomicBool::new(false),
                 waiters: Mutex::new(Slots::default()),
+                #[cfg(test)]
+                locks: std::sync::atomic::AtomicUsize::new(0),
             }),
         }
     }
@@ -143,6 +150,7 @@ impl Shutdown {
         Waiting {
             state: Arc::clone(&self.state),
             slot: None,
+            registered: None,
         }
     }
 
@@ -173,6 +181,9 @@ pub struct Waiting {
     /// Assigned on the first poll — a `Waiting` that is never awaited registers
     /// nothing and so costs nothing.
     slot: Option<usize>,
+    /// The waker last stored in `slot`. A re-poll from the same task skips the
+    /// shared lock — the lock every shard contends on.
+    registered: Option<Waker>,
 }
 
 impl Future for Waiting {
@@ -183,7 +194,11 @@ impl Future for Waiting {
             self.release();
             return Poll::Ready(());
         }
+        if self.slot.is_some() && self.registered.as_ref().is_some_and(|w| w.will_wake(cx.waker())) {
+            return Poll::Pending; // already registered, with this very waker
+        }
         let waker = cx.waker().clone();
+        self.registered = Some(waker.clone());
         match self.slot {
             Some(index) => self.state.waiters().replace(index, waker),
             None => {
@@ -206,8 +221,46 @@ impl Waiting {
     /// Give the slot back, so a connection that finishes normally does not leave
     /// a dead waker behind for the life of the server.
     fn release(&mut self) {
+        self.registered = None;
         if let Some(index) = self.slot.take() {
             self.state.waiters().remove(index);
+        }
+    }
+
+    /// Run `future`, giving up if the signal fires first — [`until_shutdown`]
+    /// with a `Waiting` the caller keeps.
+    ///
+    /// Each [`until_shutdown`] registers with the signal and unregisters when it
+    /// ends: two turns of a lock that every shard shares. A loop that races
+    /// every wait against shutdown (a keep-alive connection, once per request)
+    /// should hold one `Waiting` and race through it instead: it registers on
+    /// its first wait and stays registered — no lock again until it is dropped.
+    pub fn until<F: Future>(&mut self, future: F) -> Until<'_, F> {
+        Until { future, waiting: self }
+    }
+}
+
+/// Future returned by [`Waiting::until`].
+pub struct Until<'a, F> {
+    future: F,
+    waiting: &'a mut Waiting,
+}
+
+impl<F: Future> Future for Until<'_, F> {
+    type Output = Option<F::Output>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        // SAFETY: structural pin projection, as in `UntilShutdown::poll`: `Until`
+        // never moves `future` and has no `Drop` that could observe it moved.
+        let this = unsafe { self.get_unchecked_mut() };
+        // SAFETY: `this` is pinned, so `this.future` is too and cannot move.
+        let future = unsafe { Pin::new_unchecked(&mut this.future) };
+        if let Poll::Ready(output) = future.poll(cx) {
+            return Poll::Ready(Some(output));
+        }
+        match Pin::new(&mut *this.waiting).poll(cx) {
+            Poll::Ready(()) => Poll::Ready(None),
+            Poll::Pending => Poll::Pending,
         }
     }
 }
@@ -264,6 +317,36 @@ mod tests {
     use super::*;
     use crate::Executor;
     use std::time::Duration;
+
+    /// A connection races every idle wait against shutdown through one held
+    /// `Waiting`: it registers once, re-polls take no lock, and the signal
+    /// still reaches it; dropping it gives the slot back.
+    #[test]
+    fn a_held_waiting_registers_once_across_many_races() {
+        let ex = Executor::new().unwrap();
+        let shutdown = Shutdown::new();
+        let trigger = shutdown.clone();
+        let probe = shutdown.clone();
+        ex.block_on(async move {
+            let mut stop = shutdown.wait();
+            for _ in 0..100 {
+                // Each race parks at least once (the sleep), then finishes.
+                let slept = stop.until(crate::sleep(Duration::from_millis(1))).await;
+                assert!(slept.is_some());
+            }
+            // Read before `waiter_count`, which locks too.
+            assert_eq!(probe.state.locks.load(Ordering::Relaxed), 1, "one lock: the first registration");
+            assert_eq!(probe.waiter_count(), 1, "one slot for the whole loop");
+            crate::spawn(async move {
+                crate::sleep(Duration::from_millis(10)).await;
+                trigger.trigger();
+            });
+            assert!(stop.until(std::future::pending::<()>()).await.is_none(), "the signal wins");
+            drop(stop);
+            assert_eq!(probe.waiter_count(), 0);
+        })
+        .unwrap();
+    }
 
     #[test]
     fn an_already_triggered_signal_completes_at_once() {

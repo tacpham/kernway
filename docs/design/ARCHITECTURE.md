@@ -326,7 +326,7 @@ row is verifiable by reading the code; none claims a competitor is worse.
 
 | Property | Consequence |
 |---|---|
-| A task is pinned to its core for life | No migration, so no cross-core cache invalidation of its working set |
+| A task stays on its shard's thread for life | No migration between threads, so its working set is never shared or invalidated by another shard. Shard *threads* are not pinned to cores by default: the OS may move a shard off a core something else crowds (measured in [BENCHMARKS.md](BENCHMARKS.md#requests-s-and-latency-vs-axum-and-actix); `server.pin_shards` turns pinning on) |
 | Each core owns its executor and queue | No shared queue, so no lock on the request hot path — see the measured 41 ns static route in [BENCHMARKS.md](BENCHMARKS.md) |
 | The future never crosses threads | It need not be `Send`; request state is a plain `Rc`, not a synchronised container |
 | One core does one thing at a time | A blocking call stalls that core — the cost side of the trade, and why nothing on the request path may block ([KEP-0000 §4](../kep/0000-principles.md#4-stable--never-block-never-surprise)) |

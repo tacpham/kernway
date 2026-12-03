@@ -39,6 +39,9 @@
 #![forbid(unsafe_code)]
 
 pub mod app;
+mod conn;
+mod dispatch;
+mod static_serve;
 /// Per-shard free-list of connection I/O buffers (internal).
 mod bufpool;
 /// JWT bearer authentication middleware (`BearerAuth`, feature = `jwt`).
@@ -61,6 +64,8 @@ pub mod cross_origin;
 pub mod csrf;
 /// Typed argument extraction for `#[controller]` methods.
 pub mod extract;
+/// Per-client bounds on time and resources (`server.limits.*`).
+pub mod limits;
 /// Synchronous middleware chain and the built-in layers.
 pub mod middleware;
 /// `Multipart` — a `multipart/form-data` request body (RFC 7578).
@@ -70,12 +75,16 @@ pub mod rate_limit;
 pub mod router;
 /// Web security — central, path-based access rules (Spring's `HttpSecurity`).
 pub mod security;
+/// `TestClient` — send requests to an app in process, through the real
+/// connection loop or straight to the router.
+pub mod testing;
 /// Visitor tracking + ban middleware (`VisitorTracking`, `BanFilter`).
 pub mod tracking;
 /// `UploadFile` — a large request body streamed to a temp file.
 pub mod upload;
 
 pub use app::{AppBuilder, Controller, KeepAliveConfig, KernwayApp};
+pub use limits::ServerLimits;
 pub use middleware::{Middleware, Next};
 pub use router::Router;
 // The async handler/middleware future type (KEP-0006).
@@ -93,7 +102,7 @@ pub use kernway_core::response::Response;
 pub use app::{forbidden, role_allowed, unauthorized};
 
 #[doc(inline)]
-pub use app::serve_file;
+pub use static_serve::serve_file;
 // Central, path-based access rules (Spring's HttpSecurity), and the SecurityHeaders
 // middleware (kernway-server implements `Middleware` for it — see security.rs).
 #[cfg(feature = "compression")]

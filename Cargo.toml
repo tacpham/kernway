@@ -96,6 +96,8 @@ private_intra_doc_links = "warn"
 invalid_html_tags = "warn"
 
 [workspace.dependencies]
+# SIMD substring search (already built: serde_json depends on it)
+memchr      = "2"
 # Proc-macro
 syn         = { version = "2", features = ["full", "extra-traits", "derive"] }
 quote       = "1"

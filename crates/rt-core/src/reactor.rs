@@ -37,13 +37,22 @@ struct Parked {
     /// readable/writable edge coalesced onto a slot whose waker isn't parked yet).
     read_ready: bool,
     write_ready: bool,
+    /// Readable edges seen so far (wrapping). A reader that drained the socket
+    /// remembers this number; while it has not moved, no new data has arrived
+    /// and a read would only return `EAGAIN` — see [`Reactor::drained`].
+    read_edges: u32,
+    /// The peer closed its sending side, or the socket failed — sticky. A read
+    /// then returns 0 or the error at once, whatever the edge count says: the
+    /// close can arrive in the same edge as the last data, so a short read that
+    /// took that data has *not* left nothing to read.
+    read_closed: bool,
 }
 
 /// I/O event demultiplexer for a single shard.
 pub struct Reactor {
     poll: Poll,
     events: Events,
-    parked: HashMap<Token, Parked>,
+    parked: HashMap<Token, Parked, crate::fasthash::BuildIdHasher>,
     /// Token 0 is the unparker, so real sources start at 1.
     next_token: usize,
 }
@@ -54,7 +63,7 @@ impl Reactor {
         Ok(Self {
             poll: Poll::new()?,
             events: Events::with_capacity(capacity),
-            parked: HashMap::new(),
+            parked: HashMap::default(),
             next_token: UNPARK_TOKEN.0 + 1,
         })
     }
@@ -141,6 +150,35 @@ impl Reactor {
         }
     }
 
+    /// The caller just drained `token`'s receive queue (a read returned fewer
+    /// bytes than it asked for, so the kernel had no more). Returns the
+    /// readable-edge count to pass to [`readable_since`](Self::readable_since)
+    /// before the next read: if nothing arrived since, the reader can park
+    /// without first paying for a `recv` that returns `EAGAIN`.
+    ///
+    /// A remembered edge (`read_ready`) is dropped too: it announced data the
+    /// drain has just consumed. Data arriving after the drain raises a fresh
+    /// edge — epoll and kqueue are edge-triggered on new arrivals — which bumps
+    /// the count and wakes or is remembered as usual.
+    pub fn drained(&mut self, token: Token) -> u32 {
+        match self.parked.get_mut(&token) {
+            Some(slot) => {
+                slot.read_ready = false;
+                slot.read_edges
+            }
+            None => 0,
+        }
+    }
+
+    /// Whether a read on `token` may find something since [`drained`](Self::drained)
+    /// returned `seen`: a new readable edge arrived, or the read side is closed
+    /// (end of stream and errors stay readable — they are never "drained").
+    pub fn readable_since(&self, token: Token, seen: u32) -> bool {
+        self.parked
+            .get(&token)
+            .map_or(true, |slot| slot.read_closed || slot.read_edges != seen)
+    }
+
     /// Number of sources currently registered — the executor uses this to tell
     /// "waiting for I/O" apart from "nothing can ever wake us".
     pub fn source_count(&self) -> usize {
@@ -153,7 +191,17 @@ impl Reactor {
     /// A `WouldBlock`/`Interrupted` return from the OS is normal (a signal, or a
     /// spurious wakeup) and is reported as success with nothing woken.
     pub fn poll(&mut self, timeout: Option<Duration>) -> io::Result<usize> {
-        match self.poll.poll(&mut self.events, timeout) {
+        self.poll_then(timeout, || {})
+    }
+
+    /// [`poll`](Self::poll), running `woke` after the wait returns and before
+    /// any task is woken. The executor clears its "parked" flag there: a wake
+    /// sent while the flag is still up is taken for a cross-thread wake and
+    /// costs an unpark syscall, though this thread is already awake to see it.
+    pub fn poll_then(&mut self, timeout: Option<Duration>, woke: impl FnOnce()) -> io::Result<usize> {
+        let waited = self.poll.poll(&mut self.events, timeout);
+        woke();
+        match waited {
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::Interrupted => return Ok(0),
             Err(e) => return Err(e),
@@ -171,7 +219,13 @@ impl Reactor {
             // An error/HUP wakes both halves so the task observes the failure on
             // whichever side it happens to be waiting.
             let failed = event.is_error() || event.is_read_closed() || event.is_write_closed();
+            if event.is_error() || event.is_read_closed() {
+                slot.read_closed = true;
+            }
             if event.is_readable() || failed {
+                // Counted even when a waker takes the edge: a stale waker (left by
+                // a cancelled read) must not hide new data from a drained reader.
+                slot.read_edges = slot.read_edges.wrapping_add(1);
                 match slot.read.take() {
                     Some(w) => {
                         w.wake();

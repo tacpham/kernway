@@ -680,6 +680,9 @@ dependencies = [
  "futures-util",
  "kernway-core",
  "kernway-server",
+ "kernway-web",
+ "serde",
+ "serde_json",
  "tokio",
  "tower",
  "tower-http",
@@ -1083,9 +1086,11 @@ dependencies = [
  "kernway-static",
  "kernway-validation",
  "kernway-web",
+ "memchr",
  "rt-core",
  "rt-net",
  "serde",
+ "serde_json",
  "thiserror",
 ]
 

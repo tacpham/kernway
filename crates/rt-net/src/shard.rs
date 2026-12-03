@@ -4,11 +4,16 @@ use std::cell::Cell;
 use std::future::Future;
 use std::io;
 use std::net::{SocketAddr, TcpListener};
+use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use rt_core::{Executor, Shutdown};
+use rt_core::{Executor, MailboxReceiver, Shutdown};
 
-use crate::listener::AsyncTcpListener;
+use crate::placement::{Handoff, Placement};
+
+use crate::activity;
+use crate::listener::{self, AsyncTcpListener};
 use crate::stream::AsyncTcpStream;
 use crate::sys;
 
@@ -22,14 +27,50 @@ pub struct ShardConfig {
     /// `listen(2)` backlog per shard.
     pub backlog: i32,
     /// Pin each shard's thread to a core. Advisory — see
-    /// [`rt_core::pin_current_thread_to_core`].
+    /// [`rt_core::pin_current_thread_to_core`]. Off by default.
+    ///
+    /// A pinned shard cannot leave its core when something else wants it — the
+    /// blocking pool's threads, another process, a neighbouring container.
+    /// Measured: during a file download benchmark the scheduler put all 24
+    /// blocking-pool threads on one shard's core; that shard's connections got
+    /// a fifth of the others' throughput, p99 went to 0.6–0.8 s, and the server
+    /// moved half the bytes it moved unpinned (9 vs 17 GB/s). Small requests
+    /// were the same either way. Pin only on a box whose cores are Kernway's
+    /// alone, and measure.
     pub pin_threads: bool,
+    /// Place each new connection on the least-loaded shard (default on).
+    ///
+    /// The shard that accepts a connection hands it to another if that one
+    /// holds fewer connections, before any task exists for it — see
+    /// `placement.rs`. On Linux this evens out the kernel's `SO_REUSEPORT`
+    /// hash; on macOS and Windows, which have one listener, it is what puts
+    /// every core to work. Off: a connection is served where it was accepted
+    /// (and macOS/Windows run one shard).
+    pub place_connections: bool,
     /// Disable Nagle on accepted connections.
     pub nodelay: bool,
     /// How long a shard waits for in-flight connections after it stops
     /// accepting. See [`run_shards_with_shutdown`].
     pub drain_timeout: Duration,
+    /// Most connections one shard holds open at once.
+    ///
+    /// At the limit the shard stops accepting until one closes; new connections
+    /// wait in the kernel's listen backlog ([`backlog`](Self::backlog)) instead
+    /// of costing a descriptor to refuse. A WebSocket counts for as long as it
+    /// is open. See [`active_connections`](crate::active_connections).
+    pub max_connections: usize,
 }
+
+/// Default per-shard connection limit.
+///
+/// Comfortably above what a keep-alive web load needs per core, and low enough
+/// that a flood of idle sockets meets this limit before it meets the process's
+/// descriptor limit on a typical server.
+pub const DEFAULT_MAX_CONNECTIONS: usize = 10_000;
+
+/// First and longest pause after `accept` fails for lack of resources.
+const EXHAUSTION_BACKOFF_MIN: Duration = Duration::from_millis(10);
+const EXHAUSTION_BACKOFF_MAX: Duration = Duration::from_secs(1);
 
 /// Default grace period for in-flight connections.
 ///
@@ -40,13 +81,6 @@ pub struct ShardConfig {
 /// steps.
 pub const DEFAULT_DRAIN_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// How often a draining shard re-checks whether its connections are done.
-///
-/// The check is a task-count read, not a syscall, and it only runs while the
-/// shard is shutting down — so this trades a few idle wakeups during shutdown
-/// for not having to plumb a completion signal through every connection task.
-const DRAIN_POLL_INTERVAL: Duration = Duration::from_millis(1);
-
 impl ShardConfig {
     /// Config for `addr` with one shard per CPU.
     pub fn new(addr: SocketAddr) -> Self {
@@ -54,10 +88,18 @@ impl ShardConfig {
             addr,
             shards: rt_core::default_shard_count(),
             backlog: 1024,
-            pin_threads: true,
+            pin_threads: false,
+            place_connections: true,
             nodelay: true,
             drain_timeout: DEFAULT_DRAIN_TIMEOUT,
+            max_connections: DEFAULT_MAX_CONNECTIONS,
         }
+    }
+
+    /// Override the per-shard connection limit (at least 1).
+    pub fn max_connections(mut self, max: usize) -> Self {
+        self.max_connections = max.max(1);
+        self
     }
 
     /// Override the shard count.
@@ -72,9 +114,15 @@ impl ShardConfig {
         self
     }
 
-    /// Turn thread pinning on or off.
+    /// Turn thread pinning on or off (default off — see the field).
     pub fn pin_threads(mut self, pin: bool) -> Self {
         self.pin_threads = pin;
+        self
+    }
+
+    /// Turn connection placement on or off (default on — see the field).
+    pub fn place_connections(mut self, place: bool) -> Self {
+        self.place_connections = place;
         self
     }
 
@@ -102,14 +150,14 @@ pub fn shard_index() -> Option<usize> {
 
 /// How many shard threads [`run_shards`] and friends will start for `config`.
 ///
-/// Usually `config.shards`, but where `SO_REUSEPORT` is unavailable
-/// ([`sys::supports_reuseport`] is false) there is only one listener and
-/// therefore one shard. Size anything indexed by shard — a
-/// [`CoreMesh`](crate::CoreMesh) in particular — with this, not with
-/// `config.shards`, or messages routed to a shard that never started are never
-/// received.
+/// `config.shards`, except where `SO_REUSEPORT` does not distribute
+/// connections ([`sys::supports_reuseport`] is false: macOS, Windows) *and*
+/// placement is off — then the one listener means one shard. Size anything
+/// indexed by shard — a [`CoreMesh`](crate::CoreMesh) in particular — with
+/// this, not with `config.shards`, or messages routed to a shard that never
+/// started are never received.
 pub fn shard_thread_count(config: &ShardConfig) -> usize {
-    if sys::supports_reuseport() {
+    if sys::supports_reuseport() || config.place_connections {
         config.shards
     } else {
         1
@@ -120,10 +168,15 @@ pub fn shard_thread_count(config: &ShardConfig) -> usize {
 ///
 /// On Linux each gets its own `SO_REUSEPORT` socket, so the kernel hashes
 /// incoming connections across them and no shared accept queue exists. Where
-/// that is unavailable ([`sys::supports_reuseport`] is false) this returns a
-/// **single** listener — the caller must not assume `len() == config.shards`.
+/// the kernel does not distribute ([`sys::balances_reuseport`] is false and
+/// placement is on, or `SO_REUSEPORT` is missing) this returns a **single**
+/// listener — the caller must not assume `len() == config.shards`.
 pub fn bootstrap_shards(config: &ShardConfig) -> io::Result<Vec<TcpListener>> {
-    if !sys::supports_reuseport() {
+    // Where the kernel would not spread connections over several listeners
+    // (macOS: the last one bound takes them all), one listener and placement
+    // do it properly.
+    let one = !sys::supports_reuseport() || (config.place_connections && !sys::balances_reuseport());
+    if one {
         return Ok(vec![sys::bind_listener(
             config.addr,
             config.backlog,
@@ -172,10 +225,12 @@ where
 ///    kernel had already queued but nobody accepted are reset — the client sees
 ///    a refused connection and retries, rather than a request that is accepted
 ///    and then abandoned half-served.
-/// 2. **Drain.** Connections already accepted keep running for up to
-///    [`ShardConfig::drain_timeout`]. A shard that reaches the deadline with
-///    work outstanding reports how much it abandoned on stderr and exits
-///    anyway; the alternative — waiting on a client that never sends its next
+/// 2. **Drain.** Connections already accepted keep running, then background
+///    work registered with [`track_background`](crate::track_background)
+///    finishes, together within [`ShardConfig::drain_timeout`]. Other tasks on
+///    the shard (a driver's connection actor) are not waited for. A shard that
+///    reaches the deadline with work outstanding logs how much it abandoned and
+///    exits anyway; the alternative — waiting on a client that never sends its next
 ///    byte — is a shutdown that never completes.
 ///
 /// Returns once every shard has finished draining.
@@ -213,9 +268,10 @@ where
 /// background tasks — the consumer of a [`CoreMesh`](crate::CoreMesh)
 /// receiver, a per-core cache sweeper. `index` matches [`shard_index`].
 ///
-/// Tasks spawned here count toward the drain: a task that never finishes holds
-/// its shard open for the full [`ShardConfig::drain_timeout`]. Have it stop on
-/// `shutdown` too (e.g. wrap its receive in [`rt_core::until_shutdown`]).
+/// Tasks spawned here do **not** hold the drain open: once connections are
+/// closed, the shard exits and drops them. Work that must finish before the
+/// shard exits (a write in progress) holds a
+/// [`track_background`](crate::track_background) guard while it runs.
 ///
 /// ```no_run
 /// use std::sync::{Arc, Mutex};
@@ -266,18 +322,23 @@ where
     F: Fn(AsyncTcpStream) -> Fut + Clone + Send + 'static,
     Fut: Future<Output = ()> + 'static,
 {
-    let listeners = bootstrap_shards(&config)?;
-    let mut threads = Vec::with_capacity(listeners.len());
+    let shards = shard_thread_count(&config);
+    // One listener per shard where the kernel distributes; else one, on shard 0.
+    let mut listeners = bootstrap_shards(&config)?.into_iter();
+    let (placement, inboxes) = Placement::new(shards);
+    let mut threads = Vec::with_capacity(shards);
 
-    for (index, listener) in listeners.into_iter().enumerate() {
+    for (index, inbox) in inboxes.into_iter().enumerate() {
+        let listener = listeners.next();
         let handler = handler.clone();
         let init = init.clone();
         let config = config.clone();
         let shutdown = shutdown.clone();
+        let placement = placement.clone();
         threads.push(
             std::thread::Builder::new()
                 .name(format!("kernway-shard-{index}"))
-                .spawn(move || shard_main(index, listener, config, shutdown, init, handler))?,
+                .spawn(move || shard_main(index, listener, placement, inbox, config, shutdown, init, handler))?,
         );
     }
 
@@ -292,9 +353,12 @@ where
 
 /// The body of one shard thread: pin, build an executor, accept until told to
 /// stop, then drain.
+#[allow(clippy::too_many_arguments)]
 fn shard_main<I, F, Fut>(
     index: usize,
-    listener: TcpListener,
+    listener: Option<TcpListener>,
+    placement: Placement,
+    mut inbox: MailboxReceiver<Handoff>,
     config: ShardConfig,
     shutdown: Shutdown,
     init: I,
@@ -318,56 +382,165 @@ where
 
     let executor = Executor::new()?;
     executor.block_on(async move {
-        let mut listener = AsyncTcpListener::from_std(listener)?;
+        let listener = listener.map(AsyncTcpListener::from_std).transpose()?;
         // After the listener is registered (a bind failure surfaces first) and
         // before the first accept, so shard-local tasks exist by the time the
         // first connection could need them.
         init(index);
-        while let Some(accepted) = rt_core::until_shutdown(&shutdown, listener.accept()).await {
-            let (stream, _peer) = accepted?;
-            if config.nodelay {
-                let _ = stream.set_nodelay(true);
+        let connections = activity::connections();
+        let handler = Rc::new(handler);
+        let serve = {
+            let handler = Rc::clone(&handler);
+            let nodelay = config.nodelay;
+            move |mut stream: AsyncTcpStream| {
+                if nodelay {
+                    let _ = stream.set_nodelay(true);
+                }
+                stream.track_as_connection();
+                // One task per connection, on this shard — never migrated.
+                rt_core::spawn(handler(stream));
             }
-            // One task per connection, on this shard — never migrated.
-            rt_core::spawn(handler(stream));
+        };
+        let serve = Rc::new(serve);
+        // Connections other shards placed here.
+        placement.publish(index, Arc::clone(&connections));
+        {
+            let placement = placement.clone();
+            let shutdown = shutdown.clone();
+            let serve = Rc::clone(&serve);
+            rt_core::spawn(async move {
+                while let Some(Some(raw)) = rt_core::until_shutdown(&shutdown, inbox.recv()).await {
+                    // Counted here before it stops counting as incoming, so
+                    // the load others read never dips in between.
+                    if let Ok(stream) = AsyncTcpStream::from_mio(raw) {
+                        serve(stream);
+                    }
+                    placement.adopted(index);
+                }
+                // Dropping the inbox here: a shard handing us a connection
+                // from now on gets it back and serves it itself.
+            });
+        }
+        let Some(mut listener) = listener else {
+            // No listener of our own (macOS/Windows: shard 0 accepts for all):
+            // serve what is placed here until told to stop.
+            let _ = rt_core::until_shutdown(&shutdown, std::future::pending::<()>()).await;
+            return finish(index, &config).await;
+        };
+        let mut backoff = EXHAUSTION_BACKOFF_MIN;
+        let mut exhausted_since: Option<(Instant, u64)> = None;
+        loop {
+            // At the limit, with nowhere to place more: stop accepting until a
+            // connection closes. Waiting here leaves new clients in the kernel's
+            // backlog, which costs us nothing, rather than accepting them only
+            // to refuse them.
+            if connections.active() >= config.max_connections
+                && !(config.place_connections && placement.choose(index, config.max_connections).is_some())
+            {
+                kernway_log::debug!(
+                    target: "rt_net",
+                    "shard {index} at its connection limit ({}); pausing accept",
+                    config.max_connections
+                );
+                let below = connections.below(config.max_connections);
+                if rt_core::until_shutdown(&shutdown, below).await.is_none() {
+                    break;
+                }
+            }
+            let Some(accepted) = rt_core::until_shutdown(&shutdown, listener.accept_raw()).await else {
+                break;
+            };
+            let raw = match accepted {
+                Ok((raw, _peer)) => raw,
+                // Out of descriptors / buffers / memory: wait and try again.
+                // Ending the loop instead would leave this shard's share of the
+                // port unserved for the life of the process.
+                Err(e) if listener::is_resource_exhaustion(&e) => {
+                    let (_, failures) = exhausted_since.get_or_insert((Instant::now(), 0));
+                    *failures += 1;
+                    if *failures == 1 {
+                        kernway_log::warn!(
+                            target: "rt_net",
+                            "shard {index} cannot accept: {e}; backing off ({} open here)",
+                            connections.active()
+                        );
+                    }
+                    let pause = rt_core::sleep(backoff);
+                    if rt_core::until_shutdown(&shutdown, pause).await.is_none() {
+                        break;
+                    }
+                    backoff = (backoff * 2).min(EXHAUSTION_BACKOFF_MAX);
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            if let Some((since, failures)) = exhausted_since.take() {
+                kernway_log::warn!(
+                    target: "rt_net",
+                    "shard {index} accepting again after {failures} failed accept(s) over {:?}",
+                    since.elapsed()
+                );
+            }
+            backoff = EXHAUSTION_BACKOFF_MIN;
+            let raw = match config.place_connections.then(|| placement.choose(index, config.max_connections)).flatten() {
+                Some(to) => match placement.hand_off(to, raw) {
+                    Ok(()) => continue,
+                    Err(raw) => raw, // that shard is behind or stopping: serve it here
+                },
+                None => raw,
+            };
+            match AsyncTcpStream::from_mio(raw) {
+                Ok(stream) => serve(stream),
+                Err(e) => kernway_log::warn!(target: "rt_net", "shard {index} could not register a connection: {e}"),
+            }
         }
         // Close the listening socket before draining: a client that connects
         // now must be refused outright, not accepted by a server on its way out.
         drop(listener);
+        finish(index, &config).await
+    })?
+}
 
-        let abandoned = drain(config.drain_timeout).await;
-        if abandoned > 0 {
+/// Stop: close the listening socket (the caller's), then drain this shard.
+async fn finish(index: usize, config: &ShardConfig) -> io::Result<()> {
+    {
+        let left = drain(config.drain_timeout).await;
+        if left.connections > 0 || left.background > 0 {
             kernway_log::warn!(
                 target: "rt_net",
-                "shard {index} gave up on {abandoned} connection(s) after {:?} of draining",
+                "shard {index} gave up on {} connection(s) and {} background job(s) after {:?} of draining",
+                left.connections,
+                left.background,
                 config.drain_timeout
             );
         }
         Ok(())
-    })?
+    }
 }
 
-/// Wait for this shard's connection tasks to finish, up to `timeout`.
+/// What a drain left behind when its deadline passed.
+struct Abandoned {
+    connections: usize,
+    background: usize,
+}
+
+/// Wait for this shard's connections to close, then for its registered
+/// background work ([`track_background`](crate::track_background)), both within
+/// one `timeout`.
 ///
-/// Returns how many were still running when the deadline passed — zero on a
-/// clean drain.
-///
-/// Polling the task count is deliberate. The alternative, a completion signal
-/// per connection, would put a counter update on the end of every request just
-/// to serve a path taken once in a process's lifetime; this pays nothing while
-/// the server is running and a 1ms tick only while it is stopping.
-async fn drain(timeout: Duration) -> usize {
-    let handle = rt_core::try_handle().expect("drain runs inside the shard's executor");
+/// Counts connections, not tasks: a driver's connection actor never finishes,
+/// and counting it held every shutdown open for the whole timeout. Each wait is
+/// woken by the guard that releases the last unit, so a drain costs no polling.
+async fn drain(timeout: Duration) -> Abandoned {
     let deadline = Instant::now() + timeout;
-    loop {
-        let outstanding = handle.task_count();
-        if outstanding == 0 {
-            return 0;
-        }
-        if Instant::now() >= deadline {
-            return outstanding;
-        }
-        rt_core::sleep(DRAIN_POLL_INTERVAL).await;
+    let connections = activity::connections();
+    let background = activity::background();
+    let remaining = || deadline.saturating_duration_since(Instant::now());
+    let _ = rt_core::timeout(remaining(), connections.below(1)).await;
+    let _ = rt_core::timeout(remaining(), background.below(1)).await;
+    Abandoned {
+        connections: connections.active(),
+        background: background.active(),
     }
 }
 
@@ -393,10 +566,10 @@ mod tests {
         let config = ShardConfig::new("127.0.0.1:0".parse().unwrap()).shards(4);
         let listeners = bootstrap_shards(&config).unwrap();
 
-        if sys::supports_reuseport() {
+        if sys::balances_reuseport() {
             assert_eq!(listeners.len(), 4);
         } else {
-            assert_eq!(listeners.len(), 1, "no SO_REUSEPORT → a single listener");
+            assert_eq!(listeners.len(), 1, "a kernel that does not balance → one listener, and placement");
         }
 
         let port = listeners[0].local_addr().unwrap().port();
@@ -458,6 +631,19 @@ mod tests {
             .shards(1)
             .pin_threads(false)
             .drain_timeout(drain_timeout);
+        spawn_server_with(config, shutdown, handler)
+    }
+
+    fn spawn_server_with<F, Fut>(
+        config: ShardConfig,
+        shutdown: Shutdown,
+        handler: F,
+    ) -> (SocketAddr, std::thread::JoinHandle<io::Result<()>>)
+    where
+        F: Fn(AsyncTcpStream) -> Fut + Clone + Send + 'static,
+        Fut: Future<Output = ()> + 'static,
+    {
+        let addr = config.addr;
         let server =
             std::thread::spawn(move || run_shards_with_shutdown(config, shutdown, handler));
 
@@ -626,6 +812,118 @@ mod tests {
             started.elapsed() < Duration::from_secs(3),
             "a stuck connection blocked the shutdown: {:?}",
             started.elapsed()
+        );
+    }
+
+    /// A free loopback address for a one-shard server.
+    fn free_addr() -> SocketAddr {
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        probe.local_addr().unwrap()
+    }
+
+    /// Reads one byte, or `None` if nothing arrives within `wait`.
+    fn read_one(client: &mut std::net::TcpStream, wait: Duration) -> Option<u8> {
+        use std::io::Read;
+        client.set_read_timeout(Some(wait)).unwrap();
+        let mut byte = [0u8; 1];
+        match client.read(&mut byte) {
+            Ok(1) => Some(byte[0]),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn at_the_connection_limit_the_shard_waits_until_one_closes() {
+        // The handler hands the socket to its own task as split halves and
+        // returns at once — the way a WebSocket leaves HTTP. The connection must
+        // still count until those halves are dropped.
+        let config = ShardConfig::new(free_addr())
+            .shards(1)
+            .pin_threads(false)
+            .max_connections(1);
+        let shutdown = Shutdown::new();
+        let (addr, server) = spawn_server_with(config, shutdown.clone(), |stream| async move {
+            let (mut reader, mut writer) = stream.into_split();
+            rt_core::spawn(async move {
+                let _ = writer.write_all(b"x").await;
+                let mut buf = [0u8; 16];
+                while matches!(reader.read(&mut buf).await, Ok(n) if n > 0) {}
+            });
+        });
+
+        let mut first = std::net::TcpStream::connect(addr).unwrap();
+        assert_eq!(read_one(&mut first, Duration::from_secs(2)), Some(b'x'));
+
+        // The kernel completes the handshake, but the shard does not accept it.
+        let mut second = std::net::TcpStream::connect(addr).unwrap();
+        assert_eq!(
+            read_one(&mut second, Duration::from_millis(300)),
+            None,
+            "a connection over the limit was served"
+        );
+
+        drop(first);
+        assert_eq!(
+            read_one(&mut second, Duration::from_secs(2)),
+            Some(b'x'),
+            "the shard did not resume accepting after a connection closed"
+        );
+
+        drop(second);
+        shutdown.trigger();
+        server.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn the_drain_does_not_wait_for_tasks_that_are_not_connections() {
+        // A driver actor, a cache sweeper: tasks that live as long as the
+        // process. Counting them held every shutdown for the full timeout.
+        let shutdown = Shutdown::new();
+        let (addr, server) = spawn_server(shutdown.clone(), Duration::from_secs(10), |_stream| async {
+            rt_core::spawn(std::future::pending::<()>());
+        });
+        drop(std::net::TcpStream::connect(addr).unwrap());
+        std::thread::sleep(Duration::from_millis(30));
+
+        let started = Instant::now();
+        shutdown.trigger();
+        server.join().unwrap().unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "an endless background task held the shutdown for {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn the_drain_waits_for_registered_background_work() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let finished = Arc::new(AtomicBool::new(false));
+        let shutdown = Shutdown::new();
+        let (addr, server) = spawn_server(shutdown.clone(), Duration::from_secs(5), {
+            let finished = Arc::clone(&finished);
+            move |_stream| {
+                let finished = Arc::clone(&finished);
+                async move {
+                    let guard = crate::track_background();
+                    rt_core::spawn(async move {
+                        rt_core::sleep(Duration::from_millis(200)).await;
+                        finished.store(true, Ordering::SeqCst);
+                        drop(guard);
+                    });
+                }
+            }
+        });
+        drop(std::net::TcpStream::connect(addr).unwrap());
+        std::thread::sleep(Duration::from_millis(30));
+
+        shutdown.trigger();
+        server.join().unwrap().unwrap();
+        assert!(
+            finished.load(Ordering::SeqCst),
+            "the shard exited before registered background work finished"
         );
     }
 }
