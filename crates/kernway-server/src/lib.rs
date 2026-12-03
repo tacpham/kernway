@@ -57,6 +57,8 @@ pub mod cross_origin;
 pub mod csrf;
 /// Typed argument extraction for `#[controller]` methods.
 pub mod extract;
+/// Per-client bounds on time and resources (`server.limits.*`).
+pub mod limits;
 /// Synchronous middleware chain and the built-in layers.
 pub mod middleware;
 /// `Multipart` — a `multipart/form-data` request body (RFC 7578).
@@ -72,6 +74,7 @@ pub mod tracking;
 pub mod upload;
 
 pub use app::{AppBuilder, Controller, KeepAliveConfig, KernwayApp};
+pub use limits::ServerLimits;
 pub use middleware::{Middleware, Next};
 pub use router::Router;
 // The async handler/middleware future type (KEP-0006).

@@ -10,18 +10,127 @@ use std::path::PathBuf;
 /// (bodies over `max_inmemory_body`). Handlers reach it through the `UploadFile` /
 /// `Multipart` extractors; the file is removed when this is dropped unless it was moved
 /// out (e.g. `UploadFile::persist`). Memory stays O(chunk), not O(body).
+///
+/// The server builds one the moment it creates the temp file, so a client that
+/// disconnects mid-upload (or an upload refused part-way) never leaves a file
+/// behind: dropping the half-written body removes it.
 #[derive(Debug)]
 pub struct SpooledBody {
     /// Path to the temp file holding the body.
     pub path: PathBuf,
     /// Full body length in bytes.
     pub len: u64,
+    /// The share of the server's spool budget this body holds, returned on drop.
+    /// `None` when no budget applies.
+    pub lease: Option<SpoolLease>,
+}
+
+/// A process-wide ceiling on bytes held in spooled request bodies at once.
+///
+/// `max_upload_size` bounds one upload; this bounds them all together, so many
+/// concurrent large uploads cannot fill the disk between them. Cheap to clone
+/// (an `Arc`); every clone draws on the same total.
+#[derive(Debug, Clone)]
+pub struct SpoolBudget {
+    used: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    max: u64,
+}
+
+impl SpoolBudget {
+    /// A budget of `max` bytes in total.
+    pub fn new(max: u64) -> Self {
+        Self {
+            used: std::sync::Arc::default(),
+            max,
+        }
+    }
+
+    /// Bytes currently held by live leases.
+    pub fn used(&self) -> u64 {
+        self.used.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The configured ceiling.
+    pub fn max(&self) -> u64 {
+        self.max
+    }
+
+    /// Take an empty lease to grow as bytes arrive.
+    pub fn lease(&self) -> SpoolLease {
+        SpoolLease {
+            budget: self.clone(),
+            bytes: 0,
+        }
+    }
+}
+
+/// Bytes of a [`SpoolBudget`] held by one spooled body; released on drop.
+#[derive(Debug)]
+pub struct SpoolLease {
+    budget: SpoolBudget,
+    bytes: u64,
+}
+
+impl SpoolLease {
+    /// Claim `more` bytes. `false` (and nothing claimed) if that would take the
+    /// budget past its ceiling.
+    pub fn try_grow(&mut self, more: u64) -> bool {
+        use std::sync::atomic::Ordering;
+        let used = &self.budget.used;
+        let mut current = used.load(Ordering::Acquire);
+        loop {
+            let Some(total) = current.checked_add(more).filter(|&t| t <= self.budget.max) else {
+                return false;
+            };
+            match used.compare_exchange_weak(current, total, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => {
+                    self.bytes += more;
+                    return true;
+                }
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
+    /// Bytes this lease holds.
+    pub fn bytes(&self) -> u64 {
+        self.bytes
+    }
+}
+
+impl Drop for SpoolLease {
+    fn drop(&mut self) {
+        self.budget
+            .used
+            .fetch_sub(self.bytes, std::sync::atomic::Ordering::AcqRel);
+    }
 }
 
 impl Drop for SpooledBody {
     fn drop(&mut self) {
         // Best-effort cleanup: if the body was persisted (renamed) this is already gone.
         let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+#[cfg(test)]
+mod spool_budget_tests {
+    use super::*;
+
+    #[test]
+    fn leases_share_one_ceiling_and_return_bytes_on_drop() {
+        let budget = SpoolBudget::new(100);
+        let mut a = budget.lease();
+        let mut b = budget.lease();
+        assert!(a.try_grow(60));
+        assert!(!b.try_grow(50), "60 + 50 is past the ceiling");
+        assert_eq!(b.bytes(), 0, "a refused claim takes nothing");
+        assert!(b.try_grow(40));
+        assert_eq!(budget.used(), 100);
+        drop(a);
+        assert_eq!(budget.used(), 40);
+        drop(b);
+        assert_eq!(budget.used(), 0);
     }
 }
 

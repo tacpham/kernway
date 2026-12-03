@@ -2,10 +2,13 @@
 //!
 //! The transport is [`rt_net`]: one shard per core, each with its own
 //! `SO_REUSEPORT` listener and executor, one task per connection. Handlers and
-//! middleware are still synchronous — they run to completion inside the
-//! connection's task — so porting the transport did not change a single
-//! handler signature. Making them `async` is the next step, and belongs with
-//! the `kernway-core` spec work.
+//! middleware are `async` and run inside the connection's task, on the shard
+//! that accepted it; they must not block it (blocking work goes to
+//! `rt_core::spawn_blocking`).
+//!
+//! Every wait on a client is bounded — idle pauses, the request head, the body
+//! rate, the handler, and each part of the response — by
+//! [`KeepAliveConfig`] and [`ServerLimits`].
 
 use std::any::Any;
 use std::future::Future;
@@ -15,7 +18,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context as TaskCx, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use di_core::{AppContext, RequestScope};
 use kernway_config::{Config, FromConfig};
@@ -32,6 +35,7 @@ use rt_core::Shutdown;
 use rt_net::{AsyncTcpStream, ShardConfig};
 
 use crate::{
+    limits::{BodyClock, ServerLimits},
     middleware::{Middleware, Next},
     router::Router,
 };
@@ -84,6 +88,31 @@ impl Default for UploadConfig {
             max_inmemory_body: 1024 * 1024, // 1 MiB — covers virtually all JSON/form posts
             max_upload_size: 4 * 1024 * 1024 * 1024, // 4 GiB — generous for media, bounded vs DoS
             temp_dir: std::env::temp_dir(),
+        }
+    }
+}
+
+/// What every connection on the server is configured with, shared by all of
+/// them (one `Arc`, cloned per connection).
+struct ConnConfig {
+    keep_alive: KeepAliveConfig,
+    file_chunk: usize,
+    upload: UploadConfig,
+    limits: ServerLimits,
+    /// Bytes all spooled bodies hold on disk together, against
+    /// [`ServerLimits::max_spool_bytes_total`].
+    spool: kernway_core::request::SpoolBudget,
+}
+
+impl ConnConfig {
+    fn new(keep_alive: KeepAliveConfig, file_chunk: usize, upload: UploadConfig, limits: ServerLimits) -> Self {
+        let spool = kernway_core::request::SpoolBudget::new(limits.max_spool_bytes_total);
+        Self {
+            keep_alive,
+            file_chunk,
+            upload,
+            limits,
+            spool,
         }
     }
 }
@@ -154,6 +183,8 @@ pub struct AppBuilder {
     shards: Option<usize>,
     keep_alive: KeepAliveConfig,
     drain: Duration,
+    /// Set with `limits`; otherwise read from `server.limits.*` at `build`.
+    limits: Option<ServerLimits>,
     /// The application config; loaded from disk + env at `build` if not provided.
     config: Option<Config>,
     /// Deferred typed-config bean registrations, run once the config is resolved.
@@ -188,6 +219,7 @@ impl AppBuilder {
             shards: None,
             keep_alive: KeepAliveConfig::default(),
             drain: rt_net::DEFAULT_DRAIN_TIMEOUT,
+            limits: None,
             config: None,
             config_beans: Vec::new(),
             panic_handler: None,
@@ -221,9 +253,10 @@ impl AppBuilder {
     /// Run `init(shard_index)` once on **every shard** as it starts, inside that
     /// shard's executor and before its first connection — so it may
     /// `rt_core::spawn` per-core services (a mailbox loop of an
-    /// `rt_net::CoreMesh`, a per-core cache, a timer wheel). Tasks it spawns
-    /// count toward the shutdown drain, so they should stop on
-    /// `rt_core::until_shutdown`.
+    /// `rt_net::CoreMesh`, a per-core cache, a timer wheel). Tasks it spawns do
+    /// not hold the shutdown drain open; one that must finish a piece of work
+    /// before the shard exits holds an `rt_net::track_background()` guard
+    /// while it does.
     pub fn on_shard_start<F>(mut self, init: F) -> Self
     where
         F: Fn(usize) + Send + Sync + 'static,
@@ -274,6 +307,17 @@ impl AppBuilder {
     /// gives 30s before `SIGKILL`), or the drain is cut off by a kill anyway.
     pub fn drain_timeout(mut self, timeout: Duration) -> Self {
         self.drain = timeout;
+        self
+    }
+
+    /// Bound how long and how much one client may take: head and body read
+    /// time, handler time, write stalls, connections per shard, and total disk
+    /// held by spooled uploads. See [`ServerLimits`].
+    ///
+    /// Replaces any `server.limits.*` values from config. Without this call
+    /// those keys apply, over the defaults.
+    pub fn limits(mut self, limits: ServerLimits) -> Self {
+        self.limits = Some(limits);
         self
     }
 
@@ -419,6 +463,10 @@ impl AppBuilder {
         // drive logging and — unless `bind` was called — the listen address.
         let config = self.config.take().unwrap_or_else(Config::load);
         init_logging_from_config(&config);
+        let limits = self
+            .limits
+            .take()
+            .unwrap_or_else(|| ServerLimits::from_config(&config));
         if !self.addr_explicit {
             if let Some(addr) = address_from_config(&config) {
                 self.addr = addr;
@@ -446,15 +494,13 @@ impl AppBuilder {
         KernwayApp {
             addr: self.addr,
             shards: self.shards,
-            keep_alive: self.keep_alive,
             drain: self.drain,
             shutdown: Shutdown::new(),
             router: Arc::new(self.router),
             context: Arc::new(self.context),
             middlewares: Arc::new(self.middlewares),
             static_files,
-            file_chunk: self.file_chunk,
-            upload: Arc::new(self.upload),
+            conn: Arc::new(ConnConfig::new(self.keep_alive, self.file_chunk, self.upload, limits)),
             shard_init: self.shard_init,
         }
     }
@@ -556,15 +602,13 @@ pub fn unauthorized() -> Response {
 pub struct KernwayApp {
     addr: String,
     shards: Option<usize>,
-    keep_alive: KeepAliveConfig,
     drain: Duration,
     shutdown: Shutdown,
     router: Arc<Router>,
     context: Arc<AppContext>,
     middlewares: Arc<Vec<Arc<dyn Middleware>>>,
     static_files: Option<Arc<StaticFiles>>,
-    file_chunk: usize,
-    upload: Arc<UploadConfig>,
+    conn: Arc<ConnConfig>,
     shard_init: Option<ShardInit>,
 }
 
@@ -636,7 +680,9 @@ impl KernwayApp {
             )
         })?;
 
-        let mut config = ShardConfig::new(addr).drain_timeout(self.drain);
+        let mut config = ShardConfig::new(addr)
+            .drain_timeout(self.drain)
+            .max_connections(self.conn.limits.max_connections);
         if let Some(shards) = self.shards {
             config = config.shards(shards);
         }
@@ -648,9 +694,7 @@ impl KernwayApp {
         let context = Arc::clone(&self.context);
         let middlewares = Arc::clone(&self.middlewares);
         let static_files = self.static_files.clone();
-        let keep_alive = self.keep_alive;
-        let file_chunk = self.file_chunk;
-        let upload = Arc::clone(&self.upload);
+        let conn = Arc::clone(&self.conn);
         let shutdown = self.shutdown.clone();
 
         let shard_init = self.shard_init.clone();
@@ -664,21 +708,10 @@ impl KernwayApp {
             let context = Arc::clone(&context);
             let middlewares = Arc::clone(&middlewares);
             let static_files = static_files.clone();
-            let upload = Arc::clone(&upload);
+            let conn = Arc::clone(&conn);
             let shutdown = shutdown.clone();
             async move {
-                serve_connection(
-                    stream,
-                    router,
-                    context,
-                    middlewares,
-                    static_files,
-                    keep_alive,
-                    file_chunk,
-                    upload,
-                    shutdown,
-                )
-                .await;
+                serve_connection(stream, router, context, middlewares, static_files, conn, shutdown).await;
             }
         });
 
@@ -691,28 +724,31 @@ impl KernwayApp {
 
 /// Serve requests on `stream` until the connection closes.
 ///
-/// Persistent by default for HTTP/1.1 (RFC 9112 §9.3). Two bounds keep a
-/// kept-alive connection from being a free resource hold:
+/// Persistent by default for HTTP/1.1 (RFC 9112 §9.3). Each wait on the client
+/// is bounded, so one client cannot hold a task and a descriptor for free:
 ///
-/// - [`KeepAliveConfig::idle_timeout`] — a client that opens a connection and
-///   goes quiet is dropped instead of pinning a task and an fd forever;
-/// - [`KeepAliveConfig::max_requests`] — an upper bound per connection, so
-///   buffers and any per-connection state are eventually reclaimed.
-// A connection handler threads the shared per-server state (router, context,
-// middleware, static files, and the four tuning configs) down one call; grouping
-// them into a struct would just move the same fields behind one more indirection.
-#[allow(clippy::too_many_arguments)]
+/// - [`KeepAliveConfig::idle_timeout`] — each pause in reading, including the
+///   wait for the next request on a kept-alive connection;
+/// - [`ServerLimits::head_timeout`] — the whole request head, from its first
+///   byte (a slowloris that sends one byte inside every pause);
+/// - [`ServerLimits::body_min_rate`] — the body's average rate;
+/// - [`ServerLimits::request_timeout`] — the handler;
+/// - [`ServerLimits::write_timeout`] — each part of the response the client
+///   must take;
+/// - [`KeepAliveConfig::max_requests`] — requests per connection, so buffers
+///   and per-connection state are eventually reclaimed.
 async fn serve_connection(
     mut stream: AsyncTcpStream,
     router: Arc<Router>,
     context: Arc<AppContext>,
     middlewares: Arc<Vec<Arc<dyn Middleware>>>,
     static_files: Option<Arc<StaticFiles>>,
-    keep_alive: KeepAliveConfig,
-    file_chunk: usize,
-    upload: Arc<UploadConfig>,
+    conn: Arc<ConnConfig>,
     shutdown: Shutdown,
 ) {
+    let keep_alive = conn.keep_alive;
+    let limits = &conn.limits;
+    let write_timeout = limits.write_timeout;
     // Read buffers come from the shard's free-list and return to it on drop, so
     // connection churn reuses allocations instead of a fresh pair per connection.
     let mut buf = crate::bufpool::PooledBuf::cleared(READ_CHUNK);
@@ -725,6 +761,9 @@ async fn serve_connection(
     loop {
         // --- Read the head, then the body (small → memory, large → temp file) ---
         let (mut request, consumed) = {
+            // The head deadline runs from the request's first byte. Bytes left
+            // over from the last request (pipelining) are that first byte.
+            let mut head_started = (!buf.is_empty()).then(Instant::now);
             // Read until the head (request line + headers) is buffered. The body is
             // handled separately below, so a multi-GB upload never grows this buffer.
             let (head_req, head_end, content_length, chunked) = loop {
@@ -739,16 +778,19 @@ async fn serve_connection(
                     Err(err) => {
                         // 400, 431, 501 or 505, then close: a stream whose framing is
                         // in doubt cannot be read further.
-                        let response = Response::new(StatusCode(err.status()))
-                            .content_type("text/plain")
-                            .body(err.to_string().into_bytes());
-                        let _ = stream.write_all(&encode_response(&response)).await;
-                        return close(&mut stream);
+                        return refuse(&mut stream, StatusCode(err.status()), &err.to_string(), write_timeout).await;
                     }
                 }
-                // The idle timer covers waiting for the *first* byte of a request as
-                // well as a stalled one mid-way, which is what a slowloris does.
-                let read = rt_core::timeout(keep_alive.idle_timeout, stream.read(&mut chunk));
+                // Each pause is bounded by the idle timeout; once the head has
+                // started, the whole head is bounded too.
+                let wait = match head_started {
+                    None => keep_alive.idle_timeout,
+                    Some(started) => match limits.head_timeout.checked_sub(started.elapsed()) {
+                        Some(left) if !left.is_zero() => left.min(keep_alive.idle_timeout),
+                        _ => return refuse(&mut stream, StatusCode(408), "request head took too long", write_timeout).await,
+                    },
+                };
+                let read = rt_core::timeout(wait, stream.read(&mut chunk));
                 // A *kept-alive* connection sitting idle is the common case at
                 // shutdown: it holds no request, so waiting out its idle timeout
                 // would spend the whole drain budget on a client with nothing to
@@ -773,71 +815,69 @@ async fn serve_connection(
                     read.await
                 };
                 match read {
-                    // Timed out, EOF, or a broken connection: nothing left to serve.
+                    // Out of time with a head part-way in: say why.
+                    Err(_) if head_started.is_some_and(|s| s.elapsed() >= limits.head_timeout) => {
+                        return refuse(&mut stream, StatusCode(408), "request head took too long", write_timeout).await;
+                    }
+                    // Idle, EOF, or a broken connection: nothing left to serve.
                     Err(_) | Ok(Ok(0)) | Ok(Err(_)) => return close(&mut stream),
-                    Ok(Ok(n)) => buf.extend_from_slice(&chunk[..n]),
+                    Ok(Ok(n)) => {
+                        head_started.get_or_insert_with(Instant::now);
+                        buf.extend_from_slice(&chunk[..n]);
+                    }
                 }
             };
 
-            if chunked {
+            let body = if chunked {
                 // A chunked body: decode it as it arrives — in memory up to
                 // `max_inmemory_body`, spooled beyond that, refused past the ceiling.
-                match read_chunked_body(&mut stream, &mut buf, head_end, &upload, file_chunk, keep_alive.idle_timeout).await {
-                    Ok(body) => {
-                        let mut request = head_req;
-                        match body {
-                            ChunkedBody::Memory(b) => request.body = b,
-                            ChunkedBody::Spooled(s) => request.body_spool = Some(s),
-                        }
-                        (request, 0) // `buf` now holds only what follows the body
-                    }
-                    Err(ChunkedFailure::Refuse(status, why)) => {
-                        let response = Response::new(status).content_type("text/plain").body(why.into_bytes());
-                        let _ = stream.write_all(&encode_response(&response)).await;
-                        return close(&mut stream);
-                    }
-                    Err(ChunkedFailure::Gone) => return close(&mut stream),
-                }
-            } else if content_length as u64 > upload.max_upload_size {
+                read_chunked_body(&mut stream, &mut buf, head_end, &conn)
+                    .await
+                    .map(|body| (body, 0)) // `buf` now holds only what follows the body
+            } else if content_length as u64 > conn.upload.max_upload_size {
                 // Refuse an oversized upload before reading (or spooling) any of its body.
-                let response = Response::new(StatusCode::PAYLOAD_TOO_LARGE)
-                    .content_type("text/plain")
-                    .body(b"upload exceeds the configured maximum".to_vec());
-                let _ = stream.write_all(&encode_response(&response)).await;
-                return close(&mut stream);
-            } else if content_length <= upload.max_inmemory_body {
+                Err(BodyFailure::Refuse(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "upload exceeds the configured maximum".into(),
+                ))
+            } else if content_length <= conn.upload.max_inmemory_body {
                 // Small body: finish buffering it in memory (the fast path).
                 let total = head_end + content_length;
+                let mut clock = BodyClock::start(limits);
+                let mut failed = None;
                 while buf.len() < total {
-                    match rt_core::timeout(keep_alive.idle_timeout, stream.read(&mut chunk)).await {
-                        Err(_) | Ok(Ok(0)) | Ok(Err(_)) => return close(&mut stream),
-                        Ok(Ok(n)) => buf.extend_from_slice(&chunk[..n]),
+                    match read_body(&mut stream, &mut chunk, keep_alive.idle_timeout, &mut clock).await {
+                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                        Err(why) => {
+                            failed = Some(why);
+                            break;
+                        }
                     }
                 }
-                let mut request = head_req;
-                request.body = buf[head_end..total].to_vec();
-                (request, total)
+                match failed {
+                    Some(why) => Err(why),
+                    None => Ok((RequestBody::Memory(buf[head_end..total].to_vec()), total)),
+                }
             } else {
                 // Large body: stream it to a temp file — memory stays O(chunk). This
                 // drains the head+body from `buf`, leaving any pipelined tail.
-                match spool_body(
-                    &mut stream,
-                    &mut buf,
-                    head_end,
-                    content_length,
-                    &upload,
-                    file_chunk,
-                    keep_alive.idle_timeout,
-                )
-                .await
-                {
-                    Ok(spooled) => {
-                        let mut request = head_req;
-                        request.body_spool = Some(spooled);
-                        (request, 0) // `buf` already drained by spool_body
+                spool_body(&mut stream, &mut buf, head_end, content_length, &conn)
+                    .await
+                    .map(|spooled| (RequestBody::Spooled(spooled), 0))
+            };
+            match body {
+                Ok((body, consumed)) => {
+                    let mut request = head_req;
+                    match body {
+                        RequestBody::Memory(b) => request.body = b,
+                        RequestBody::Spooled(s) => request.body_spool = Some(s),
                     }
-                    Err(_) => return close(&mut stream),
+                    (request, consumed)
                 }
+                Err(BodyFailure::Refuse(status, why)) => {
+                    return refuse(&mut stream, status, &why, write_timeout).await;
+                }
+                Err(BodyFailure::Gone) => return close(&mut stream),
             }
         };
 
@@ -848,7 +888,7 @@ async fn serve_connection(
         // A server on its way out answers this request and says so, rather than
         // inviting the client to send another down a connection about to close
         // — the race that turns a rolling restart into stray 502s.
-        let persist = keep_alive.enabled
+        let mut persist = keep_alive.enabled
             && client_wants_more
             && served < keep_alive.max_requests
             && !shutdown.is_triggered();
@@ -862,7 +902,25 @@ async fn serve_connection(
         // route claims the path, or no such file) falls through to the router.
         let mut response = match try_static(static_files.as_deref(), &router, &request).await {
             Some(file_response) => file_response,
-            None => handle(request, &router, &context, &middlewares).await,
+            None => match limits.request_timeout {
+                None => handle(request, &router, &context, &middlewares).await,
+                // Dropping the handler future at the deadline is safe for the
+                // framework's own clients: a pooled connection caught mid-call
+                // is discarded, not returned to the pool.
+                Some(limit) => match rt_core::timeout(limit, handle(request, &router, &context, &middlewares)).await {
+                    Ok(response) => response,
+                    Err(_) => {
+                        kernway_log::warn!(
+                            target: "kernway_server",
+                            "a handler ran past the request timeout ({limit:?}); answered 503"
+                        );
+                        persist = false;
+                        Response::new(StatusCode::SERVICE_UNAVAILABLE)
+                            .content_type("text/plain")
+                            .body(b"the request took too long".to_vec())
+                    }
+                },
+            },
         };
         // A protocol switch (a WebSocket handshake): send the `101` head, then the
         // connection leaves HTTP — both socket halves go to the upgrade task,
@@ -874,7 +932,7 @@ async fn serve_connection(
                 unreachable!("checked just above")
             };
             let head = encode_head(&response, Connection::Upgrade, 0);
-            if stream.write_all(&head).await.is_err() {
+            if send(&mut stream, &head, write_timeout).await.is_err() {
                 return;
             }
             let buffered = buf.get(consumed..).map(<[u8]>::to_vec).unwrap_or_default();
@@ -887,7 +945,8 @@ async fn serve_connection(
             // Run the new protocol as its own task on this shard and let this
             // HTTP task end: awaiting it here would keep the whole suspended
             // `serve_connection` future (its locals and state machine, ~2 KiB)
-            // alive next to the WebSocket for the connection's lifetime.
+            // alive next to the WebSocket for the connection's lifetime. The
+            // socket's connection count travels with its halves.
             rt_core::spawn(on_upgrade(Upgraded {
                 reader: Box::new(UpgradeReader(reader)),
                 writer: Box::new(UpgradeWriter(writer)),
@@ -902,11 +961,11 @@ async fn serve_connection(
         } else {
             Connection::Close
         };
-        if write_response(&mut stream, &mut response, connection, is_head, file_chunk)
+        if write_response(&mut stream, &mut response, connection, is_head, conn.file_chunk, write_timeout)
             .await
             .is_err()
         {
-            return; // peer vanished mid-write; nothing to half-close
+            return; // peer vanished or stopped reading mid-write; nothing to half-close
         }
 
         if !persist {
@@ -917,6 +976,16 @@ async fn serve_connection(
         // and must survive into the following iteration.
         buf.drain(..consumed);
     }
+}
+
+/// Answer with `status` and a plain-text reason, then close: what follows on
+/// this connection can no longer be trusted (or waited for).
+async fn refuse(stream: &mut AsyncTcpStream, status: StatusCode, why: &str, write_timeout: Duration) {
+    let response = Response::new(status)
+        .content_type("text/plain")
+        .body(why.as_bytes().to_vec());
+    let _ = send(stream, &encode_response(&response), write_timeout).await;
+    close(stream);
 }
 
 /// The read half of an upgraded connection, as `kernway-core` sees it.
@@ -951,6 +1020,115 @@ fn close(stream: &mut AsyncTcpStream) {
     let _ = stream.shutdown(std::net::Shutdown::Write);
 }
 
+/// Largest part of a response written under one [`ServerLimits::write_timeout`].
+///
+/// The deadline is for progress, not for the whole response: a client must
+/// take each slice in time, so a slow but steady download completes while a
+/// client that stopped reading is let go.
+const WRITE_SLICE: usize = 256 * 1024;
+
+fn write_stalled() -> io::Error {
+    io::Error::new(io::ErrorKind::TimedOut, "client stopped reading the response")
+}
+
+/// Write all of `bytes`, each [`WRITE_SLICE`] within `deadline`.
+async fn send(stream: &mut AsyncTcpStream, mut bytes: &[u8], deadline: Duration) -> io::Result<()> {
+    while !bytes.is_empty() {
+        let n = bytes.len().min(WRITE_SLICE);
+        rt_core::timeout(deadline, stream.write_all(&bytes[..n]))
+            .await
+            .map_err(|_| write_stalled())??;
+        bytes = &bytes[n..];
+    }
+    Ok(())
+}
+
+/// [`send`] for a head and an in-memory body: the head and the first slice
+/// leave in one vectored write, as before, so a small response is still one
+/// syscall.
+async fn send_head_body(stream: &mut AsyncTcpStream, head: &[u8], body: &[u8], deadline: Duration) -> io::Result<()> {
+    let first = body.len().min(WRITE_SLICE);
+    rt_core::timeout(deadline, stream.write_head_body(head, &body[..first]))
+        .await
+        .map_err(|_| write_stalled())??;
+    send(stream, &body[first..], deadline).await
+}
+
+/// A request body, read.
+enum RequestBody {
+    Memory(Vec<u8>),
+    Spooled(kernway_core::request::SpooledBody),
+}
+
+/// Why a request body could not be read.
+enum BodyFailure {
+    /// Answer with this status and close.
+    Refuse(StatusCode, String),
+    /// The client went away: just close.
+    Gone,
+}
+
+/// Read the next part of a body into `chunk`, holding the client to the idle
+/// timeout for each pause and to the body's minimum rate overall.
+async fn read_body(
+    stream: &mut AsyncTcpStream,
+    chunk: &mut [u8],
+    idle_timeout: Duration,
+    clock: &mut BodyClock,
+) -> Result<usize, BodyFailure> {
+    match rt_core::timeout(idle_timeout, stream.read(chunk)).await {
+        Ok(Ok(n)) if n > 0 => {
+            if clock.record(n) {
+                Ok(n)
+            } else {
+                Err(too_slow())
+            }
+        }
+        Err(_) => Err(too_slow()),
+        Ok(_) => Err(BodyFailure::Gone),
+    }
+}
+
+fn too_slow() -> BodyFailure {
+    BodyFailure::Refuse(StatusCode(408), "request body arrived too slowly".into())
+}
+
+fn spool_full() -> BodyFailure {
+    BodyFailure::Refuse(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "the server is holding too many uploads; try again later".into(),
+    )
+}
+
+fn spool_failed(e: &io::Error) -> BodyFailure {
+    kernway_log::warn!(target: "kernway_server", "could not spool an upload to disk: {e}");
+    BodyFailure::Refuse(StatusCode::INTERNAL_SERVER_ERROR, "could not store the upload".into())
+}
+
+/// A spooled body that owns its temp file from before the file exists, so the
+/// file is removed however reading stops: an error, a refusal, or the
+/// connection's future being dropped mid-upload (shutdown, a dead client).
+fn new_spool(conn: &ConnConfig) -> kernway_core::request::SpooledBody {
+    kernway_core::request::SpooledBody {
+        path: upload_temp_path(&conn.upload.temp_dir),
+        len: 0,
+        lease: Some(conn.spool.lease()),
+    }
+}
+
+/// Create the spool's temp file on the blocking pool.
+async fn create_spool_file(spool: &kernway_core::request::SpooledBody) -> io::Result<std::fs::File> {
+    let path = spool.path.clone();
+    rt_core::spawn_blocking(move || std::fs::File::create(&path))
+        .await
+        .unwrap_or_else(|| Err(io::Error::other("blocking pool unavailable")))
+}
+
+/// Claim `more` bytes of the server-wide spool budget for `spool`.
+fn grow_spool(spool: &mut kernway_core::request::SpooledBody, more: u64) -> bool {
+    spool.lease.as_mut().is_none_or(|lease| lease.try_grow(more))
+}
+
 /// Stream a request body from the socket straight to a temporary file, in `file_chunk`
 /// reads, each file write on the blocking pool so the shard never stalls. Memory is
 /// O(chunk), not O(body) — the inbound mirror of [`stream_file`].
@@ -962,22 +1140,15 @@ async fn spool_body(
     buf: &mut Vec<u8>,
     head_end: usize,
     content_length: usize,
-    upload: &UploadConfig,
-    file_chunk: usize,
-    idle_timeout: Duration,
-) -> io::Result<kernway_core::request::SpooledBody> {
+    conn: &ConnConfig,
+) -> Result<kernway_core::request::SpooledBody, BodyFailure> {
     use std::io::Write; // for `file.flush()` on the blocking pool
-    let blocking_gone = || io::Error::other("blocking pool unavailable");
-    let path = upload_temp_path(&upload.temp_dir);
-
-    // Create the temp file on the blocking pool.
-    let mut file = {
-        let path = path.clone();
-        match rt_core::spawn_blocking(move || std::fs::File::create(&path)).await {
-            Some(result) => result?,
-            None => return Err(blocking_gone()),
-        }
-    };
+    let mut spool = new_spool(conn);
+    // The length is known up front, so claim it all before reading any of it.
+    if !grow_spool(&mut spool, content_length as u64) {
+        return Err(spool_full());
+    }
+    let mut file = create_spool_file(&spool).await.map_err(|e| spool_failed(&e))?;
 
     let mut written = 0usize;
 
@@ -986,32 +1157,21 @@ async fn spool_body(
     let from_buf = content_length.min(body_have);
     if from_buf > 0 {
         let data = buf[head_end..head_end + from_buf].to_vec();
-        file = write_all_blocking(file, data).await?;
+        file = write_all_blocking(file, data).await.map_err(|e| spool_failed(&e))?;
         written += from_buf;
     }
     // Everything past the body is the next pipelined request — keep it as the new `buf`.
     *buf = buf.split_off(head_end + from_buf);
 
     // Stream the rest of the body from the socket.
-    let mut chunk = vec![0u8; file_chunk];
+    let mut clock = BodyClock::start(&conn.limits);
+    let mut chunk = vec![0u8; conn.file_chunk];
     while written < content_length {
-        let n = match rt_core::timeout(idle_timeout, stream.read(&mut chunk)).await {
-            Ok(Ok(n)) => n,
-            _ => {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "upload stalled or closed",
-                ))
-            }
-        };
-        if n == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "connection closed mid-upload",
-            ));
-        }
+        let n = read_body(stream, &mut chunk, conn.keep_alive.idle_timeout, &mut clock).await?;
         let take = (content_length - written).min(n);
-        file = write_all_blocking(file, chunk[..take].to_vec()).await?;
+        file = write_all_blocking(file, chunk[..take].to_vec())
+            .await
+            .map_err(|e| spool_failed(&e))?;
         written += take;
         if n > take {
             // Overshoot past the body belongs to the next request.
@@ -1020,29 +1180,13 @@ async fn spool_body(
     }
 
     // Flush before a handler is handed the path.
-    match rt_core::spawn_blocking(move || file.flush()).await {
-        Some(result) => result?,
-        None => return Err(blocking_gone()),
-    }
+    rt_core::spawn_blocking(move || file.flush())
+        .await
+        .unwrap_or_else(|| Err(io::Error::other("blocking pool unavailable")))
+        .map_err(|e| spool_failed(&e))?;
 
-    Ok(kernway_core::request::SpooledBody {
-        path,
-        len: content_length as u64,
-    })
-}
-
-/// A decoded chunked request body.
-enum ChunkedBody {
-    Memory(Vec<u8>),
-    Spooled(kernway_core::request::SpooledBody),
-}
-
-/// Why a chunked body could not be read.
-enum ChunkedFailure {
-    /// Answer with this status and close.
-    Refuse(StatusCode, String),
-    /// The client went away or stalled: just close.
-    Gone,
+    spool.len = content_length as u64;
+    Ok(spool)
 }
 
 /// Read and decode a `Transfer-Encoding: chunked` body that starts at `head_end` in
@@ -1051,61 +1195,64 @@ async fn read_chunked_body(
     stream: &mut AsyncTcpStream,
     buf: &mut Vec<u8>,
     head_end: usize,
-    upload: &UploadConfig,
-    file_chunk: usize,
-    idle_timeout: Duration,
-) -> Result<ChunkedBody, ChunkedFailure> {
+    conn: &ConnConfig,
+) -> Result<RequestBody, BodyFailure> {
+    let upload = &conn.upload;
     let mut rest = buf.split_off(head_end);
     buf.clear();
     let mut dec = kernway_http::chunked::ChunkDecoder::new();
     let mut out = Vec::new();
-    // Bytes already written to the spool file (once there is one).
-    let mut spooled: u64 = 0;
-    let mut file: Option<(std::fs::File, std::path::PathBuf)> = None;
-    let mut chunk = vec![0u8; file_chunk.max(8 * 1024)];
+    // Once the body outgrows memory: the spool (which owns the temp file) and
+    // the open file it is being written through.
+    let mut spooled: Option<(kernway_core::request::SpooledBody, std::fs::File)> = None;
+    let mut clock = BodyClock::start(&conn.limits);
+    let mut chunk = vec![0u8; conn.file_chunk.max(8 * 1024)];
     loop {
-        dec.pull(&mut rest, &mut out).map_err(|e| ChunkedFailure::Refuse(StatusCode::BAD_REQUEST, e.to_string()))?;
-        if spooled + out.len() as u64 > upload.max_upload_size {
-            return Err(ChunkedFailure::Refuse(StatusCode::PAYLOAD_TOO_LARGE, "upload exceeds the configured maximum".into()));
+        dec.pull(&mut rest, &mut out)
+            .map_err(|e| BodyFailure::Refuse(StatusCode::BAD_REQUEST, e.to_string()))?;
+        let on_disk = spooled.as_ref().map_or(0, |(s, _)| s.len);
+        if on_disk + out.len() as u64 > upload.max_upload_size {
+            return Err(BodyFailure::Refuse(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "upload exceeds the configured maximum".into(),
+            ));
         }
         // Past the in-memory threshold: move what we have to a temp file, then keep
         // appending there.
-        if file.is_none() && out.len() > upload.max_inmemory_body {
-            let path = upload_temp_path(&upload.temp_dir);
-            let p2 = path.clone();
-            let f = match rt_core::spawn_blocking(move || std::fs::File::create(&p2)).await {
-                Some(Ok(f)) => f,
-                _ => return Err(ChunkedFailure::Gone),
-            };
-            file = Some((f, path));
+        if spooled.is_none() && out.len() > upload.max_inmemory_body {
+            let spool = new_spool(conn);
+            let file = create_spool_file(&spool).await.map_err(|e| spool_failed(&e))?;
+            spooled = Some((spool, file));
         }
-        if let Some((f, path)) = file.take() {
-            let f = if out.is_empty() {
-                f
+        if let Some((mut spool, file)) = spooled.take() {
+            let file = if out.is_empty() {
+                file
             } else {
                 let data = std::mem::take(&mut out);
-                spooled += data.len() as u64;
-                write_all_blocking(f, data).await.map_err(|_| ChunkedFailure::Gone)?
+                if !grow_spool(&mut spool, data.len() as u64) {
+                    return Err(spool_full());
+                }
+                spool.len += data.len() as u64;
+                write_all_blocking(file, data).await.map_err(|e| spool_failed(&e))?
             };
-            file = Some((f, path));
+            spooled = Some((spool, file));
         }
         if dec.is_done() {
             *buf = rest;
-            return match file {
-                None => Ok(ChunkedBody::Memory(out)),
-                Some((mut f, path)) => {
+            return match spooled {
+                None => Ok(RequestBody::Memory(out)),
+                Some((spool, mut file)) => {
                     use std::io::Write;
-                    match rt_core::spawn_blocking(move || f.flush()).await {
-                        Some(Ok(())) => Ok(ChunkedBody::Spooled(kernway_core::request::SpooledBody { path, len: spooled })),
-                        _ => Err(ChunkedFailure::Gone),
-                    }
+                    rt_core::spawn_blocking(move || file.flush())
+                        .await
+                        .unwrap_or_else(|| Err(io::Error::other("blocking pool unavailable")))
+                        .map_err(|e| spool_failed(&e))?;
+                    Ok(RequestBody::Spooled(spool))
                 }
             };
         }
-        match rt_core::timeout(idle_timeout, stream.read(&mut chunk)).await {
-            Ok(Ok(n)) if n > 0 => rest.extend_from_slice(&chunk[..n]),
-            _ => return Err(ChunkedFailure::Gone),
-        }
+        let n = read_body(stream, &mut chunk, conn.keep_alive.idle_timeout, &mut clock).await?;
+        rest.extend_from_slice(&chunk[..n]);
     }
 }
 
@@ -1160,19 +1307,20 @@ async fn write_response(
     connection: Connection,
     is_head: bool,
     file_chunk: usize,
+    write_timeout: Duration,
 ) -> std::io::Result<()> {
     // A HEAD gets exactly the headers a GET would — including the Content-Length
     // the body *would* have — and no body. `encode_head` takes the length
     // separately, so a File's length is sent without the File being read.
     if is_head {
         let head = encode_head(response, connection, response.body.len());
-        return stream.write_all(&head).await;
+        return send(stream, &head, write_timeout).await;
     }
     match &response.body {
         Body::File { path, len, range } => {
             let head = encode_head(response, connection, response.body.len());
-            stream.write_all(&head).await?;
-            return stream_file(stream, path.clone(), *range, *len, file_chunk).await;
+            send(stream, &head, write_timeout).await?;
+            return stream_file(stream, path.clone(), *range, *len, file_chunk, write_timeout).await;
         }
         // `Upgrade` never reaches here (the connection loop hands it over first);
         // treated as an empty body rather than a panic.
@@ -1182,7 +1330,7 @@ async fn write_response(
             // large in-memory bodies), yet still one syscall so keep-alive responses
             // aren't split for Nagle to stall.
             let head = encode_head(response, connection, response.body.len());
-            return stream.write_head_body(&head, response.body_bytes()).await;
+            return send_head_body(stream, &head, response.body_bytes(), write_timeout).await;
         }
         Body::Stream { .. } | Body::Chunked { .. } => {} // handled below with a fresh &mut borrow
     }
@@ -1195,12 +1343,12 @@ async fn write_response(
     } else {
         encode_head(response, connection, response.body.len())
     };
-    stream.write_all(&head).await?;
+    send(stream, &head, write_timeout).await?;
     match &mut response.body {
         // Known length: chunks written raw (Content-Length is already on the wire).
         Body::Stream { source, .. } => {
             while let Some(chunk) = source.next().await? {
-                stream.write_all(&chunk).await?;
+                send(stream, &chunk, write_timeout).await?;
             }
         }
         // Open-ended: each chunk framed `<hex-len>\r\n<data>\r\n`, closed by `0\r\n\r\n`.
@@ -1209,11 +1357,11 @@ async fn write_response(
                 if chunk.is_empty() {
                     continue; // a zero-length chunk would terminate the body early
                 }
-                stream.write_all(format!("{:x}\r\n", chunk.len()).as_bytes()).await?;
-                stream.write_all(&chunk).await?;
-                stream.write_all(b"\r\n").await?;
+                send(stream, format!("{:x}\r\n", chunk.len()).as_bytes(), write_timeout).await?;
+                send(stream, &chunk, write_timeout).await?;
+                send(stream, b"\r\n", write_timeout).await?;
             }
-            stream.write_all(b"0\r\n\r\n").await?;
+            send(stream, b"0\r\n\r\n", write_timeout).await?;
         }
         _ => {}
     }
@@ -1233,6 +1381,7 @@ async fn stream_file(
     range: Option<(u64, u64)>,
     len: u64,
     file_chunk: usize,
+    write_timeout: Duration,
 ) -> std::io::Result<()> {
     use std::io::{Read, Seek, SeekFrom};
 
@@ -1278,7 +1427,7 @@ async fn stream_file(
             break; // EOF before the expected length — stop
         }
         file = returned;
-        stream.write_all(&chunk).await?;
+        send(stream, &chunk, write_timeout).await?;
         remaining -= chunk.len() as u64;
     }
     Ok(())
@@ -2094,9 +2243,7 @@ mod tests {
                 context,
                 middlewares,
                 None,
-                keep_alive,
-                FILE_CHUNK,
-                Arc::new(UploadConfig::default()),
+                Arc::new(ConnConfig::new(keep_alive, FILE_CHUNK, UploadConfig::default(), ServerLimits::default())),
                 Shutdown::new(),
             )
             .await;
@@ -2408,9 +2555,12 @@ mod tests {
                 context,
                 middlewares,
                 None,
-                KeepAliveConfig::default(),
-                FILE_CHUNK,
-                Arc::new(upload),
+                Arc::new(ConnConfig::new(
+                    KeepAliveConfig::default(),
+                    FILE_CHUNK,
+                    upload,
+                    ServerLimits::default(),
+                )),
                 Shutdown::new(),
             )
             .await;
@@ -2517,6 +2667,7 @@ mod tests {
 
         let mut req = Request::new("POST", "/up");
         req.body_spool = Some(kernway_core::request::SpooledBody {
+            lease: None,
             path: src.clone(),
             len: 10,
         });
@@ -2745,9 +2896,7 @@ mod keep_alive_tests {
                 context,
                 middlewares,
                 None,
-                keep_alive,
-                FILE_CHUNK,
-                Arc::new(UploadConfig::default()),
+                Arc::new(ConnConfig::new(keep_alive, FILE_CHUNK, UploadConfig::default(), ServerLimits::default())),
                 shutdown,
             )
             .await;
@@ -3357,9 +3506,7 @@ mod static_file_tests {
                 context,
                 middlewares,
                 static_files,
-                keep_alive,
-                FILE_CHUNK,
-                Arc::new(UploadConfig::default()),
+                Arc::new(ConnConfig::new(keep_alive, FILE_CHUNK, UploadConfig::default(), ServerLimits::default())),
                 Shutdown::new(),
             )
             .await;

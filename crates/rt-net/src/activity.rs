@@ -18,19 +18,21 @@
 //!
 //! ```text
 //!   accept ──► ActivityGuard(connections) ──► stream ──► [into_split] ──► halves
-//!                                                          (Rc: guard lives until
-//!                                                           the last half drops)
+//!                                                          (shared: guard lives
+//!                                                           until the last half drops)
 //!   shutdown ─► stop accepting ─► wait connections == 0 ─► wait background == 0
 //!                                  └──────── both bounded by drain_timeout ──────┘
 //! ```
 //!
-//! Counters are shard-local (`Cell`, no atomics): a connection never leaves the
-//! shard that accepted it, and neither does its guard (`!Send`).
+//! Each shard has its own counters. They are atomic, not `Cell`s, only because
+//! a socket type is `Send` (a client connection may be built on one thread and
+//! used on another), so the guard inside it must be too; a server connection
+//! never leaves its shard, and the counters are never contended.
 
-use std::cell::Cell;
 use std::future::Future;
 use std::pin::Pin;
-use std::rc::Rc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 
 /// One shard-local counter, plus the single task waiting for it to drop.
@@ -39,28 +41,33 @@ use std::task::{Context, Poll, Waker};
 /// runs, the drain waits for "zero" after it stops — never both at once.
 #[derive(Default)]
 pub(crate) struct Tracker {
-    active: Cell<usize>,
-    waiter: Cell<Option<Waker>>,
+    active: AtomicUsize,
+    waiter: Mutex<Option<Waker>>,
 }
 
 impl Tracker {
-    fn enter(self: &Rc<Self>) -> ActivityGuard {
-        self.active.set(self.active.get() + 1);
+    fn enter(self: &Arc<Self>) -> ActivityGuard {
+        self.active.fetch_add(1, Ordering::AcqRel);
         ActivityGuard {
-            tracker: Rc::clone(self),
+            tracker: Arc::clone(self),
         }
     }
 
     pub(crate) fn active(&self) -> usize {
-        self.active.get()
+        self.active.load(Ordering::Acquire)
     }
 
     /// Resolves once fewer than `limit` are active (`limit == 1` means "none").
-    pub(crate) fn below(self: &Rc<Self>, limit: usize) -> Below {
+    pub(crate) fn below(self: &Arc<Self>, limit: usize) -> Below {
         Below {
-            tracker: Rc::clone(self),
+            tracker: Arc::clone(self),
             limit,
         }
+    }
+
+    fn waiter(&self) -> std::sync::MutexGuard<'_, Option<Waker>> {
+        // Nothing panics while holding it; recover the waker regardless.
+        self.waiter.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
 
@@ -70,13 +77,14 @@ impl Tracker {
 /// from [`track_background`] alive for as long as the shard must not exit.
 #[must_use = "the activity ends when the guard is dropped"]
 pub struct ActivityGuard {
-    tracker: Rc<Tracker>,
+    tracker: Arc<Tracker>,
 }
 
 impl Drop for ActivityGuard {
     fn drop(&mut self) {
-        self.tracker.active.set(self.tracker.active.get() - 1);
-        if let Some(waker) = self.tracker.waiter.take() {
+        self.tracker.active.fetch_sub(1, Ordering::AcqRel);
+        let waiter = self.tracker.waiter().take();
+        if let Some(waker) = waiter {
             waker.wake();
         }
     }
@@ -85,14 +93,14 @@ impl Drop for ActivityGuard {
 impl std::fmt::Debug for ActivityGuard {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ActivityGuard")
-            .field("active", &self.tracker.active.get())
+            .field("active", &self.tracker.active())
             .finish()
     }
 }
 
 /// Future returned by [`Tracker::below`].
 pub(crate) struct Below {
-    tracker: Rc<Tracker>,
+    tracker: Arc<Tracker>,
     limit: usize,
 }
 
@@ -100,25 +108,30 @@ impl Future for Below {
     type Output = ();
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
-        if self.tracker.active.get() < self.limit {
+        if self.tracker.active() < self.limit {
             return Poll::Ready(());
         }
-        self.tracker.waiter.set(Some(cx.waker().clone()));
+        *self.tracker.waiter() = Some(cx.waker().clone());
+        // A guard dropped between the check and storing the waker found no
+        // waker to wake: check again now that it is stored.
+        if self.tracker.active() < self.limit {
+            return Poll::Ready(());
+        }
         Poll::Pending
     }
 }
 
 thread_local! {
-    static CONNECTIONS: Rc<Tracker> = Rc::default();
-    static BACKGROUND: Rc<Tracker> = Rc::default();
+    static CONNECTIONS: Arc<Tracker> = Arc::default();
+    static BACKGROUND: Arc<Tracker> = Arc::default();
 }
 
-pub(crate) fn connections() -> Rc<Tracker> {
-    CONNECTIONS.with(Rc::clone)
+pub(crate) fn connections() -> Arc<Tracker> {
+    CONNECTIONS.with(Arc::clone)
 }
 
-pub(crate) fn background() -> Rc<Tracker> {
-    BACKGROUND.with(Rc::clone)
+pub(crate) fn background() -> Arc<Tracker> {
+    BACKGROUND.with(Arc::clone)
 }
 
 /// Count one connection on this thread's shard. Called by the accept loop.
@@ -154,8 +167,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn sockets_carrying_a_guard_stay_send() {
+        fn send<T: Send>() {}
+        send::<ActivityGuard>();
+        send::<crate::AsyncTcpStream>();
+    }
+
+    #[test]
     fn guards_count_up_and_down() {
-        let t: Rc<Tracker> = Rc::default();
+        let t: Arc<Tracker> = Arc::default();
         let a = t.enter();
         let b = t.enter();
         assert_eq!(t.active(), 2);
@@ -169,7 +189,7 @@ mod tests {
     fn below_resolves_when_a_guard_drops() {
         let ex = rt_core::Executor::new().unwrap();
         ex.block_on(async {
-            let t: Rc<Tracker> = Rc::default();
+            let t: Arc<Tracker> = Arc::default();
             let g = t.enter();
             // Release the guard from another task after a moment; the wait
             // below must be woken by that drop, not by polling.
@@ -188,7 +208,7 @@ mod tests {
     fn below_is_ready_at_once_under_the_limit() {
         let ex = rt_core::Executor::new().unwrap();
         ex.block_on(async {
-            let t: Rc<Tracker> = Rc::default();
+            let t: Arc<Tracker> = Arc::default();
             let _g = t.enter();
             t.below(2).await; // 1 < 2
         })
