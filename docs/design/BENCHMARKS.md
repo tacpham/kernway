@@ -599,6 +599,23 @@ residency check that is right everywhere is `mincore`. What was built on that:
   container, same build: **16.1 GB/s vs 8.7** without splice (256 KiB pipes:
   12.6; 64 KiB: 8.3 — the pipe size is the lever).
 
+**All five workloads after these changes** — Docker overlay, 5 interleaved
+rounds, 64 connections, host load average ≈4 (median of the five):
+
+| Workload | Kernway | axum | actix-web |
+|---|---|---|---|
+| `download` (32 MiB) | **55.7 GB/s**, p99 88 ms | 9.25, p99 297 | 7.78, p99 340 |
+| `upload` (8 MiB → disk) | **16.3 GB/s**, p99 54 ms | 7.67, p99 165 | 7.06, p99 182 |
+| `multipart` (8 MiB → disk) | **7.58 GB/s**, p99 162 ms | 6.83, p99 190 | 6.68, p99 120 |
+| `json` | **583k req/s** | 321k | 532k |
+| `plaintext` | 548k req/s | 342k | **630k** |
+
+Plaintext came out behind actix in this run. An A/B right after (same
+container, 4 rounds: Kernway with placement, without, actix) could not separate
+them: actix alone ranged 289k–661k between rounds, Kernway 308k–636k, medians
+within 10% of each other in either order. Small-request results on this host
+are inside the noise; the file workloads are not (2–6× apart).
+
 **Measurement noise, said plainly.** Upload and multipart write and delete
 8 MiB files on a virtual disk mounted with `discard`: every delete is a TRIM to
 the host, and runs drift over minutes for every server alike (Kernway *without*
