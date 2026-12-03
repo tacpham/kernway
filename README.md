@@ -3,12 +3,14 @@
 **A Spring Boot-inspired Rust web framework — its own async runtime, thread-per-core, standards-compliant.**
 
 > **Status: 0.1, pre-release — M1–M4 complete.**
-> Built and tested: DI container, routing, HTTP/1.1, sharded async transport,
-> static file serving (ETag, Range, precompressed `.br`/`.gz`), htmx support,
-> and the `kernleaf` template engine (Thymeleaf dialect) with CSRF and
-> security headers — including CSRF verify (POST without token → 403).
+> Built and tested: DI container, routing, async handlers and middleware,
+> HTTP/1.1 on a sharded async transport with per-client limits (head, body
+> rate, handler and write timeouts, connection and upload caps), static file
+> serving (ETag, Range, precompressed `.br`/`.gz`), an in-process `TestClient`,
+> htmx support, and the `kernleaf` template engine (Thymeleaf dialect) with
+> CSRF and security headers — including CSRF verify (POST without token → 403).
 > Benchmarked ([docs/design/BENCHMARKS.md](docs/design/BENCHMARKS.md)).
-> **Not yet built**: async handlers, hot reload, production CLI.
+> **Not yet built**: HTTP/2, TLS termination, hot reload, production CLI.
 > See [milestones](docs/design/MILESTONES.md) for what is next.
 
 [![Rust](https://img.shields.io/badge/rust-1.78%2B-orange.svg)](https://www.rust-lang.org)

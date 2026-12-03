@@ -30,13 +30,8 @@ use kernway_server::{
 use kernway_sse::{SseEvent, SseStream};
 use kernway_web::{Json, Path, ProblemDetail};
 use serde::{Deserialize, Serialize};
-use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
-
-fn block_on<F: Future>(future: F) -> F::Output {
-    rt_core::Executor::new().unwrap().block_on(future).unwrap()
-}
 
 fn now_str() -> String {
     let t = SystemTime::now()
@@ -88,29 +83,29 @@ impl TodoRepository {
         }
     }
 
-    pub fn find_all(&self) -> Vec<Todo> {
-        block_on(self.inner.find_all()).unwrap_or_default()
+    pub async fn find_all(&self) -> Vec<Todo> {
+        self.inner.find_all().await.unwrap_or_default()
     }
 
-    pub fn find_by_id(&self, id: u64) -> Option<Todo> {
-        block_on(self.inner.find_by_id(&id)).unwrap_or(None)
+    pub async fn find_by_id(&self, id: u64) -> Option<Todo> {
+        self.inner.find_by_id(&id).await.unwrap_or(None)
     }
 
-    pub fn save(&self, todo: Todo) -> Todo {
-        block_on(self.inner.save(todo)).unwrap()
+    pub async fn save(&self, todo: Todo) -> Todo {
+        self.inner.save(todo).await.unwrap()
     }
 
-    pub fn delete_by_id(&self, id: u64) -> bool {
-        if block_on(self.inner.exists_by_id(&id)).unwrap_or(false) {
-            block_on(self.inner.delete_by_id(&id)).unwrap();
+    pub async fn delete_by_id(&self, id: u64) -> bool {
+        if self.inner.exists_by_id(&id).await.unwrap_or(false) {
+            self.inner.delete_by_id(&id).await.unwrap();
             true
         } else {
             false
         }
     }
 
-    pub fn count(&self) -> u64 {
-        block_on(self.inner.count()).unwrap_or(0)
+    pub async fn count(&self) -> u64 {
+        self.inner.count().await.unwrap_or(0)
     }
 }
 
@@ -156,25 +151,25 @@ impl TodoService {
         }
     }
 
-    pub fn list(&self, done_filter: Option<bool>) -> Vec<Todo> {
-        let all = self.repo.find_all();
+    pub async fn list(&self, done_filter: Option<bool>) -> Vec<Todo> {
+        let all = self.repo.find_all().await;
         match done_filter {
             Some(filter) => all.into_iter().filter(|todo| todo.done == filter).collect(),
             None => all,
         }
     }
 
-    pub fn get(&self, id: u64) -> Option<Todo> {
+    pub async fn get(&self, id: u64) -> Option<Todo> {
         if let Ok(Some(cached)) = self.cache.get(&id) {
             return Some(cached);
         }
 
-        let todo = self.repo.find_by_id(id)?;
+        let todo = self.repo.find_by_id(id).await?;
         let _ = self.cache.put(id, todo.clone(), Ttl::minutes(1));
         Some(todo)
     }
 
-    pub fn create(&self, req: CreateTodo) -> Todo {
+    pub async fn create(&self, req: CreateTodo) -> Todo {
         let todo = self.repo.save(Todo {
             id: 0,
             title: req.title,
@@ -182,13 +177,13 @@ impl TodoService {
             priority: req.priority.unwrap_or(2),
             done: false,
             created_at: now_str(),
-        });
+        }).await;
         self.bus.publish(format!("todo.created:{}", todo.id));
         todo
     }
 
-    pub fn update(&self, id: u64, req: UpdateTodo) -> Option<Todo> {
-        let mut todo = self.repo.find_by_id(id)?;
+    pub async fn update(&self, id: u64, req: UpdateTodo) -> Option<Todo> {
+        let mut todo = self.repo.find_by_id(id).await?;
         if let Some(title) = req.title {
             todo.title = title;
         }
@@ -198,23 +193,23 @@ impl TodoService {
         if let Some(priority) = req.priority {
             todo.priority = priority;
         }
-        let saved = self.repo.save(todo);
+        let saved = self.repo.save(todo).await;
         let _ = self.cache.evict(&id);
         self.bus.publish(format!("todo.updated:{}", id));
         Some(saved)
     }
 
-    pub fn complete(&self, id: u64) -> Option<Todo> {
-        let mut todo = self.repo.find_by_id(id)?;
+    pub async fn complete(&self, id: u64) -> Option<Todo> {
+        let mut todo = self.repo.find_by_id(id).await?;
         todo.done = true;
-        let saved = self.repo.save(todo);
+        let saved = self.repo.save(todo).await;
         let _ = self.cache.evict(&id);
         self.bus.publish(format!("todo.completed:{}", id));
         Some(saved)
     }
 
-    pub fn delete(&self, id: u64) -> bool {
-        let deleted = self.repo.delete_by_id(id);
+    pub async fn delete(&self, id: u64) -> bool {
+        let deleted = self.repo.delete_by_id(id).await;
         if deleted {
             let _ = self.cache.evict(&id);
             self.bus.publish(format!("todo.deleted:{}", id));
@@ -222,8 +217,8 @@ impl TodoService {
         deleted
     }
 
-    pub fn count(&self) -> u64 {
-        self.repo.count()
+    pub async fn count(&self) -> u64 {
+        self.repo.count().await
     }
 }
 
@@ -246,25 +241,31 @@ fn main() {
     ctx.register_instance::<TodoService>(Arc::new(service))
         .unwrap();
 
-    {
-        let svc = ctx.get::<TodoService>().unwrap();
-        svc.create(CreateTodo {
-            title: "Read Kernway docs".into(),
-            description: Some("Learn the framework".into()),
-            priority: Some(3),
-        });
-        svc.create(CreateTodo {
-            title: "Build a REST API".into(),
-            description: Some("Use kernway-web".into()),
-            priority: Some(2),
-        });
-        svc.create(CreateTodo {
-            title: "Write unit tests".into(),
-            description: Some("Use #[cfg(test)]".into()),
-            priority: Some(2),
-        });
-        bus.drain();
-    }
+    // Seed a few todos before the server starts. This runs on the main thread,
+    // outside any shard, so it drives the async service with its own executor;
+    // inside a handler, the same calls are simply awaited.
+    rt_core::Executor::new()
+        .unwrap()
+        .block_on(async {
+                let svc = ctx.get::<TodoService>().unwrap();
+                svc.create(CreateTodo {
+                    title: "Read Kernway docs".into(),
+                    description: Some("Learn the framework".into()),
+                    priority: Some(3),
+                }).await;
+                svc.create(CreateTodo {
+                    title: "Build a REST API".into(),
+                    description: Some("Use kernway-web".into()),
+                    priority: Some(2),
+                }).await;
+                svc.create(CreateTodo {
+                    title: "Write unit tests".into(),
+                    description: Some("Use #[cfg(test)]".into()),
+                    priority: Some(2),
+                }).await;
+                bus.drain();
+        })
+        .unwrap();
 
     println!("✅ {} beans registered", ctx.bean_count());
 
@@ -370,7 +371,7 @@ fn main() {
                     "status": "UP",
                     "version": "1.0.0",
                     "uptime_s": uptime,
-                    "todos": svc.count(),
+                    "todos": svc.count().await,
                 }))
                 .into_response()
             }
@@ -394,7 +395,7 @@ fn main() {
                     "false" => Some(false),
                     _ => None,
                 });
-                Json(svc.list(done_filter)).into_response()
+                Json(svc.list(done_filter).await).into_response()
             }
         })
         .get("/todos/{id}", |req: Request, ctx: &RequestScope| {
@@ -404,7 +405,7 @@ fn main() {
                     Ok(path) => *path,
                     Err(err) => return ProblemDetail::bad_request(err),
                 };
-                match svc.get(id) {
+                match svc.get(id).await {
                     Some(todo) => Json(todo).into_response(),
                     None => ProblemDetail::not_found(format!("todo {} not found", id)),
                 }
@@ -419,7 +420,7 @@ fn main() {
                         return ProblemDetail::bad_request(format!("invalid body: {}", err))
                     }
                 };
-                let todo = svc.create(body);
+                let todo = svc.create(body).await;
                 let mut resp = Json(todo).into_response();
                 resp.status = StatusCode::CREATED;
                 resp
@@ -438,7 +439,7 @@ fn main() {
                         return ProblemDetail::bad_request(format!("invalid body: {}", err))
                     }
                 };
-                match svc.update(id, body) {
+                match svc.update(id, body).await {
                     Some(todo) => Json(todo).into_response(),
                     None => ProblemDetail::not_found(format!("todo {} not found", id)),
                 }
@@ -453,7 +454,7 @@ fn main() {
                         Ok(path) => *path,
                         Err(err) => return ProblemDetail::bad_request(err),
                     };
-                    match svc.complete(id) {
+                    match svc.complete(id).await {
                         Some(todo) => Json(todo).into_response(),
                         None => ProblemDetail::not_found(format!("todo {} not found", id)),
                     }
@@ -467,7 +468,7 @@ fn main() {
                     Ok(path) => *path,
                     Err(err) => return ProblemDetail::bad_request(err),
                 };
-                if svc.delete(id) {
+                if svc.delete(id).await {
                     StatusCode::NO_CONTENT.into_response()
                 } else {
                     ProblemDetail::not_found(format!("todo {} not found", id))
