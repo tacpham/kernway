@@ -21,6 +21,12 @@ kernway-cache-core = { path = "../kernway-cache-core" }
 # that keep DNS and certificate reads off the reactor.
 kernway-tls  = { workspace = true }
 kernway-wire = { workspace = true }
+# `RedisJobLock` (feature `job-lock`): the scheduler's lock trait.
+kernway-scheduler = { workspace = true, optional = true }
+
+[features]
+# `RedisJobLock`: scheduled jobs run on one instance across a shared Redis.
+job-lock = ["kernway-scheduler"]
 
 [lints]
 workspace = true

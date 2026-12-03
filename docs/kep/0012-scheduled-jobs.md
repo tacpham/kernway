@@ -85,7 +85,13 @@ KernwayApp::builder()
 - **JobLock** — `try_acquire(job, lease_until) -> bool`, `release(job)`. The lease
   outlives a crashed instance only until `lease_until`, so a dead holder blocks at most
   one period. A job's lease defaults to its period (or 10 minutes for cron) and can be
-  set per job.
+  set per job. Shipped implementations:
+  - `MemoryJobLock` (this crate) — tests and single-instance apps;
+  - `kernway_orm_sql::SqlJobLock` (feature `job-lock`) — any SQL backend: an `UPDATE`
+    of an expired row, else an `INSERT` the primary key lets one instance win; times
+    as Unix milliseconds; rows older than a day are deleted by the next taker;
+  - `kernway_redis::RedisJobLock` (feature `job-lock`) — `SET key holder PX ms NX`;
+    the key expires with the lease.
 
 ## Drawbacks
 
@@ -121,9 +127,6 @@ handling), ShedLock (lease-based job lock), RFC 8536 (TZif), POSIX `TZ` (footer 
 Quartz (misfire policies — not adopted: no catch-up).
 
 ## Unresolved questions
-
-- SQL (`INSERT` of the occurrence key under a unique constraint) and Redis (`SET NX PX`)
-  `JobLock`s — specified by the trait, not built in the first slice.
 
 - `L`, `W`, `#` cron extensions (last day of month, nearest weekday, nth weekday).
 - Whether to ship an embedded fallback tz database for Windows.

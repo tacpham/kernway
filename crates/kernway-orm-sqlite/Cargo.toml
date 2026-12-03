@@ -20,8 +20,9 @@ cc = "1"
 
 [dev-dependencies]
 kernway-orm-macro = { workspace = true }
-kernway-orm-sql   = { workspace = true, features = ["conformance", "sqllogictest"] }
+kernway-orm-sql   = { workspace = true, features = ["conformance", "sqllogictest", "job-lock"] }
 rt-core           = { workspace = true }
+kernway-scheduler = { workspace = true }
 
 [lints]
 workspace = true

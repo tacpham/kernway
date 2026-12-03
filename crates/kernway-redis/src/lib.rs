@@ -31,6 +31,8 @@ pub mod cmd;
 pub mod commands;
 pub mod conn;
 pub mod error;
+#[cfg(feature = "job-lock")]
+pub mod job_lock;
 pub mod options;
 pub mod pubsub;
 pub mod resp;
@@ -49,6 +51,8 @@ pub use commands::{ScanPage, Script, SetCondition, SetOptions};
 pub use conn::{Connection, PubSubMessage};
 pub use options::{Endpoint, Options, Protocol, SentinelOptions, TlsOptions};
 pub use error::RedisError;
+#[cfg(feature = "job-lock")]
+pub use job_lock::RedisJobLock;
 pub use pubsub::{RedisConfig, RedisPubSub};
 pub use resp::Value;
 pub use stream::{StreamEntries, StreamEntry};

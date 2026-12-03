@@ -1049,6 +1049,7 @@ dependencies = [
  "kernway-orm-core",
  "kernway-orm-macro",
  "kernway-orm-sql",
+ "kernway-scheduler",
  "kernway-tls",
  "kernway-wire",
  "md-5",
@@ -1106,6 +1107,7 @@ dependencies = [
  "kernway-orm-oracle",
  "kernway-orm-postgres",
  "kernway-orm-sqlite",
+ "kernway-scheduler",
  "kernway-wire",
  "md-5",
  "rt-core",
@@ -1121,6 +1123,7 @@ dependencies = [
  "kernway-orm-core",
  "kernway-orm-macro",
  "kernway-orm-sql",
+ "kernway-scheduler",
  "kernway-wire",
  "rt-core",
  "serde",
@@ -1159,6 +1162,7 @@ name = "kernway-redis"
 version = "0.1.0"
 dependencies = [
  "kernway-cache-core",
+ "kernway-scheduler",
  "kernway-tls",
  "kernway-wire",
  "rt-core",

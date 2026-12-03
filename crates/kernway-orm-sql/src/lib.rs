@@ -37,6 +37,10 @@ mod transaction;
 mod value_de;
 
 pub use db::SqlDb;
+#[cfg(feature = "job-lock")]
+pub mod job_lock;
+#[cfg(feature = "job-lock")]
+pub use job_lock::SqlJobLock;
 pub use db::DbCursor;
 pub use raw::{CallArg, CallResult, ColumnInfo, OutKind, Outcome, Rows, ServerCursor, Value};
 
