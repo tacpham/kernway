@@ -82,10 +82,23 @@ these — the publisher usually wants to know the reactions happened.
 Spring `ApplicationEventPublisher`, `@EventListener`, `@TransactionalEventListener`;
 Guava `EventBus`; the transactional-outbox pattern (for durable events).
 
+## Durable events: the outbox
+
+`kernway_orm_sql::Outbox` (feature `outbox`) answers "a crash loses detached
+listeners". `outbox.record(&tx, &event)` writes the event (serde JSON, under a stable
+topic name registered with `.event::<E>("topic")`) in the caller's transaction, so it
+exists if and only if the transaction committed. `outbox.relay(&bus)`, run as a
+scheduled job, publishes due rows oldest first to the same `EventBus` listeners an
+in-process `publish` reaches. Each row is claimed by a conditional `UPDATE` before it is
+published, so instances relaying at once deliver it once per attempt; delivery is at
+least once (a crash after the listener but before the row is marked repeats it), so
+durable listeners are idempotent. Failures retry after 1 s, 2 s, 4 s … (capped at an
+hour) and park after `max_attempts` with `last_error` kept. `AppBuilder::event_bus(bus)`
+lets the app and the relay job share one bus built outside the builder.
+
 ## Unresolved questions
 
-- An outbox integration (events persisted in the transaction, delivered by a job) on top
-  of `kernway-scheduler` and the SQL layer.
+- A dead-letter API (list / replay parked rows) beyond querying the table.
 
 ## Future possibilities
 

@@ -126,6 +126,8 @@ pub struct AppBuilder {
     scheduler: kernway_scheduler::Scheduler,
     /// Application event listeners (KEP-0013); the bus becomes a bean at `build`.
     events: Option<kernway_events::EventBusBuilder>,
+    /// A bus supplied whole ([`event_bus`](Self::event_bus)).
+    bus: Option<kernway_events::EventBus>,
 }
 
 /// A deferred typed-config bean registration, run once the config is resolved.
@@ -169,6 +171,7 @@ impl AppBuilder {
             shard_init: None,
             scheduler: kernway_scheduler::Scheduler::new(),
             events: Some(kernway_events::EventBus::builder()),
+            bus: None,
         }
     }
 
@@ -248,7 +251,22 @@ impl AppBuilder {
         F: Fn(std::rc::Rc<E>) -> Fut + Send + Sync + 'static,
         Fut: std::future::Future<Output = Result<(), String>> + 'static,
     {
+        assert!(self.bus.is_none(), "on(..) after event_bus(..): add the listener to that bus's builder");
         self.events = self.events.take().map(|b| b.on(name, listener));
+        self
+    }
+
+    /// Use a bus built elsewhere instead of the one [`on`](Self::on) collects — when
+    /// something outside the app needs it too, such as an outbox relay job
+    /// (`kernway_orm_sql::Outbox`). Listeners added with `on` after this call are
+    /// an error; add them to the bus's own builder.
+    ///
+    /// # Panics
+    /// If [`on`](Self::on) was called before.
+    pub fn event_bus(mut self, bus: kernway_events::EventBus) -> Self {
+        let collected = self.events.take().map(kernway_events::EventBusBuilder::build);
+        assert!(collected.is_none_or(|b| b.is_empty()), "event_bus(..) replaces the listeners added with on(..): add them to the bus instead");
+        self.bus = Some(bus);
         self
     }
 
@@ -574,8 +592,9 @@ impl AppBuilder {
         }
         let _ = self.context.register_instance::<Config>(Arc::new(config));
         // The application event bus (empty if no listener was added), as a bean.
-        if let Some(events) = self.events.take() {
-            let _ = self.context.register_instance::<kernway_events::EventBus>(Arc::new(events.build()));
+        let bus = self.bus.take().or_else(|| self.events.take().map(kernway_events::EventBusBuilder::build));
+        if let Some(bus) = bus {
+            let _ = self.context.register_instance::<kernway_events::EventBus>(Arc::new(bus));
         }
         for apply in std::mem::take(&mut self.overrides) {
             apply(&mut self.context);

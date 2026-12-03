@@ -1046,6 +1046,7 @@ version = "0.1.0"
 dependencies = [
  "flate2",
  "kernway-codec",
+ "kernway-events",
  "kernway-orm-core",
  "kernway-orm-macro",
  "kernway-orm-sql",
@@ -1100,6 +1101,8 @@ dependencies = [
 name = "kernway-orm-sql"
 version = "0.1.0"
 dependencies = [
+ "kernway-events",
+ "kernway-log",
  "kernway-orm-core",
  "kernway-orm-macro",
  "kernway-orm-mssql",
@@ -1120,6 +1123,7 @@ name = "kernway-orm-sqlite"
 version = "0.1.0"
 dependencies = [
  "cc",
+ "kernway-events",
  "kernway-orm-core",
  "kernway-orm-macro",
  "kernway-orm-sql",

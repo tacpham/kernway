@@ -18,6 +18,9 @@ rt-core           = { workspace = true, optional = true }
 md5               = { package = "md-5", version = "0.11", optional = true }
 # `SqlJobLock` (feature `job-lock`): the scheduler's lock trait.
 kernway-scheduler = { workspace = true, optional = true }
+# `Outbox` (feature `outbox`): durable events delivered to the event bus.
+kernway-events    = { workspace = true, optional = true }
+kernway-log       = { workspace = true, optional = true }
 
 [features]
 # The shared test suite every SQL backend must pass against a live database.
@@ -26,6 +29,8 @@ conformance = ["kernway-orm-macro", "rt-core"]
 sqllogictest = ["md5", "rt-core"]
 # `SqlJobLock`: scheduled jobs run on one instance across a shared database.
 job-lock = ["kernway-scheduler", "rt-core"]
+# `Outbox`: events written in the transaction, delivered to listeners by a job.
+outbox = ["kernway-events", "kernway-log", "rt-core"]
 
 [dev-dependencies]
 kernway-orm-macro = { workspace = true }

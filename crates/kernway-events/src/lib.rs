@@ -125,6 +125,12 @@ impl EventBus {
         self.listeners.get(&TypeId::of::<E>()).map_or(0, Vec::len)
     }
 
+    /// Whether no listener is registered at all.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.listeners.is_empty()
+    }
+
     /// Run every listener of `E` on this task, in order, and return when all are done.
     /// Every listener runs even if an earlier one fails; the failures come back together.
     pub async fn publish<E: 'static>(&self, event: E) -> Result<(), EventError> {

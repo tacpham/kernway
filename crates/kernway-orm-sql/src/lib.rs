@@ -41,6 +41,10 @@ pub use db::SqlDb;
 pub mod job_lock;
 #[cfg(feature = "job-lock")]
 pub use job_lock::SqlJobLock;
+#[cfg(feature = "outbox")]
+pub mod outbox;
+#[cfg(feature = "outbox")]
+pub use outbox::{Outbox, RelayReport};
 pub use db::DbCursor;
 pub use raw::{CallArg, CallResult, ColumnInfo, OutKind, Outcome, Rows, ServerCursor, Value};
 
