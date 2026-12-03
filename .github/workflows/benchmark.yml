@@ -1,0 +1,112 @@
+# Benchmarks: Kernway's own micro-benchmarks, and Kernway against axum and
+# actix-web on the five framework-comparison workloads.
+#
+# - On every push to main, so each change leaves a measured record.
+# - On a pull request labelled `benchmark` (benchmarks take a while; ask for them).
+# - By hand (Actions → benchmark → Run workflow), with rounds and seconds to choose.
+#
+# Results land in the run's summary page and as artifacts. Shared runners are
+# noisy, so the comparison gates only what is far outside that noise (Kernway
+# leading on file download and upload); everything else is reported.
+name: benchmark
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    types: [labeled, synchronize, opened, reopened]
+  workflow_dispatch:
+    inputs:
+      rounds:
+        description: Interleaved rounds per server
+        default: "3"
+      secs:
+        description: Seconds per workload per round
+        default: "5"
+
+env:
+  CARGO_TERM_COLOR: always
+
+concurrency:
+  group: benchmark-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  micro:
+    name: micro-benchmarks (criterion)
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'benchmark')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      # Criterion compares each run with the one stored in target/criterion:
+      # restoring main's last results makes every bench print its change since.
+      - name: Restore main's last results
+        uses: actions/cache/restore@v4
+        with:
+          path: target/criterion
+          key: criterion-main-${{ github.sha }}
+          restore-keys: criterion-main-
+      - name: Run every bench
+        env:
+          # The two socket benches (own harness) move this much per run.
+          KERNWAY_BENCH_MB: "32"
+          KERNWAY_BENCH_REPS: "2"
+        run: |
+          cargo bench --workspace --all-features -- --warm-up-time 1 --measurement-time 3 --noplot 2>&1 | tee micro.log
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "### Micro-benchmarks"
+            echo
+            echo "Changes are against main's last run on this runner type; criterion flags a change only past its noise threshold."
+            echo
+            echo '```'
+            grep -E '^[A-Za-z0-9_/ :.()-]+ +time:|change:|Performance has|No change|Change within' micro.log | head -400 || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: micro-benchmarks
+          path: |
+            micro.log
+            target/criterion
+          retention-days: 30
+      - name: Keep these results as main's baseline
+        if: github.ref == 'refs/heads/main'
+        uses: actions/cache/save@v4
+        with:
+          path: target/criterion
+          key: criterion-main-${{ github.sha }}
+
+  framework-comparison:
+    name: vs axum and actix-web
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'benchmark')
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: benchmarks/framework-comparison
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: benchmarks/framework-comparison
+      - name: Build the three servers and the load driver (release)
+        run: cargo build --release
+      - name: Interleaved comparison
+        env:
+          ROUNDS: ${{ inputs.rounds || '3' }}
+          SECS: ${{ inputs.secs || '5' }}
+        run: ./ci.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: framework-comparison
+          path: |
+            benchmarks/framework-comparison/bench.log
+            benchmarks/framework-comparison/summary.md
+          retention-days: 90

@@ -504,6 +504,14 @@ docker run --privileged rust:1-bookworm, then:
   ROUNDS=3 MODES="upload multipart download json plaintext" CONC=64 SECS=6 ./interleave.sh
 ```
 
+**In CI** (`.github/workflows/benchmark.yml`) the same comparison runs on every
+push to `main`, on a pull request labelled `benchmark`, and by hand. `ci.sh` wraps
+`interleave.sh`: it writes the median table to the run's summary page and fails
+the job if Kernway stops leading on `download` or `upload` — the workloads whose
+margin (2–6×) is far outside shared-runner noise. The rest is reported, not
+gated. The same workflow runs every criterion micro-benchmark against main's
+previous results, so each run shows what changed since.
+
 **Environment**: Docker Linux on an Apple Silicon Mac, 12 vCPUs, loopback, temp
 files on the container's overlay filesystem. The server runs on cores 0–5 and the
 load driver on 6–11 (`taskset`). 64 keep-alive connections, 1 s warm-up, 6 s per

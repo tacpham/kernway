@@ -5,7 +5,7 @@
 
 use kernway_core::request::Request;
 use kernway_core::response::Response;
-use kernway_server::{AppBuilder, Cors, CsrfProtection, HttpSecurity, KeepAliveConfig, KernwayApp, RateLimit, RequestScope, SecurityHeaders, ServerLimits, StatusCode};
+use kernway_server::{AppBuilder, Cors, CsrfProtection, KeepAliveConfig, KernwayApp, RateLimit, RequestScope, SecurityHeaders, ServerLimits, StatusCode};
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -481,7 +481,7 @@ fn forged_cross_site_writes_are_refused() {
 #[cfg(feature = "jwt")]
 #[test]
 fn only_valid_tokens_with_the_right_role_get_in() {
-    use kernway_server::{Claims, Jwt, JwtAuth};
+    use kernway_server::{Claims, HttpSecurity, Jwt, JwtAuth};
     let secret = b"a long random server secret 0123456789".to_vec();
     let s2 = secret.clone();
     let (port, _) = start(move |b| {

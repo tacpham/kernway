@@ -1041,6 +1041,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "kernway-codec"
+version = "0.1.0"
+dependencies = [
+ "ring",
+]
+
+[[package]]
 name = "kernway-config"
 version = "0.1.0"
 
@@ -1049,6 +1056,7 @@ name = "kernway-core"
 version = "0.1.0"
 dependencies = [
  "futures-core",
+ "kernway-codec",
  "thiserror",
 ]
 
@@ -1069,6 +1077,7 @@ name = "kernway-security"
 version = "0.1.0"
 dependencies = [
  "getrandom 0.2.17",
+ "kernway-codec",
  "kernway-core",
  "kernway-log",
 ]
@@ -1097,6 +1106,9 @@ dependencies = [
 [[package]]
 name = "kernway-static"
 version = "0.1.0"
+dependencies = [
+ "kernway-codec",
+]
 
 [[package]]
 name = "kernway-validation"
@@ -1433,6 +1445,20 @@ name = "regex-syntax"
 version = "0.8.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
+
+[[package]]
+name = "ring"
+version = "0.17.14"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a4689e6c2294d81e88dc6261c768b63bc4fcdb852be6d1352498b114f61383b7"
+dependencies = [
+ "cc",
+ "cfg-if",
+ "getrandom 0.2.17",
+ "libc",
+ "untrusted",
+ "windows-sys 0.52.0",
+]
 
 [[package]]
 name = "rt-core"
@@ -1924,6 +1950,12 @@ name = "unicode-xid"
 version = "0.2.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ebc1c04c71510c7f702b52b7c350734c9ff1295c464a03335b00bb84fc54f853"
+
+[[package]]
+name = "untrusted"
+version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
 
 [[package]]
 name = "url"

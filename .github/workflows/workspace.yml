@@ -35,6 +35,21 @@ jobs:
       - name: Every crate's tests
         run: cargo test --workspace --all-features
 
+  # The matrix lints with --all-features; a crate built with only its default
+  # features (what most dependents get) can still trip on an import or helper
+  # that is only used behind a feature. Lint that shape too.
+  default-features:
+    name: clippy (default features)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Clippy, default features (warnings are errors)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
   services:
     name: service-backed tests (Redis, Meilisearch, network)
     runs-on: ubuntu-latest

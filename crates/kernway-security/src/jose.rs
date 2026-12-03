@@ -213,6 +213,7 @@ impl Jwk {
     }
 
     /// The secret of an `oct` key.
+    #[cfg(feature = "jwe")]
     pub(crate) fn oct_secret(&self) -> Option<&[u8]> {
         match &self.key {
             Key::Oct(k) => Some(k),
