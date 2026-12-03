@@ -505,11 +505,15 @@ docker run --privileged rust:1-bookworm, then:
 ```
 
 **In CI** (`.github/workflows/benchmark.yml`) the same comparison runs on every
-push to `main`, on a pull request labelled `benchmark`, and by hand. `ci.sh` wraps
-`interleave.sh`: it writes the median table to the run's summary page and fails
-the job if Kernway stops leading on `download` or `upload` — the workloads whose
-margin (2–6×) is far outside shared-runner noise. The rest is reported, not
-gated. The same workflow runs every criterion micro-benchmark against main's
+push to `main`, on a pull request labelled `benchmark`, and by hand — over HTTP
+and over HTTPS — and it is a test. `floors.txt` holds, for every workload and
+each other framework, the least ratio Kernway must keep: the lead measured on
+the runner less a 10 % noise margin (rounds there differ by 2–5 %). Ratios, not
+request counts, so a faster or slower runner cancels out. `ci.sh` fails the job
+on any ratio below its floor, naming it; when a run measures well above a
+floor it lists the raise, and `RATCHET=1 ./ci.sh` writes it. Floors only go
+up: a change that makes Kernway lose ground anywhere — while working on
+something else — fails the day it lands. The same workflow runs every criterion micro-benchmark against main's
 previous results, so each run shows what changed since.
 
 A `--privileged` container is root with every capability, and that hides what

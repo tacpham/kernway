@@ -1,0 +1,34 @@
+# Ratio floors: Kernway's throughput divided by each other framework's, per
+# workload, on the CI runner (ubuntu-latest, 4 vCPU: server on 2, driver on 2).
+# ci.sh fails when a measured ratio falls below its floor — a change that
+# costs Kernway its lead anywhere is caught the day it lands.
+#
+# A floor is the measured ratio less a 10 % noise margin (round-to-round spread
+# on the runner is 2-5 %). Floors only go up: when a run measures well above a
+# floor, ci.sh says so, and `RATCHET=1 ./ci.sh` writes the raised floors here.
+# Never lower one to make CI pass — find what got slower.
+#
+# Throughput is MB/s for download / upload / multipart, requests/s otherwise.
+#
+# mode       tls  vs     floor  measured  where
+download     0    axum   2.56   2.84      CI 042ffbb
+download     0    actix  3.10   3.44      CI 042ffbb
+upload       0    axum   1.33   1.48      CI 042ffbb
+upload       0    actix  1.68   1.87      CI 042ffbb
+multipart    0    axum   0.95   1.05      CI 042ffbb
+multipart    0    actix  1.17   1.30      CI 042ffbb
+json         0    axum   1.22   1.35      CI 042ffbb
+json         0    actix  0.98   1.09      CI 042ffbb
+plaintext    0    axum   1.00   1.11      CI 042ffbb
+plaintext    0    actix  0.89   0.99      CI 042ffbb
+# HTTPS (TLS=1). Provisional: from a 12-vCPU container (local), lowered a
+# further 10 % until the runner has measured them; the first CI run's
+# RATCHET suggestions replace these.
+download     1    axum   1.29   1.59      local cb0e7de
+download     1    actix  0.96   1.19      local cb0e7de
+upload       1    axum   0.94   1.16      local cb0e7de
+upload       1    actix  0.83   1.03      local cb0e7de
+plaintext    1    axum   1.21   1.49      local cb0e7de
+plaintext    1    actix  0.77   0.95      local cb0e7de
+json         1    axum   1.19   1.47      local cb0e7de
+json         1    actix  0.77   0.96      local cb0e7de

@@ -2,3 +2,5 @@
 /bench.log
 /summary.md
 /soak.log
+/bench-*.log
+/bench*.md

@@ -6,9 +6,10 @@
 # - By hand (Actions → benchmark → Run workflow), with rounds and seconds to choose.
 # - Nightly, a 30-minute soak (resources sampled under mixed, hostile traffic).
 #
-# Results land in the run's summary page and as artifacts. Shared runners are
-# noisy, so the comparison gates only what is far outside that noise (Kernway
-# leading on file download and upload); everything else is reported.
+# Results land in the run's summary page and as artifacts. The comparison is
+# a test: benchmarks/framework-comparison/floors.txt holds, per workload, the
+# least Kernway / axum and Kernway / actix ratio allowed (measured lead less a
+# noise margin), over HTTP and HTTPS, and a run below any floor fails.
 name: benchmark
 
 on:
@@ -103,18 +104,29 @@ jobs:
           workspaces: benchmarks/framework-comparison
       - name: Build the three servers and the load driver (release)
         run: cargo build --release
-      - name: Interleaved comparison
+      # Each fails the job if Kernway's lead over axum or actix falls below
+      # its floor in floors.txt (ratios, so the runner's speed cancels out).
+      - name: Interleaved comparison (HTTP)
         env:
           ROUNDS: ${{ inputs.rounds || '3' }}
           SECS: ${{ inputs.secs || '5' }}
+          LOG: bench-http.log
+        run: ./ci.sh
+      - name: Interleaved comparison (HTTPS)
+        if: always()
+        env:
+          ROUNDS: ${{ inputs.rounds || '3' }}
+          SECS: ${{ inputs.secs || '5' }}
+          LOG: bench-https.log
+          TLS: "1"
         run: ./ci.sh
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: framework-comparison
           path: |
-            benchmarks/framework-comparison/bench.log
-            benchmarks/framework-comparison/summary.md
+            benchmarks/framework-comparison/bench-*.log
+            benchmarks/framework-comparison/bench-*.md
           retention-days: 90
 
   soak:
