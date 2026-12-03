@@ -53,6 +53,10 @@ impl Future for Readiness {
 pub struct AsyncTcpStream {
     inner: mio::net::TcpStream,
     token: Token,
+    /// Set on sockets a shard accepted: keeps them in the shard's connection
+    /// count until the last handle (including split halves) is dropped.
+    /// Declared after `inner` so the count drops only once the socket is closed.
+    guard: Option<crate::activity::ActivityGuard>,
 }
 
 impl AsyncTcpStream {
@@ -62,7 +66,17 @@ impl AsyncTcpStream {
     /// If called outside an executor — there is no reactor to register with.
     pub fn from_mio(mut inner: mio::net::TcpStream) -> io::Result<Self> {
         let token = rt_core::with_reactor(|r| r.register(&mut inner))?;
-        Ok(Self { inner, token })
+        Ok(Self {
+            inner,
+            token,
+            guard: None,
+        })
+    }
+
+    /// Count this socket as one of the shard's connections for as long as it
+    /// (or either half of it) is alive.
+    pub(crate) fn track_as_connection(&mut self) {
+        self.guard = Some(crate::activity::track_connection());
     }
 
     /// Adopt a std stream (it is switched to non-blocking mode).

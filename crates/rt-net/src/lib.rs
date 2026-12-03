@@ -29,6 +29,7 @@
 //! accept queue, no cross-thread task migration.
 #![deny(unsafe_op_in_unsafe_fn)]
 
+pub mod activity;
 pub mod listener;
 pub mod mesh;
 pub mod shard;
@@ -39,11 +40,12 @@ pub mod unix;
 #[cfg(windows)]
 pub mod pipe;
 
-pub use listener::AsyncTcpListener;
+pub use activity::{active_connections, track_background, ActivityGuard};
+pub use listener::{is_resource_exhaustion, AsyncTcpListener};
 pub use mesh::CoreMesh;
 pub use shard::{
     bootstrap_shards, run_shards, run_shards_with_init, run_shards_with_shutdown, shard_index,
-    shard_thread_count, ShardConfig, DEFAULT_DRAIN_TIMEOUT,
+    shard_thread_count, ShardConfig, DEFAULT_DRAIN_TIMEOUT, DEFAULT_MAX_CONNECTIONS,
 };
 pub use stream::AsyncTcpStream;
 #[cfg(unix)]
