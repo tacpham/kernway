@@ -122,6 +122,9 @@ pub use app::UploadConfig;
 pub use extract::Extract;
 pub use kernway_web::{json, Json, Path, ProblemDetail, Query, Validated};
 pub use multipart::{Multipart, Part};
+#[cfg(feature = "fuzzing")]
+#[doc(hidden)]
+pub use multipart::fuzz_splitter_against_parser;
 pub use upload::UploadFile;
 // Visitor tracking + ban middleware and its types.
 pub use kernway_security::{BanList, Bans, RequestMeta};

@@ -165,6 +165,21 @@ pub fn parse_head(buf: &[u8]) -> Result<ParsedHead, ParseError> {
 /// head has not fully arrived yet. The returned request carries an empty body; the
 /// last two values are the `Content-Length` and whether the body is chunked.
 fn parse_head_inner(buf: &[u8]) -> Result<Option<(Request, usize, usize, bool)>, ParseError> {
+    // RFC 9112 §2.2: empty lines before the request line are ignored — a
+    // client may leave a CRLF after a POST body. Only the head is bounded by
+    // MAX_HEAD_BYTES, so these count against it too.
+    let skip = buf.iter().take_while(|&&b| b == b'\r' || b == b'\n').count();
+    let skip = buf[..skip].iter().rposition(|&b| b == b'\n').map_or(0, |at| at + 1);
+    if skip > MAX_HEAD_BYTES {
+        return Err(ParseError::TooLarge);
+    }
+    let Some((request, head_end, content_length, chunked)) = parse_head_at(&buf[skip..])? else {
+        return Ok(None);
+    };
+    Ok(Some((request, skip + head_end, content_length, chunked)))
+}
+
+fn parse_head_at(buf: &[u8]) -> Result<Option<(Request, usize, usize, bool)>, ParseError> {
     let Some((head_end, line_count)) = find_head_end(buf) else {
         // No blank line yet. Bound the wait, or a client that never sends one
         // could grow this buffer without limit.
@@ -200,7 +215,14 @@ fn parse_head_inner(buf: &[u8]) -> Result<Option<(Request, usize, usize, bool)>,
         if name.eq_ignore_ascii_case("content-length") {
             lengths.extend(value.split(',').map(|v| v.trim_matches([' ', '\t'])));
         } else if name.eq_ignore_ascii_case("transfer-encoding") {
+            let before = codings.len();
             codings.extend(value.split(',').map(|v| v.trim_matches([' ', '\t'])).filter(|v| !v.is_empty()));
+            // A Transfer-Encoding that names no coding is no framing at all;
+            // ignoring it would leave a proxy that reads it differently free
+            // to frame this request another way.
+            if codings.len() == before {
+                return Err(ParseError::BadHeader("an empty Transfer-Encoding".into()));
+            }
         } else if name.eq_ignore_ascii_case("host") {
             hosts += 1;
         }
@@ -335,9 +357,10 @@ fn parse_request_line(line: &str) -> Result<RequestLine, ParseError> {
         return Err(ParseError::BadRequestLine(line.to_string()));
     }
     Ok((
-        // ASCII-only: RFC 9110 §9 defines methods as tokens, so the Unicode
-        // case tables `to_uppercase` consults can only cost time here.
-        method.to_ascii_uppercase(),
+        // Kept exactly as sent: methods are case-sensitive (RFC 9110 §9.1).
+        // Uppercasing `get` into `GET` would serve a request a proxy in front
+        // may have let through precisely because it was not `GET`.
+        method.to_string(),
         path.to_string(),
         parse_query_string(query_str),
         version,
@@ -373,7 +396,7 @@ pub fn parse_from_reader<R: BufRead>(mut reader: R) -> Result<Request, ParseErro
     if parts.len() < 2 {
         return Err(ParseError::BadRequestLine(request_line.to_string()));
     }
-    let method = parts[0].to_uppercase();
+    let method = parts[0].to_string();
     let full_path = parts[1];
     let version = match parts.get(2).map(|v| v.trim()) {
         Some("HTTP/1.0") | None => HttpVersion::Http10,
@@ -710,8 +733,26 @@ mod byte_parser_tests {
     }
 
     #[test]
-    fn method_is_normalised_to_uppercase() {
+    fn the_method_is_kept_as_sent_it_is_case_sensitive() {
         let (req, _) = complete("post /x HTTP/1.1\r\n\r\n");
-        assert_eq!(req.method, "POST");
+        assert_eq!(req.method, "post", "RFC 9110 §9.1: not normalised to POST");
+    }
+
+    #[test]
+    fn an_empty_transfer_encoding_is_refused_not_ignored() {
+        for raw in ["POST /x HTTP/1.1\r\nTransfer-Encoding: \r\nContent-Length: 3\r\n\r\nabc", "POST /x HTTP/1.1\r\nTransfer-Encoding: ,\r\n\r\n"] {
+            assert!(matches!(parse_bytes(raw.as_bytes()), Err(ParseError::BadHeader(_))), "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn empty_lines_before_the_request_line_are_skipped() {
+        // RFC 9112 §2.2: what a client may leave after a POST body.
+        for raw in ["\r\nGET /a HTTP/1.1\r\n\r\n", "\r\n\r\nGET /a HTTP/1.1\r\n\r\n", "\nGET /a HTTP/1.1\n\n"] {
+            let Ok(ParsedHead::Complete { request, head_end, .. }) = parse_head(raw.as_bytes()) else { panic!("{raw:?}") };
+            assert_eq!(request.path, "/a");
+            assert_eq!(head_end, raw.len());
+        }
+        assert!(matches!(parse_head(b"\r\n\r\n"), Ok(ParsedHead::Incomplete)), "only empty lines so far: wait");
     }
 }

@@ -1,0 +1,67 @@
+# Coverage-guided fuzzing (libFuzzer) of the decoders that read bytes from the
+# network: the request head parser, the chunked body decoder and the multipart
+# splitter. Each target checks properties, not just "no crash" — see fuzz/.
+#
+# Every push to main fuzzes each target briefly; the nightly schedule fuzzes
+# longer. The corpus is cached between runs so each one starts where the last
+# stopped. A finding fails the job and its input is uploaded as an artifact:
+# reproduce with `cargo +nightly fuzz run <target> <file>`.
+#
+# The same properties also run on stable in every test run, seeded
+# (crates/kernway-http/tests/properties.rs, multipart.rs unit tests).
+name: fuzz
+
+on:
+  push:
+    branches: [main]
+    paths: ["crates/kernway-http/**", "crates/kernway-server/src/multipart.rs", "crates/kernway-core/**", "fuzz/**", ".github/workflows/fuzz.yml"]
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+    inputs:
+      seconds:
+        description: Seconds per target
+        default: "300"
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  fuzz:
+    name: fuzz ${{ matrix.target }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [http_head, chunked, multipart]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fuzz
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz --locked
+      - name: Restore the corpus
+        uses: actions/cache/restore@v4
+        with:
+          path: fuzz/corpus/${{ matrix.target }}
+          key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
+          restore-keys: fuzz-corpus-${{ matrix.target }}-
+      - name: Fuzz
+        working-directory: fuzz
+        env:
+          SECONDS_PER_TARGET: ${{ inputs.seconds || (github.event_name == 'schedule' && '1800') || '120' }}
+        run: cargo +nightly fuzz run ${{ matrix.target }} -- -max_total_time=$SECONDS_PER_TARGET -max_len=4096
+      - name: Keep the corpus
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: fuzz/corpus/${{ matrix.target }}
+          key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
+      - name: Upload the finding
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-finding-${{ matrix.target }}
+          path: fuzz/artifacts/${{ matrix.target }}

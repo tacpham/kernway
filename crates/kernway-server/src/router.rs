@@ -116,10 +116,14 @@ struct ParamChild {
 
 impl Node {
     /// The handler for `method` at this node, first registered wins.
+    ///
+    /// Exact match: methods are case-sensitive (RFC 9110 §9.1). Routes are
+    /// registered uppercase, so `get` on the wire matches no `GET` route — a
+    /// proxy that filters `GET /admin` must not be bypassed by `get /admin`.
     fn handler_for(&self, method: &str) -> Option<&Handler> {
         self.handlers
             .iter()
-            .find(|(m, _)| m.eq_ignore_ascii_case(method))
+            .find(|(m, _)| m == method)
             .map(|(_, h)| h)
     }
 }
@@ -464,9 +468,10 @@ mod tests {
     }
 
     #[test]
-    fn method_matching_is_case_insensitive() {
-        let r = labelled(&[("GET", "/health", "h")]);
-        assert!(r.find("get", "/health").is_some());
+    fn registration_is_case_insensitive_but_matching_is_exact() {
+        let r = labelled(&[("get", "/health", "h")]);
+        assert!(r.find("GET", "/health").is_some(), "registered in any case, stored uppercase");
+        assert!(r.find("get", "/health").is_none(), "methods on the wire are case-sensitive (RFC 9110 §9.1)");
     }
 
     #[test]

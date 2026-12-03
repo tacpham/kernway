@@ -546,6 +546,62 @@ fn part_temp_path(dir: &std::path::Path) -> PathBuf {
     ))
 }
 
+/// Feed `body` to a [`Splitter`] in pieces of `size`, collecting what it reports.
+#[cfg(any(test, feature = "fuzzing"))]
+pub(crate) fn split_in_pieces(body: &[u8], boundary: &str, size: usize) -> Result<Vec<(PartMeta, Vec<u8>)>, MultipartError> {
+    let mut splitter = Splitter::new(boundary.as_bytes());
+    let mut input = Vec::new();
+    let mut parts: Vec<(PartMeta, Vec<u8>)> = Vec::new();
+    let mut chunks = body.chunks(size.max(1));
+    loop {
+        match splitter.step(&mut input)? {
+            Step::NeedMore => match chunks.next() {
+                Some(c) => input.extend_from_slice(c),
+                None => return Err(MultipartError::Malformed("truncated")),
+            },
+            Step::PartStart(meta) => parts.push((meta, Vec::new())),
+            Step::Data(n) => {
+                parts.last_mut().unwrap().1.extend_from_slice(&input[..n]);
+                input.drain(..n);
+            }
+            Step::PartEnd => {}
+            Step::Done => return Ok(parts),
+        }
+    }
+}
+
+
+/// What the fuzz target checks: the streaming splitter, fed `body` in pieces
+/// of `size`, and the whole-body parser agree — the same parts, or both
+/// refuse. Panics on a disagreement (that is the finding).
+#[cfg(feature = "fuzzing")]
+pub fn fuzz_splitter_against_parser(body: &[u8], boundary: &str, size: usize) {
+    // Parts spooled to disk (large file parts) are compared by name only.
+    let whole = parse_parts(body, boundary.as_bytes()).map(|parts| {
+        parts
+            .into_iter()
+            .map(|p| match p.body {
+                FormPartBody::Memory(b) => ((p.name, p.filename, p.content_type), Some(b)),
+                FormPartBody::Spooled(_) => ((p.name, p.filename, p.content_type), None),
+            })
+            .collect::<Vec<_>>()
+    });
+    let streamed = split_in_pieces(body, boundary, size);
+    match (&whole, &streamed) {
+        (Ok(a), Ok(b)) => {
+            assert_eq!(a.len(), b.len(), "part count");
+            for ((meta_a, body_a), (meta_b, body_b)) in a.iter().zip(b) {
+                assert_eq!(meta_a, meta_b);
+                if let Some(body_a) = body_a {
+                    assert_eq!(body_a, body_b);
+                }
+            }
+        }
+        (Err(_), Err(_)) => {}
+        _ => panic!("parser {:?} vs splitter {:?}", whole.as_ref().map(Vec::len), streamed.as_ref().map(Vec::len)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -697,29 +753,6 @@ mod tests {
         ));
     }
 
-    /// Feed `body` to a [`Splitter`] in pieces of `size`, collecting what it reports.
-    fn split_in_pieces(body: &[u8], boundary: &str, size: usize) -> Result<Vec<(PartMeta, Vec<u8>)>, MultipartError> {
-        let mut splitter = Splitter::new(boundary.as_bytes());
-        let mut input = Vec::new();
-        let mut parts: Vec<(PartMeta, Vec<u8>)> = Vec::new();
-        let mut chunks = body.chunks(size.max(1));
-        loop {
-            match splitter.step(&mut input)? {
-                Step::NeedMore => match chunks.next() {
-                    Some(c) => input.extend_from_slice(c),
-                    None => return Err(MultipartError::Malformed("truncated")),
-                },
-                Step::PartStart(meta) => parts.push((meta, Vec::new())),
-                Step::Data(n) => {
-                    parts.last_mut().unwrap().1.extend_from_slice(&input[..n]);
-                    input.drain(..n);
-                }
-                Step::PartEnd => {}
-                Step::Done => return Ok(parts),
-            }
-        }
-    }
-
     /// The streaming splitter agrees with the whole-body parser for every way
     /// the body can be cut into chunks — including cuts inside a delimiter, a
     /// header block, and a `\r\n` — and on bodies whose data contains near-misses
@@ -748,6 +781,72 @@ mod tests {
             let got = split_in_pieces(&body, boundary, size).unwrap();
             assert_eq!(got, expected, "chunk size {size}");
         }
+    }
+
+    /// Generated and mutated forms — data full of delimiter fragments, bytes
+    /// flipped, inserted and deleted — cut at random: the streaming splitter
+    /// and the whole-body parser must agree on every one, parts or refusal.
+    /// Seeded; `KW_FUZZ_ITERS` raises the count.
+    #[test]
+    fn the_splitter_and_the_parser_agree_on_mutated_forms_in_random_cuts() {
+        let mut state: u64 = 0x5EED_0005;
+        let mut next = move || {
+            state ^= state >> 12;
+            state ^= state << 25;
+            state ^= state >> 27;
+            state.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        };
+        let iterations = std::env::var("KW_FUZZ_ITERS").ok().and_then(|v| v.parse().ok()).unwrap_or(2000usize);
+        let pieces: &[&[u8]] = &[b"\r\n", b"--", b"--B", b"\r\n--B", b"\r\n--B--", b"B", b"\r", b"x", b"name=\"", b";", b"\""];
+        let mut agreed_ok = 0;
+        for case in 0..iterations {
+            let mut body = Vec::new();
+            if next() % 4 == 0 {
+                body.extend_from_slice(b"preamble\r\n");
+            }
+            for i in 0..(next() % 4) {
+                body.extend_from_slice(b"--B\r\nContent-Disposition: form-data; name=\"");
+                body.extend_from_slice(format!("f{i}").as_bytes());
+                body.extend_from_slice(b"\"\r\n\r\n");
+                for _ in 0..(next() % 6) {
+                    body.extend_from_slice(pieces[(next() % pieces.len() as u64) as usize]);
+                }
+                body.extend_from_slice(b"\r\n");
+            }
+            body.extend_from_slice(b"--B--\r\n");
+            for _ in 0..(next() % 3) {
+                let at = (next() % (body.len() as u64 + 1)) as usize;
+                match next() % 3 {
+                    0 if at < body.len() => body[at] = next() as u8,
+                    1 => body.insert(at, pieces[(next() % pieces.len() as u64) as usize][0]),
+                    _ if at < body.len() => {
+                        body.remove(at);
+                    }
+                    _ => {}
+                }
+            }
+            let whole = parse_parts(&body, b"B").map(|parts| {
+                parts
+                    .into_iter()
+                    .map(|p| match p.body {
+                        FormPartBody::Memory(b) => ((p.name, p.filename, p.content_type), b),
+                        FormPartBody::Spooled(_) => unreachable!("small parts stay in memory"),
+                    })
+                    .collect::<Vec<_>>()
+            });
+            let size = 1 + (next() % 16) as usize;
+            let streamed = split_in_pieces(&body, "B", size);
+            let shown = String::from_utf8_lossy(&body);
+            match (&whole, &streamed) {
+                (Ok(a), Ok(b)) => {
+                    assert_eq!(a, b, "case {case}, pieces of {size}: {shown:?}");
+                    agreed_ok += 1;
+                }
+                (Err(_), Err(_)) => {}
+                _ => panic!("case {case}, pieces of {size}: parser {:?} vs splitter {:?}\n{shown:?}", whole.as_ref().map(Vec::len), streamed.as_ref().map(Vec::len)),
+            }
+        }
+        assert!(agreed_ok > iterations / 4, "the generator must reach valid forms ({agreed_ok})");
     }
 
     #[test]

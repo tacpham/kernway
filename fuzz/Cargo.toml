@@ -1,0 +1,44 @@
+# libFuzzer targets for the decoders that read bytes from the network.
+# Not a workspace member: needs nightly and cargo-fuzz.
+#
+#   cargo install cargo-fuzz
+#   cargo +nightly fuzz run http_head -- -max_total_time=60
+#
+# CI runs every target on each push to main (.github/workflows/fuzz.yml).
+[package]
+name = "kernway-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+kernway-http = { path = "../crates/kernway-http" }
+kernway-server = { path = "../crates/kernway-server", features = ["fuzzing"] }
+
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "http_head"
+path = "fuzz_targets/http_head.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "chunked"
+path = "fuzz_targets/chunked.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "multipart"
+path = "fuzz_targets/multipart.rs"
+test = false
+doc = false
+bench = false
