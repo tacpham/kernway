@@ -106,6 +106,57 @@ impl Drop for SpoolLease {
     }
 }
 
+/// One part of a `multipart/form-data` body that the server split off while the
+/// body arrived — so a large form is written to disk once, part by part, instead
+/// of spooled whole and parsed afterwards. Read through `Multipart`.
+#[derive(Debug)]
+pub struct FormPart {
+    /// `Content-Disposition`'s `name`.
+    pub name: String,
+    /// `Content-Disposition`'s `filename`, present on a file part.
+    pub filename: Option<String>,
+    /// The part's own `Content-Type`, if it sent one.
+    pub content_type: Option<String>,
+    /// The part's bytes.
+    pub body: FormPartBody,
+}
+
+/// Where a [`FormPart`]'s bytes are.
+#[derive(Debug)]
+pub enum FormPartBody {
+    /// A form field, in memory.
+    Memory(Vec<u8>),
+    /// A file part, in its own temp file (removed when dropped).
+    Spooled(SpooledBody),
+}
+
+/// The parts of a `multipart/form-data` body the server already split — see
+/// [`FormPart`]. Taken once, by the extractor that reads the form.
+///
+/// Behind a lock only because extractors see the request by reference; it is
+/// never contended (one request, one task).
+#[derive(Debug, Default)]
+pub struct ParsedForm(std::sync::Mutex<Option<Vec<FormPart>>>);
+
+impl ParsedForm {
+    /// Hold `parts` for the extractor.
+    #[must_use]
+    pub fn new(parts: Vec<FormPart>) -> Self {
+        Self(std::sync::Mutex::new(Some(parts)))
+    }
+
+    /// The parts, if the server split the body and nobody took them yet.
+    pub fn take(&self) -> Option<Vec<FormPart>> {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take()
+    }
+
+    /// Whether the server split the body into parts (and they are still here).
+    #[must_use]
+    pub fn is_present(&self) -> bool {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_some()
+    }
+}
+
 impl Drop for SpooledBody {
     fn drop(&mut self) {
         // Best-effort cleanup: if the body was persisted (renamed) this is already gone.
@@ -183,6 +234,10 @@ pub struct Request {
     /// and was streamed to a temporary file. Reached via the `UploadFile`/`Multipart`
     /// extractors; [`body_bytes`](Self::body_bytes) reads it for the buffered extractors.
     pub body_spool: Option<SpooledBody>,
+    /// A large `multipart/form-data` body, already split into its parts as it
+    /// arrived (then `body` is empty and `body_spool` is `None`). Read through
+    /// the `Multipart` extractor.
+    pub form: ParsedForm,
     /// The TCP peer address the request arrived on — the direct client, or a
     /// reverse proxy when one sits in front. `None` on a hand-built request. The
     /// *real* client IP behind a proxy is resolved from this plus the forwarded
@@ -202,6 +257,7 @@ impl Request {
             path_params: HashMap::new(),
             body: Vec::new(),
             body_spool: None,
+            form: ParsedForm::default(),
             remote_addr: None,
         }
     }

@@ -222,6 +222,7 @@ fn parse_head_inner(buf: &[u8]) -> Result<Option<(Request, usize, usize, bool)>,
         path_params: HashMap::new(), // filled by the router
         body: Vec::new(),
         body_spool: None,
+        form: kernway_core::request::ParsedForm::default(),
         remote_addr: None, // set by the server from the socket peer
     };
     Ok(Some((request, head_end, content_length, chunked)))
@@ -426,6 +427,7 @@ pub fn parse_from_reader<R: BufRead>(mut reader: R) -> Result<Request, ParseErro
         path_params: HashMap::new(), // filled by router
         body,
         body_spool: None,
+        form: kernway_core::request::ParsedForm::default(),
         remote_addr: None, // set by the server from the socket peer
     })
 }

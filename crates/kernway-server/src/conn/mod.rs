@@ -1,6 +1,7 @@
 //! Serving a connection: what every connection shares, and the protocols.
 
 pub(crate) mod h1;
+pub(crate) mod spool;
 pub(crate) mod transport;
 
 pub(crate) use transport::Transport;

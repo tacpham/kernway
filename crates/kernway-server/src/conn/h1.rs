@@ -166,6 +166,15 @@ pub(crate) async fn serve_connection<T: Transport>(
                     Some(why) => Err(why),
                     None => Ok((RequestBody::Memory(buf[head_end..total].to_vec()), total)),
                 }
+            } else if let Some(boundary) = head_req
+                .header("content-type")
+                .and_then(crate::multipart::boundary_of)
+            {
+                // A large form: split it as it arrives, each file part written
+                // once to its own temp file.
+                super::spool::spool_form(&mut stream, &mut buf, head_end, content_length, &boundary, &conn)
+                    .await
+                    .map(|parts| (RequestBody::Form(parts), 0))
             } else {
                 // Large body: stream it to a temp file — memory stays O(chunk). This
                 // drains the head+body from `buf`, leaving any pipelined tail.
@@ -179,6 +188,9 @@ pub(crate) async fn serve_connection<T: Transport>(
                     match body {
                         RequestBody::Memory(b) => request.body = b,
                         RequestBody::Spooled(s) => request.body_spool = Some(s),
+                        RequestBody::Form(parts) => {
+                            request.form = kernway_core::request::ParsedForm::new(parts);
+                        }
                     }
                     (request, consumed)
                 }
@@ -321,6 +333,8 @@ pub(crate) async fn send_head_body<T: Transport>(stream: &mut T, head: &[u8], bo
 pub(crate) enum RequestBody {
     Memory(Vec<u8>),
     Spooled(kernway_core::request::SpooledBody),
+    /// A large `multipart/form-data` body, split into its parts as it arrived.
+    Form(Vec<kernway_core::request::FormPart>),
 }
 
 /// Why a request body could not be read.
@@ -392,9 +406,13 @@ pub(crate) fn grow_spool(spool: &mut kernway_core::request::SpooledBody, more: u
     spool.lease.as_mut().is_none_or(|lease| lease.try_grow(more))
 }
 
-/// Stream a request body from the socket straight to a temporary file, in `file_chunk`
-/// reads, each file write on the blocking pool so the shard never stalls. Memory is
-/// O(chunk), not O(body) — the inbound mirror of [`stream_file`].
+/// Stream a request body from the socket straight to a temporary file. Memory
+/// is O(chunk), not O(body) — the inbound mirror of [`stream_file`].
+///
+/// Each full `file_chunk` buffer is written on the blocking pool while the next
+/// one fills from the socket (two buffers, traded back and forth — no copy per
+/// read), so the disk and the network run at the same time instead of taking
+/// turns.
 ///
 /// Consumes the head and exactly `content_length` body bytes from `buf`, leaving any
 /// pipelined bytes of the *next* request at the front of `buf`.
@@ -405,48 +423,55 @@ pub(crate) async fn spool_body<T: Transport>(
     content_length: usize,
     conn: &ConnConfig,
 ) -> Result<kernway_core::request::SpooledBody, BodyFailure> {
-    use std::io::Write; // for `file.flush()` on the blocking pool
     let mut spool = new_spool(conn);
     // The length is known up front, so claim it all before reading any of it.
     if !grow_spool(&mut spool, content_length as u64) {
         return Err(spool_full());
     }
-    let mut file = create_spool_file(&spool).await.map_err(|e| spool_failed(&e))?;
+    let file = create_spool_file(&spool).await.map_err(|e| spool_failed(&e))?;
+    let mut writer = super::spool::PoolWriter::new(file);
 
-    let mut written = 0usize;
-
-    // Body bytes already read alongside the head go to the file first.
-    let body_have = buf.len() - head_end;
-    let from_buf = content_length.min(body_have);
-    if from_buf > 0 {
-        let data = buf[head_end..head_end + from_buf].to_vec();
-        file = write_all_blocking(file, data).await.map_err(|e| spool_failed(&e))?;
-        written += from_buf;
+    let cap = conn.file_chunk.max(8 * 1024).min(content_length.max(1));
+    let mut chunk = vec![0u8; cap];
+    // Body bytes already read alongside the head start the first buffer.
+    let from_buf = content_length.min(buf.len() - head_end);
+    let mut filled = from_buf.min(cap);
+    chunk[..filled].copy_from_slice(&buf[head_end..head_end + filled]);
+    if from_buf > filled {
+        // More arrived with the head than one buffer holds: write it as is.
+        let head_part = buf[head_end + filled..head_end + from_buf].to_vec();
+        let len = filled;
+        // The first write hands back no buffer; the second hands back `chunk`.
+        writer.write(chunk, len).await.map_err(|e| spool_failed(&e))?;
+        let n = head_part.len();
+        chunk = writer.write(head_part, n).await.map_err(|e| spool_failed(&e))?;
+        chunk.resize(cap, 0);
+        filled = 0;
     }
     // Everything past the body is the next pipelined request — keep it as the new `buf`.
     *buf = buf.split_off(head_end + from_buf);
+    let mut written = from_buf - filled; // handed to the writer
 
-    // Stream the rest of the body from the socket.
     let mut clock = BodyClock::start(&conn.limits);
-    let mut chunk = vec![0u8; conn.file_chunk];
-    while written < content_length {
-        let n = read_body(stream, &mut chunk, conn.keep_alive.idle_timeout, &mut clock).await?;
-        let take = (content_length - written).min(n);
-        file = write_all_blocking(file, chunk[..take].to_vec())
-            .await
-            .map_err(|e| spool_failed(&e))?;
-        written += take;
+    while written + filled < content_length {
+        let n = read_body(stream, &mut chunk[filled..], conn.keep_alive.idle_timeout, &mut clock).await?;
+        let take = (content_length - written - filled).min(n);
         if n > take {
             // Overshoot past the body belongs to the next request.
-            buf.extend_from_slice(&chunk[take..n]);
+            buf.extend_from_slice(&chunk[filled + take..filled + n]);
+        }
+        filled += take;
+        if filled == cap {
+            chunk = writer.write(chunk, filled).await.map_err(|e| spool_failed(&e))?;
+            chunk.resize(cap, 0);
+            written += filled;
+            filled = 0;
         }
     }
-
-    // Flush before a handler is handed the path.
-    rt_core::spawn_blocking(move || file.flush())
-        .await
-        .unwrap_or_else(|| Err(io::Error::other("blocking pool unavailable")))
-        .map_err(|e| spool_failed(&e))?;
+    if filled > 0 {
+        writer.write(chunk, filled).await.map_err(|e| spool_failed(&e))?;
+    }
+    writer.finish().await.map_err(|e| spool_failed(&e))?;
 
     spool.len = content_length as u64;
     Ok(spool)

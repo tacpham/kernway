@@ -31,6 +31,9 @@ pub struct UploadFile {
     /// deletes it on drop. A `multipart` file part does (`true`): nothing else
     /// tracks it, so an un-persisted part is removed when this handle drops.
     owns_file: bool,
+    /// The spool a pre-split form part came in, held so its file and budget
+    /// share live as long as this handle.
+    _spool: Option<kernway_core::request::SpooledBody>,
 }
 
 impl UploadFile {
@@ -47,6 +50,7 @@ impl UploadFile {
                 path: spool.path.clone(),
                 len: spool.len,
                 owns_file: false,
+                _spool: None,
             }),
             None => Err("no streamed upload (body empty or under max_inmemory_body)".into()),
         }
@@ -63,6 +67,21 @@ impl UploadFile {
             path,
             len,
             owns_file: true,
+            _spool: None,
+        }
+    }
+
+    /// Take over a part the server already wrote to its own temp file while
+    /// the form arrived. The spool keeps owning the file (removed on drop
+    /// unless [`persist`] moved it) and its share of the spool budget.
+    ///
+    /// [`persist`]: UploadFile::persist
+    pub(crate) fn from_spool(spool: kernway_core::request::SpooledBody) -> Self {
+        Self {
+            path: spool.path.clone(),
+            len: spool.len,
+            owns_file: false,
+            _spool: Some(spool),
         }
     }
 

@@ -20,29 +20,29 @@
 //! }
 //! ```
 //!
-//! This is the first cut of [KEP-0008]: the parser reads the already-received body
-//! (`req.body`, or the spooled temp file materialised via `body_bytes`), then
-//! splits it into parts and spools the file ones. Parsing straight off the socket —
-//! so a multi-GB form never buffers the outer body whole — is the deferred
-//! optimisation noted there.
+//! A form over `max_inmemory_body` is split by the server *as it arrives*
+//! ([KEP-0008]'s socket-direct parsing): each file part is written once, to its
+//! own temp file, while the next bytes come in — never spooled whole, read back
+//! and written again. A small form, or one sent chunked, is parsed from the body
+//! the server already has, by the same rules.
 //!
 //! [KEP-0008]: https://github.com/tacpham/kernway/blob/main/docs/kep/0008-request-body.md
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use kernway_core::request::Request;
+use kernway_core::request::{FormPart, FormPartBody, Request};
 
 use crate::upload::UploadFile;
 
 /// A part is a file (spooled) once its `Content-Disposition` carries a `filename`;
 /// otherwise it is a form field kept in memory. This mirrors what browsers send:
 /// `<input type="file">` sets a filename, a text input does not.
-const MAX_PARTS: usize = 1000;
+pub(crate) const MAX_PARTS: usize = 1000;
 
 /// Cap a single part's header block, so a part with a pathological
 /// `Content-Disposition` cannot force unbounded header buffering (RFC-parsing DoS).
-const MAX_PART_HEADER_BYTES: usize = 16 * 1024;
+pub(crate) const MAX_PART_HEADER_BYTES: usize = 16 * 1024;
 
 /// What went wrong parsing a `multipart/form-data` body. Renders as a `400` through
 /// the [`Extract`](crate::extract::Extract) impl.
@@ -85,13 +85,13 @@ struct RawPart {
     name: String,
     filename: Option<String>,
     content_type: Option<String>,
-    body: Vec<u8>,
+    body: FormPartBody,
 }
 
 /// A `multipart/form-data` body, iterated one [`Part`] at a time.
 ///
 /// Built by the `#[controller]` extractor, or directly with [`from_request`](Self::from_request).
-/// The whole body is parsed up front (first cut); [`next`](Self::next) then walks the parts.
+/// The parts are split before the handler runs; [`next`](Self::next) walks them.
 #[derive(Debug)]
 pub struct Multipart {
     parts: std::vec::IntoIter<RawPart>,
@@ -114,7 +114,20 @@ impl Multipart {
             .ok_or(MultipartError::NotMultipart)?;
         let boundary = boundary_of(content_type).ok_or(MultipartError::NotMultipart)?;
 
-        // First cut: parse the body we already have. `body_bytes()` borrows `req.body`
+        // A large form was split while it arrived: its file parts are already
+        // on disk, each in its own temp file.
+        if let Some(parts) = req.form.take() {
+            let parts: Vec<RawPart> = parts
+                .into_iter()
+                .map(|FormPart { name, filename, content_type, body }| RawPart { name, filename, content_type, body })
+                .collect();
+            return Ok(Self {
+                parts: parts.into_iter(),
+                spool_dir: std::env::temp_dir(),
+            });
+        }
+
+        // Otherwise parse the body we already have. `body_bytes()` borrows `req.body`
         // for the common small form, and reads the spooled temp file for a large one.
         let body = req.body_bytes();
         let parts = parse_parts(&body, boundary.as_bytes())?;
@@ -146,6 +159,7 @@ impl Multipart {
         Ok(self.parts.next().map(|raw| Part {
             raw,
             spool_dir: self.spool_dir.clone(),
+            loaded: std::sync::OnceLock::new(),
         }))
     }
 }
@@ -155,6 +169,8 @@ impl Multipart {
 pub struct Part {
     raw: RawPart,
     spool_dir: PathBuf,
+    /// A spooled part's bytes, read from disk the first time they are asked for.
+    loaded: std::sync::OnceLock<Vec<u8>>,
 }
 
 impl Part {
@@ -183,10 +199,16 @@ impl Part {
         self.raw.content_type.as_deref()
     }
 
-    /// The raw part body bytes (in memory).
+    /// The raw part body bytes. A file part of a large form lives on disk and
+    /// is read into memory here — prefer [`file`](Self::file) for those.
     #[must_use]
     pub fn bytes(&self) -> &[u8] {
-        &self.raw.body
+        match &self.raw.body {
+            FormPartBody::Memory(bytes) => bytes,
+            FormPartBody::Spooled(spool) => self
+                .loaded
+                .get_or_init(|| std::fs::read(&spool.path).unwrap_or_default()),
+        }
     }
 
     /// The part's body decoded as UTF-8 text — for a short form field.
@@ -194,7 +216,7 @@ impl Part {
     /// # Errors
     /// [`MultipartError::NotUtf8`] if the bytes are not valid UTF-8.
     pub fn text(&self) -> Result<String, MultipartError> {
-        std::str::from_utf8(&self.raw.body)
+        std::str::from_utf8(self.bytes())
             .map(str::to_owned)
             .map_err(|_| MultipartError::NotUtf8)
     }
@@ -205,9 +227,13 @@ impl Part {
     /// # Errors
     /// [`MultipartError::Io`] if the temp file cannot be written.
     pub async fn file(self) -> Result<UploadFile, MultipartError> {
+        let bytes = match self.raw.body {
+            // Already in its own temp file: hand it over, no copy.
+            FormPartBody::Spooled(spool) => return Ok(UploadFile::from_spool(spool)),
+            FormPartBody::Memory(bytes) => bytes,
+        };
         let path = part_temp_path(&self.spool_dir);
-        let len = self.raw.body.len() as u64;
-        let bytes = self.raw.body;
+        let len = bytes.len() as u64;
         let write_path = path.clone();
         let written = rt_core::spawn_blocking(move || std::fs::write(&write_path, &bytes)).await;
         match written {
@@ -221,7 +247,7 @@ impl Part {
 }
 
 /// The `boundary=` value from a `multipart/form-data` Content-Type, unquoted.
-fn boundary_of(content_type: &str) -> Option<String> {
+pub(crate) fn boundary_of(content_type: &str) -> Option<String> {
     let ct = content_type.trim();
     if !ct.to_ascii_lowercase().starts_with("multipart/form-data") {
         return None;
@@ -282,7 +308,7 @@ fn parse_parts(body: &[u8], boundary: &[u8]) -> Result<Vec<RawPart>, MultipartEr
         let body_end = find(body, &next_delim, pos).ok_or(MultipartError::Malformed(
             "part body not terminated by a boundary",
         ))?;
-        let part_body = body[pos..body_end].to_vec();
+        let part_body = FormPartBody::Memory(body[pos..body_end].to_vec());
         pos = body_end + next_delim.len();
 
         let (name, filename, content_type) = parse_headers(headers)?;
@@ -298,12 +324,151 @@ fn parse_parts(body: &[u8], boundary: &[u8]) -> Result<Vec<RawPart>, MultipartEr
     }
 }
 
+/// What [`Splitter::step`] found at the front of its input.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Step {
+    /// Nothing more can be decided without more input.
+    NeedMore,
+    /// A part's headers were read (and consumed); its body follows.
+    PartStart(PartMeta),
+    /// The first `n` input bytes are body bytes of the current part. The
+    /// caller uses them and removes them from the input.
+    Data(usize),
+    /// The current part ended (its delimiter was consumed).
+    PartEnd,
+    /// The closing delimiter: everything after it is epilogue, to be ignored.
+    Done,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SplitState {
+    Preamble,
+    AfterDelimiter,
+    Headers,
+    Body,
+    Done,
+}
+
+/// Splits a `multipart/form-data` body into parts as it arrives, in any
+/// chunking — the streaming twin of [`parse_parts`], with the same rules and
+/// limits. Pure: it reads and trims an input buffer and reports what it found;
+/// the caller does the I/O (the connection writes file parts straight to their
+/// own temp files, so a large form is written once).
+pub(crate) struct Splitter {
+    /// `--boundary`: opens the body.
+    dash: Vec<u8>,
+    /// `\r\n--boundary`: ends each part.
+    delimiter: memchr::memmem::Finder<'static>,
+    delimiter_len: usize,
+    state: SplitState,
+    parts: usize,
+}
+
+impl Splitter {
+    pub(crate) fn new(boundary: &[u8]) -> Self {
+        let mut dash = Vec::with_capacity(boundary.len() + 2);
+        dash.extend_from_slice(b"--");
+        dash.extend_from_slice(boundary);
+        let mut delimiter = Vec::with_capacity(dash.len() + 2);
+        delimiter.extend_from_slice(b"\r\n");
+        delimiter.extend_from_slice(&dash);
+        Self {
+            delimiter_len: delimiter.len(),
+            delimiter: memchr::memmem::Finder::new(&delimiter).into_owned(),
+            dash,
+            state: SplitState::Preamble,
+            parts: 0,
+        }
+    }
+
+    /// Advance over the front of `input`. Every outcome but [`Step::Data`]
+    /// consumes what it read from `input` itself.
+    pub(crate) fn step(&mut self, input: &mut Vec<u8>) -> Result<Step, MultipartError> {
+        match self.state {
+            SplitState::Preamble => match find(input, &self.dash, 0) {
+                Some(at) => {
+                    input.drain(..at + self.dash.len());
+                    self.state = SplitState::AfterDelimiter;
+                    self.step(input)
+                }
+                None => {
+                    // Keep only what could still be the start of `--boundary`.
+                    let keep = self.dash.len() - 1;
+                    if input.len() > keep {
+                        input.drain(..input.len() - keep);
+                    }
+                    Ok(Step::NeedMore)
+                }
+            },
+            SplitState::AfterDelimiter => {
+                if input.len() < 2 {
+                    return Ok(Step::NeedMore);
+                }
+                if input.starts_with(b"--") {
+                    self.state = SplitState::Done;
+                    input.clear();
+                    return Ok(Step::Done);
+                }
+                let after = skip_ws(input, 0);
+                if after > MAX_PART_HEADER_BYTES {
+                    return Err(MultipartError::Malformed("boundary not followed by CRLF"));
+                }
+                if input.len() < after + 2 {
+                    return Ok(Step::NeedMore);
+                }
+                if !input[after..].starts_with(b"\r\n") {
+                    return Err(MultipartError::Malformed("boundary not followed by CRLF"));
+                }
+                input.drain(..after + 2);
+                self.state = SplitState::Headers;
+                self.step(input)
+            }
+            SplitState::Headers => match find(input, b"\r\n\r\n", 0) {
+                Some(end) => {
+                    if end > MAX_PART_HEADER_BYTES {
+                        return Err(MultipartError::TooLarge("a part header block is too large"));
+                    }
+                    let meta = parse_headers(&input[..end])?;
+                    if self.parts >= MAX_PARTS {
+                        return Err(MultipartError::TooLarge("too many parts"));
+                    }
+                    self.parts += 1;
+                    input.drain(..end + 4);
+                    self.state = SplitState::Body;
+                    Ok(Step::PartStart(meta))
+                }
+                None if input.len() > MAX_PART_HEADER_BYTES + 4 => {
+                    Err(MultipartError::TooLarge("a part header block is too large"))
+                }
+                None => Ok(Step::NeedMore),
+            },
+            SplitState::Body => match self.delimiter.find(input) {
+                Some(0) => {
+                    input.drain(..self.delimiter_len);
+                    self.state = SplitState::AfterDelimiter;
+                    Ok(Step::PartEnd)
+                }
+                Some(at) => Ok(Step::Data(at)),
+                None => {
+                    // Everything except a possible delimiter prefix at the end.
+                    let safe = input.len().saturating_sub(self.delimiter_len - 1);
+                    Ok(if safe > 0 { Step::Data(safe) } else { Step::NeedMore })
+                }
+            },
+            SplitState::Done => {
+                input.clear();
+                Ok(Step::Done)
+            }
+        }
+    }
+}
+
 /// (name, filename, content_type) parsed from a part's `Content-Disposition` /
 /// `Content-Type` headers.
-type PartMeta = (String, Option<String>, Option<String>);
+pub(crate) type PartMeta = (String, Option<String>, Option<String>);
 
 /// Parse a part's header block into its [`PartMeta`].
-fn parse_headers(headers: &[u8]) -> Result<PartMeta, MultipartError> {
+pub(crate) fn parse_headers(headers: &[u8]) -> Result<PartMeta, MultipartError> {
     let text = std::str::from_utf8(headers)
         .map_err(|_| MultipartError::Malformed("non-UTF-8 part header"))?;
     let mut name = None;
@@ -356,15 +521,13 @@ fn skip_ws(body: &[u8], mut pos: usize) -> usize {
     pos
 }
 
-/// First index of `needle` in `haystack` at or after `from`.
+/// First index of `needle` in `haystack` at or after `from` (SIMD search: every
+/// byte of an upload passes through here).
 fn find(haystack: &[u8], needle: &[u8], from: usize) -> Option<usize> {
     if needle.is_empty() || from > haystack.len() {
         return None;
     }
-    haystack[from..]
-        .windows(needle.len())
-        .position(|w| w == needle)
-        .map(|i| i + from)
+    memchr::memmem::find(&haystack[from..], needle).map(|i| i + from)
 }
 
 /// A unique temp path for a spooled file part.
@@ -532,6 +695,71 @@ mod tests {
             Multipart::from_request(&req),
             Err(MultipartError::MissingName)
         ));
+    }
+
+    /// Feed `body` to a [`Splitter`] in pieces of `size`, collecting what it reports.
+    fn split_in_pieces(body: &[u8], boundary: &str, size: usize) -> Result<Vec<(PartMeta, Vec<u8>)>, MultipartError> {
+        let mut splitter = Splitter::new(boundary.as_bytes());
+        let mut input = Vec::new();
+        let mut parts: Vec<(PartMeta, Vec<u8>)> = Vec::new();
+        let mut chunks = body.chunks(size.max(1));
+        loop {
+            match splitter.step(&mut input)? {
+                Step::NeedMore => match chunks.next() {
+                    Some(c) => input.extend_from_slice(c),
+                    None => return Err(MultipartError::Malformed("truncated")),
+                },
+                Step::PartStart(meta) => parts.push((meta, Vec::new())),
+                Step::Data(n) => {
+                    parts.last_mut().unwrap().1.extend_from_slice(&input[..n]);
+                    input.drain(..n);
+                }
+                Step::PartEnd => {}
+                Step::Done => return Ok(parts),
+            }
+        }
+    }
+
+    /// The streaming splitter agrees with the whole-body parser for every way
+    /// the body can be cut into chunks — including cuts inside a delimiter, a
+    /// header block, and a `\r\n` — and on bodies whose data contains near-misses
+    /// of the delimiter.
+    #[test]
+    fn the_splitter_matches_the_whole_body_parser_at_every_chunking() {
+        let boundary = "XyZ";
+        let mut body = Vec::new();
+        body.extend_from_slice(b"preamble to ignore\r\n--XyZ\r\n");
+        body.extend_from_slice(b"Content-Disposition: form-data; name=\"title\"\r\n\r\nhello\r\n--XyZ\r\n");
+        body.extend_from_slice(b"Content-Disposition: form-data; name=\"f\"; filename=\"a.bin\"\r\nContent-Type: application/octet-stream\r\n\r\n");
+        // Data with partial delimiters inside: \r\n--X, \r\n--Xy, \r\r\n--, -- at start.
+        body.extend_from_slice(b"--XyZ is fine here\r\n--Xy not a delimiter\r\r\n--X\r\nend");
+        body.extend_from_slice(b"\r\n--XyZ\r\n");
+        body.extend_from_slice(b"Content-Disposition: form-data; name=\"empty\"\r\n\r\n\r\n--XyZ--\r\nepilogue");
+        let expected: Vec<(PartMeta, Vec<u8>)> = parse_parts(&body, boundary.as_bytes())
+            .unwrap()
+            .into_iter()
+            .map(|p| match p.body {
+                FormPartBody::Memory(b) => ((p.name, p.filename, p.content_type), b),
+                FormPartBody::Spooled(_) => unreachable!(),
+            })
+            .collect();
+        assert_eq!(expected.len(), 3);
+        for size in 1..=body.len() {
+            let got = split_in_pieces(&body, boundary, size).unwrap();
+            assert_eq!(got, expected, "chunk size {size}");
+        }
+    }
+
+    #[test]
+    fn the_splitter_rejects_what_the_parser_rejects() {
+        // Truncated (no closing delimiter), a nameless part, an oversized header.
+        let truncated = b"--b\r\nContent-Disposition: form-data; name=\"x\"\r\n\r\nabc".to_vec();
+        assert!(split_in_pieces(&truncated, "b", 7).is_err());
+        let nameless = b"--b\r\nContent-Disposition: form-data\r\n\r\nabc\r\n--b--".to_vec();
+        assert!(matches!(split_in_pieces(&nameless, "b", 7), Err(MultipartError::MissingName)));
+        let mut huge = b"--b\r\nX-Pad: ".to_vec();
+        huge.extend(std::iter::repeat_n(b'a', MAX_PART_HEADER_BYTES + 10));
+        assert!(matches!(split_in_pieces(&huge, "b", 4096), Err(MultipartError::TooLarge(_))));
     }
 
     #[test]
