@@ -38,6 +38,8 @@
 
 #![forbid(unsafe_code)]
 
+/// The access log: one line per answered request (`AppBuilder::access_log`).
+pub mod access_log;
 pub mod app;
 mod conn;
 mod dispatch;
@@ -85,6 +87,7 @@ pub mod upload;
 
 pub use app::{AppBuilder, Controller, KeepAliveConfig, KernwayApp};
 pub use limits::ServerLimits;
+pub use access_log::{AccessFormat, AccessLog};
 pub use middleware::{Middleware, Next};
 pub use router::Router;
 // The async handler/middleware future type (KEP-0006).

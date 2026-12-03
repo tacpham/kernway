@@ -99,6 +99,8 @@ pub struct AppBuilder {
     upload: UploadConfig,
     shards: Option<usize>,
     pin_shards: Option<bool>,
+    /// Set with `access_log`; otherwise read from `server.access-log` at `build`.
+    access_log: Option<crate::access_log::AccessLog>,
     keep_alive: KeepAliveConfig,
     drain: Duration,
     /// Set with `limits`; otherwise read from `server.limits.*` at `build`.
@@ -140,6 +142,7 @@ impl AppBuilder {
             upload: UploadConfig::default(),
             shards: None,
             pin_shards: None,
+            access_log: None,
             keep_alive: KeepAliveConfig::default(),
             drain: rt_net::DEFAULT_DRAIN_TIMEOUT,
             limits: None,
@@ -229,6 +232,16 @@ impl AppBuilder {
     /// core. Turn it on only where the cores are Kernway's alone, and measure.
     pub fn pin_shards(mut self, pin: bool) -> Self {
         self.pin_shards = Some(pin);
+        self
+    }
+
+    /// Log every answered request — including the ones the connection refuses
+    /// itself (400, 408, 413, 417, 431) — with the bytes the client got and the
+    /// time it took. Off by default; config keys `server.access-log`
+    /// (`stdout`, `stderr` or a file path) and `server.access-log.format`
+    /// (`combined` or `json`). See [`AccessLog`](crate::AccessLog).
+    pub fn access_log(mut self, log: crate::access_log::AccessLog) -> Self {
+        self.access_log = Some(log);
         self
     }
 
@@ -433,6 +446,7 @@ impl AppBuilder {
             .pin_shards
             .or_else(|| config.get_str("server.pin_shards").map(|v| v.trim() == "true"))
             .unwrap_or(false);
+        let access_log = self.access_log.take().or_else(|| access_log_from_config(&config));
         if !self.addr_explicit {
             if let Some(addr) = address_from_config(&config) {
                 self.addr = addr;
@@ -470,10 +484,36 @@ impl AppBuilder {
             context: Arc::new(self.context),
             middlewares: Arc::new(self.middlewares),
             static_files,
-            conn: Arc::new(ConnConfig::new(self.keep_alive, self.file_chunk, self.upload, limits)),
+            conn: Arc::new(ConnConfig {
+                access_log,
+                ..ConnConfig::new(self.keep_alive, self.file_chunk, self.upload, limits)
+            }),
             shard_init: self.shard_init,
         }
     }
+}
+
+/// `server.access-log` = `stdout` | `stderr` | a file path, and
+/// `server.access-log.format` = `combined` (default) | `json`.
+fn access_log_from_config(config: &Config) -> Option<crate::access_log::AccessLog> {
+    use crate::access_log::{AccessFormat, AccessLog};
+    let log = match config.get_str("server.access-log")?.trim() {
+        "" | "off" | "false" => return None,
+        "stdout" => AccessLog::stdout(),
+        "stderr" => AccessLog::stderr(),
+        path => match AccessLog::file(path) {
+            Ok(log) => log,
+            Err(e) => {
+                kernway_log::error!(target: "kernway_server", "access log {path}: {e}; not logging requests");
+                return None;
+            }
+        },
+    };
+    let format = match config.get_str("server.access-log.format").map(str::trim) {
+        Some("json") => AccessFormat::Json,
+        _ => AccessFormat::Combined,
+    };
+    Some(log.format(format))
 }
 
 /// A poll longer than this blocks every other connection on its shard long
@@ -719,6 +759,7 @@ impl KernwayApp {
                 init(index);
             }
         };
+        let access_log = self.conn.access_log.clone();
         let result = rt_net::run_shards_with_init(config, self.shutdown, init, move |stream| {
             let router = Arc::clone(&router);
             let context = Arc::clone(&context);
@@ -731,6 +772,10 @@ impl KernwayApp {
             }
         });
 
+        // Every shard has drained: write out the last requests' lines.
+        if let Some(log) = access_log {
+            log.flush();
+        }
         if result.is_ok() {
             println!("👋  Kernway stopped");
         }

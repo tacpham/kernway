@@ -21,6 +21,8 @@ pub(crate) struct ConnConfig {
     /// Bytes all spooled bodies hold on disk together, against
     /// [`ServerLimits::max_spool_bytes_total`].
     pub(crate) spool: kernway_core::request::SpoolBudget,
+    /// Where each answered request is logged, if anywhere.
+    pub(crate) access_log: Option<crate::access_log::AccessLog>,
 }
 
 impl ConnConfig {
@@ -32,6 +34,7 @@ impl ConnConfig {
             upload,
             limits,
             spool,
+            access_log: None,
         }
     }
 }

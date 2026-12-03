@@ -66,13 +66,16 @@ pub(crate) async fn serve_connection<T: Transport>(
     // The peer address is per-connection; stamp it on each request so the app can
     // resolve the real client (directly, or via forwarded headers behind a proxy).
     let peer = stream.peer_addr();
+    // What the access log needs from a request outlives the request (which the
+    // handler consumes); kept here, its strings are reused request after request.
+    let mut access = conn.access_log.as_ref().map(|_| AccessFields::default());
 
     loop {
+        // The head deadline runs from the request's first byte. Bytes left
+        // over from the last request (pipelining) are that first byte.
+        let mut head_started = (!buf.is_empty()).then(Instant::now);
         // --- Read the head, then the body (small → memory, large → temp file) ---
         let (mut request, consumed) = {
-            // The head deadline runs from the request's first byte. Bytes left
-            // over from the last request (pipelining) are that first byte.
-            let mut head_started = (!buf.is_empty()).then(Instant::now);
             // Read until the head (request line + headers) is buffered. The body is
             // handled separately below, so a multi-GB upload never grows this buffer.
             let (head_req, head_end, content_length, chunked) = loop {
@@ -87,7 +90,9 @@ pub(crate) async fn serve_connection<T: Transport>(
                     Err(err) => {
                         // 400, 431, 501 or 505, then close: a stream whose framing is
                         // in doubt cannot be read further.
-                        return refuse(&mut stream, StatusCode(err.status()), &err.to_string(), write_timeout).await;
+                        let status = StatusCode(err.status());
+                        log_refusal(&conn, peer, None, head_started, status, &err.to_string());
+                        return refuse(&mut stream, status, &err.to_string(), write_timeout).await;
                     }
                 }
                 // Each pause is bounded by the idle timeout; once the head has
@@ -96,7 +101,10 @@ pub(crate) async fn serve_connection<T: Transport>(
                     None => keep_alive.idle_timeout,
                     Some(started) => match limits.head_timeout.checked_sub(started.elapsed()) {
                         Some(left) if !left.is_zero() => left.min(keep_alive.idle_timeout),
-                        _ => return refuse(&mut stream, StatusCode(408), "request head took too long", write_timeout).await,
+                        _ => {
+                            log_refusal(&conn, peer, None, head_started, StatusCode(408), HEAD_TOO_SLOW);
+                            return refuse(&mut stream, StatusCode(408), HEAD_TOO_SLOW, write_timeout).await;
+                        }
                     },
                 };
                 let read = rt_core::timeout(wait, stream.read(&mut chunk));
@@ -126,7 +134,8 @@ pub(crate) async fn serve_connection<T: Transport>(
                 match read {
                     // Out of time with a head part-way in: say why.
                     Err(_) if head_started.is_some_and(|s| s.elapsed() >= limits.head_timeout) => {
-                        return refuse(&mut stream, StatusCode(408), "request head took too long", write_timeout).await;
+                        log_refusal(&conn, peer, None, head_started, StatusCode(408), HEAD_TOO_SLOW);
+                        return refuse(&mut stream, StatusCode(408), HEAD_TOO_SLOW, write_timeout).await;
                     }
                     // Idle, EOF, or a broken connection: nothing left to serve.
                     Err(_) | Ok(Ok(0)) | Ok(Err(_)) => return close(&mut stream),
@@ -144,7 +153,9 @@ pub(crate) async fn serve_connection<T: Transport>(
             match expectation(&head_req, content_length, chunked) {
                 Expectation::None => {}
                 Expectation::Unsupported => {
-                    return refuse(&mut stream, StatusCode(417), "only 100-continue can be expected", write_timeout).await;
+                    const WHY: &str = "only 100-continue can be expected";
+                    log_refusal(&conn, peer, Some(&head_req), head_started, StatusCode(417), WHY);
+                    return refuse(&mut stream, StatusCode(417), WHY, write_timeout).await;
                 }
                 Expectation::Continue => {
                     let refused = !chunked && content_length as u64 > conn.upload.max_upload_size;
@@ -213,6 +224,7 @@ pub(crate) async fn serve_connection<T: Transport>(
                     (request, consumed)
                 }
                 Err(BodyFailure::Refuse(status, why)) => {
+                    log_refusal(&conn, peer, Some(&head_req), head_started, status, &why);
                     return refuse(&mut stream, status, &why, write_timeout).await;
                 }
                 Err(BodyFailure::Gone) => return close(&mut stream),
@@ -231,6 +243,9 @@ pub(crate) async fn serve_connection<T: Transport>(
             && served < keep_alive.max_requests
             && !shutdown.is_triggered();
 
+        if let Some(fields) = access.as_mut() {
+            fields.capture(&request);
+        }
         let Dispatched {
             mut response,
             is_head,
@@ -249,7 +264,9 @@ pub(crate) async fn serve_connection<T: Transport>(
                 unreachable!("checked just above")
             };
             let head = encode_head(&response, Connection::Upgrade, 0);
-            if send(&mut stream, &head, write_timeout).await.is_err() {
+            let sent = send(&mut stream, &head, write_timeout).await;
+            log_answer(&conn, peer, access.as_ref(), head_started, response.status, sent.as_ref().ok().map(|()| 0));
+            if sent.is_err() {
                 return;
             }
             let buffered = buf.get(consumed..).map(<[u8]>::to_vec).unwrap_or_default();
@@ -280,10 +297,9 @@ pub(crate) async fn serve_connection<T: Transport>(
         } else {
             Connection::Close
         };
-        if write_response(&mut stream, &mut response, connection, is_head, conn.file_chunk, write_timeout)
-            .await
-            .is_err()
-        {
+        let written = write_response(&mut stream, &mut response, connection, is_head, conn.file_chunk, write_timeout).await;
+        log_answer(&conn, peer, access.as_ref(), head_started, response.status, written.as_ref().ok().copied());
+        if written.is_err() {
             return; // peer vanished or stopped reading mid-write; nothing to half-close
         }
 
@@ -299,6 +315,95 @@ pub(crate) async fn serve_connection<T: Transport>(
 
 /// Answer with `status` and a plain-text reason, then close: what follows on
 /// this connection can no longer be trusted (or waited for).
+const HEAD_TOO_SLOW: &str = "request head took too long";
+
+/// The parts of a request its access-log line needs, copied before the
+/// handler takes the request. One per connection: the strings keep their
+/// capacity, so logging allocates nothing after a connection's first request.
+#[derive(Default)]
+pub(crate) struct AccessFields {
+    method: String,
+    path: String,
+    version: HttpVersion,
+    referer: Option<String>,
+    user_agent: Option<String>,
+    request_id: Option<String>,
+}
+
+impl AccessFields {
+    fn capture(&mut self, req: &Request) {
+        fn keep(slot: &mut Option<String>, value: Option<&str>) {
+            match (slot.as_mut(), value) {
+                (Some(s), Some(v)) => {
+                    s.clear();
+                    s.push_str(v);
+                }
+                (None, Some(v)) => *slot = Some(v.to_owned()),
+                (Some(s), None) => {
+                    s.clear();
+                }
+                (None, None) => {}
+            }
+        }
+        self.method.clear();
+        self.method.push_str(&req.method);
+        self.path.clear();
+        self.path.push_str(&req.path);
+        self.version = req.version;
+        keep(&mut self.referer, req.header("referer"));
+        keep(&mut self.user_agent, req.header("user-agent"));
+        keep(&mut self.request_id, req.header("x-request-id"));
+    }
+}
+
+fn non_empty(s: &Option<String>) -> Option<&str> {
+    s.as_deref().filter(|v| !v.is_empty())
+}
+
+fn micros_since(started: Option<Instant>) -> u64 {
+    started.map_or(0, |s| u64::try_from(s.elapsed().as_micros()).unwrap_or(u64::MAX))
+}
+
+/// Log a request that was answered (`bytes: None` — the write failed).
+fn log_answer(conn: &ConnConfig, peer: Option<std::net::SocketAddr>, fields: Option<&AccessFields>, started: Option<Instant>, status: StatusCode, bytes: Option<u64>) {
+    let (Some(log), Some(f)) = (&conn.access_log, fields) else { return };
+    let version = if f.version == HttpVersion::Http10 { "HTTP/1.0" } else { "HTTP/1.1" };
+    log.record(&crate::access_log::Entry {
+        peer,
+        method: Some(&f.method),
+        target: Some(&f.path),
+        version,
+        status: status.0,
+        bytes,
+        referer: non_empty(&f.referer),
+        user_agent: non_empty(&f.user_agent),
+        request_id: non_empty(&f.request_id),
+        micros: micros_since(started),
+    });
+}
+
+/// Log a request the connection refused before any handler saw it (`req`:
+/// its head, when that much was understood).
+fn log_refusal(conn: &ConnConfig, peer: Option<std::net::SocketAddr>, req: Option<&Request>, started: Option<Instant>, status: StatusCode, why: &str) {
+    let Some(log) = &conn.access_log else { return };
+    let version = match req.map(|r| r.version) {
+        Some(HttpVersion::Http10) => "HTTP/1.0",
+        _ => "HTTP/1.1",
+    };
+    log.record(&crate::access_log::Entry {
+        peer,
+        method: req.map(|r| r.method.as_str()),
+        target: req.map(|r| r.path.as_str()),
+        version,
+        status: status.0,
+        bytes: Some(why.len() as u64),
+        referer: req.and_then(|r| r.header("referer")),
+        user_agent: req.and_then(|r| r.header("user-agent")),
+        request_id: req.and_then(|r| r.header("x-request-id")),
+        micros: micros_since(started),
+    });
+}
+
 /// The interim response that invites an expecting client to send its body.
 const CONTINUE: &[u8] = b"HTTP/1.1 100 Continue\r\n\r\n";
 
@@ -667,19 +772,20 @@ pub(crate) async fn write_response<T: Transport>(
     is_head: bool,
     file_chunk: usize,
     write_timeout: Duration,
-) -> std::io::Result<()> {
+) -> std::io::Result<u64> {
     // A HEAD gets exactly the headers a GET would — including the Content-Length
     // the body *would* have — and no body. `encode_head` takes the length
     // separately, so a File's length is sent without the File being read.
     if is_head {
         let head = encode_head(response, connection, response.body.len());
-        return send(stream, &head, write_timeout).await;
+        return send(stream, &head, write_timeout).await.map(|()| 0);
     }
     match &response.body {
         Body::File { path, len, range } => {
             let head = encode_head(response, connection, response.body.len());
             send(stream, &head, write_timeout).await?;
-            return stream_file(stream, path.clone(), *range, *len, file_chunk, write_timeout).await;
+            let total = range.map_or(*len, |(s, e)| e - s);
+            return stream_file(stream, path.clone(), *range, *len, file_chunk, write_timeout).await.map(|()| total);
         }
         // `Upgrade` never reaches here (the connection loop hands it over first);
         // treated as an empty body rather than a panic.
@@ -689,7 +795,8 @@ pub(crate) async fn write_response<T: Transport>(
             // large in-memory bodies), yet still one syscall so keep-alive responses
             // aren't split for Nagle to stall.
             let head = encode_head(response, connection, response.body.len());
-            return send_head_body(stream, &head, response.body_bytes(), write_timeout).await;
+            let body = response.body_bytes();
+            return send_head_body(stream, &head, body, write_timeout).await.map(|()| body.len() as u64);
         }
         Body::Stream { .. } | Body::Chunked { .. } => {} // handled below with a fresh &mut borrow
     }
@@ -703,11 +810,13 @@ pub(crate) async fn write_response<T: Transport>(
         encode_head(response, connection, response.body.len())
     };
     send(stream, &head, write_timeout).await?;
+    let mut sent = 0u64;
     match &mut response.body {
         // Known length: chunks written raw (Content-Length is already on the wire).
         Body::Stream { source, .. } => {
             while let Some(chunk) = source.next().await? {
                 send(stream, &chunk, write_timeout).await?;
+                sent += chunk.len() as u64;
             }
         }
         // Open-ended: each chunk framed `<hex-len>\r\n<data>\r\n`, closed by `0\r\n\r\n`.
@@ -719,12 +828,13 @@ pub(crate) async fn write_response<T: Transport>(
                 send(stream, format!("{:x}\r\n", chunk.len()).as_bytes(), write_timeout).await?;
                 send(stream, &chunk, write_timeout).await?;
                 send(stream, b"\r\n", write_timeout).await?;
+                sent += chunk.len() as u64;
             }
             send(stream, b"0\r\n\r\n", write_timeout).await?;
         }
         _ => {}
     }
-    Ok(())
+    Ok(sent)
 }
 
 /// Stream a file (or a byte range of it) to the socket, chunk by chunk.

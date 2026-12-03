@@ -77,6 +77,10 @@ harness = false
 name    = "security"
 harness = false
 
+[[bench]]
+name    = "access_log"
+harness = false
+
 [lints]
 workspace = true
 
