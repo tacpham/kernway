@@ -274,7 +274,6 @@ impl Store {
     }
 
     async fn save<T: Entity + Serialize + DeserializeOwned>(&self, entity: T) -> Result<T, OrmError> {
-        refuse_versioned::<T>()?;
         self.ensure_indexes::<T>().await?;
         let p = pk::<T>();
         let id = serde_json::to_value(entity.id()).map_err(conv)?;
@@ -287,6 +286,9 @@ impl Store {
             let e: T = serde_json::from_value(j).map_err(conv)?;
             coll.insert_many_documents(vec![entity_to_doc(&e)?], true).await.map_err(OrmError::from)?;
             return Ok(e);
+        }
+        if let Some(vc) = version_col::<T>() {
+            return self.save_versioned(entity, vc).await;
         }
         let d = entity_to_doc(&entity)?;
         let filter = doc! { "_id" => d.get("_id").cloned().unwrap_or(Bson::Null) };
@@ -305,6 +307,54 @@ impl Store {
 
     async fn delete_by_id<T: Entity>(&self, id: &T::Id) -> Result<(), OrmError> {
         self.coll::<T>().delete_one(id_filter::<T>(id)?).await.map(|_| ()).map_err(OrmError::from)
+    }
+
+    /// Optimistic lock: write only over the version the entity was read at,
+    /// and bump it — one `update` filtered on `_id` *and* the version, so the
+    /// check and the write are a single atomic step on the server.
+    async fn save_versioned<T: Entity + Serialize + DeserializeOwned>(&self, entity: T, vc: &'static ColumnDef) -> Result<T, OrmError> {
+        let coll = self.coll::<T>();
+        let mut body = entity_to_doc(&entity)?;
+        let read_at = version_in(&body, vc)?;
+        let id = body.remove("_id").unwrap_or(Bson::Null);
+        body.insert(vc.name, to_bson(&J::from(read_at + 1), vc)?);
+        let filter = doc! { "_id" => id.clone(), vc.name => Bson::Int64(read_at) };
+        let r = coll
+            .update_one(filter, doc! { "$set" => body, "$unset" => doc! { LOCK_FIELD => "" } }, UpdateOptions::default())
+            .await
+            .map_err(OrmError::from)?;
+        if r.matched == 0 {
+            // Changed under us, or not there at all.
+            match coll.find_one(doc! { "_id" => id }, FindOptions::default()).await.map_err(OrmError::from)? {
+                Some(now) => return Err(OrmError::VersionConflict { current: version_in(&now, vc)? }),
+                // A manual id that does not exist yet is inserted as given (as SQL's save does).
+                None if !pk::<T>().auto => {
+                    coll.insert_many_documents(vec![entity_to_doc(&entity)?], true).await.map_err(OrmError::from)?;
+                    return Ok(entity);
+                }
+                None => return Err(OrmError::NotFound),
+            }
+        }
+        let mut j = serde_json::to_value(&entity).map_err(conv)?;
+        j[vc.field] = J::from(read_at + 1);
+        serde_json::from_value(j).map_err(conv)
+    }
+
+    /// Delete a `#[version]`ed document only if it is still at `version`.
+    async fn delete_versioned<T: Entity>(&self, id: &T::Id, version: i64) -> Result<(), OrmError> {
+        let Some(vc) = version_col::<T>() else {
+            return Err(OrmError::Unsupported(format!("{} has no #[version] field", T::table_name())));
+        };
+        let coll = self.coll::<T>();
+        let mut filter = id_filter::<T>(id)?;
+        filter.insert(vc.name, Bson::Int64(version));
+        if coll.delete_one(filter).await.map_err(OrmError::from)? == 0 {
+            return Err(match coll.find_one(id_filter::<T>(id)?, FindOptions::default()).await.map_err(OrmError::from)? {
+                Some(now) => OrmError::VersionConflict { current: version_in(&now, vc)? },
+                None => OrmError::NotFound,
+            });
+        }
+        Ok(())
     }
 
     async fn find_for_update<T: Entity + DeserializeOwned>(&self, id: &T::Id) -> Result<Option<T>, OrmError> {
@@ -424,6 +474,10 @@ impl<T: Entity + Serialize + DeserializeOwned + 'static> Repository<T> for Mongo
         Box::pin(self.store.delete_by_id::<T>(id))
     }
 
+    fn delete_versioned<'a>(&'a self, id: &'a T::Id, version: i64) -> BoxFuture<'a, Result<(), OrmError>> {
+        Box::pin(self.store.delete_versioned::<T>(id, version))
+    }
+
     fn query(&self) -> Box<dyn QueryBuilder<T>> {
         Box::new(MongoQuery::<T> { store: self.store.clone(), filters: Vec::new(), sort: Document::new(), skip: 0, limit: None, _t: std::marker::PhantomData })
     }
@@ -442,7 +496,6 @@ impl<T: Entity + Serialize + DeserializeOwned + 'static> Repository<T> for Mongo
 
     fn save_all<'a>(&'a self, entities: Vec<T>) -> BoxFuture<'a, Result<Vec<T>, OrmError>> {
         Box::pin(async move {
-            refuse_versioned::<T>()?;
             self.store.ensure_indexes::<T>().await?;
             let p = pk::<T>();
             let new: Vec<bool> = entities
@@ -658,14 +711,24 @@ impl<T: Entity + Serialize + DeserializeOwned + 'static> TxRepository<T> for Mon
     fn delete_by_id<'a>(&'a self, id: &'a T::Id) -> BoxFuture<'a, Result<(), OrmError>> {
         Box::pin(async move { self.store.delete_by_id::<T>(id).await.map_err(tx_error) })
     }
+    fn delete_versioned<'a>(&'a self, id: &'a T::Id, version: i64) -> BoxFuture<'a, Result<(), OrmError>> {
+        Box::pin(async move { self.store.delete_versioned::<T>(id, version).await.map_err(tx_error) })
+    }
 }
 
-/// The optimistic `#[version]` check is not implemented on MongoDB yet: refuse
-/// such an entity rather than save it without the check.
-fn refuse_versioned<T: Entity>() -> Result<(), OrmError> {
-    match T::version_field() {
-        Some(f) => Err(OrmError::Unsupported(format!("#[version] ({}.{f}) on MongoDB", T::table_name()))),
-        None => Ok(()),
+/// The `#[version]` column, if `T` has one.
+fn version_col<T: Entity>() -> Option<&'static ColumnDef> {
+    let field = T::version_field()?;
+    T::columns().iter().find(|c| c.field == field)
+}
+
+/// A document's `#[version]` value (stored as any BSON number).
+fn version_in(d: &Document, c: &ColumnDef) -> Result<i64, OrmError> {
+    match d.get(c.name) {
+        Some(Bson::Int32(v)) => Ok(i64::from(*v)),
+        Some(Bson::Int64(v)) => Ok(*v),
+        Some(Bson::Double(v)) if v.fract() == 0.0 => Ok(*v as i64),
+        _ => Err(OrmError::TypeConversion(format!("#[version] field {} must be an integer", c.field))),
     }
 }
 

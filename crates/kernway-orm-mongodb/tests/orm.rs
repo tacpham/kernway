@@ -363,3 +363,74 @@ fn documents_keep_field_order() {
         db.database().drop().await.unwrap();
     });
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[entity(table = "orm_docs")]
+struct VDoc {
+    #[id(strategy = "auto")]
+    id: i64,
+    title: String,
+    #[version]
+    ver: i32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[entity(table = "orm_vcodes")]
+struct VCode {
+    #[id(strategy = "manual")]
+    code: String,
+    label: String,
+    #[version]
+    ver: i64,
+}
+
+#[test]
+fn optimistic_versions() {
+    let Some(url) = env("KERNWAY_MONGO_RS_URL") else { return };
+    block(async move {
+        let db = driver(&url).await;
+        let repo = db.repository::<VDoc>();
+        let first = repo.save(VDoc { id: 0, title: "a".into(), ver: 0 }).await.unwrap();
+        assert_eq!(first.ver, 0, "an insert keeps the version it was given");
+        let mine = repo.save(VDoc { title: "mine".into(), ..first.clone() }).await.unwrap();
+        assert_eq!(mine.ver, 1, "an update bumps the version");
+        assert_eq!(repo.find_by_id(&first.id).await.unwrap(), Some(mine.clone()));
+        // A writer still holding version 0 lost the race: a conflict, not an overwrite.
+        match repo.save(VDoc { title: "theirs".into(), ..first.clone() }).await {
+            Err(OrmError::VersionConflict { current }) => assert_eq!(current, 1),
+            other => panic!("expected a version conflict, got {other:?}"),
+        }
+        assert_eq!(repo.find_by_id(&first.id).await.unwrap().unwrap().title, "mine");
+        // Gone is not found, not a conflict.
+        assert!(matches!(repo.save(VDoc { id: 9_999, title: "x".into(), ver: 0 }).await, Err(OrmError::NotFound)));
+        // Deletes are checked the same way.
+        assert!(matches!(repo.delete_versioned(&first.id, 0).await, Err(OrmError::VersionConflict { current: 1 })));
+        repo.delete_versioned(&first.id, 1).await.unwrap();
+        assert_eq!(repo.find_by_id(&first.id).await.unwrap(), None);
+        assert!(matches!(repo.delete_versioned(&first.id, 1).await, Err(OrmError::NotFound)));
+
+        // A manual id is inserted when new, then versioned like any other.
+        let codes = db.repository::<VCode>();
+        let c = codes.save(VCode { code: "VN".into(), label: "Viet Nam".into(), ver: 0 }).await.unwrap();
+        assert_eq!(c.ver, 0);
+        let c2 = codes.save(VCode { label: "Việt Nam".into(), ..c.clone() }).await.unwrap();
+        assert_eq!(c2.ver, 1);
+        assert!(matches!(codes.save(c).await, Err(OrmError::VersionConflict { current: 1 })));
+
+        // Inside a transaction: the same check, and a conflict aborts the work.
+        let saved = repo.save(VDoc { id: 0, title: "tx".into(), ver: 0 }).await.unwrap();
+        let stale = saved.clone();
+        repo.save(VDoc { title: "moved".into(), ..saved.clone() }).await.unwrap();
+        let r = db
+            .transaction(|tx| {
+                Box::pin(async move {
+                    tx.repository::<VDoc>().save(VDoc { title: "late".into(), ..stale }).await?;
+                    Ok(())
+                })
+            })
+            .await;
+        assert!(matches!(r, Err(OrmError::VersionConflict { current: 1 })), "got {r:?}");
+        assert_eq!(repo.find_by_id(&saved.id).await.unwrap().unwrap().title, "moved");
+        db.database().drop().await.unwrap();
+    });
+}
