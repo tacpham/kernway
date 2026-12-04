@@ -18,6 +18,9 @@ on:
       secs:
         description: Seconds per workload per round
         default: "5"
+      base_ref:
+        description: Also run io_uring from this ref (e.g. main), on the same machines, to A/B a change
+        default: ""
 
 env:
   CARGO_TERM_COLOR: always
@@ -42,6 +45,15 @@ jobs:
           workspaces: benchmarks/framework-comparison
       - name: Build the server and the load driver (release)
         run: cargo build --release --bin serve_kernway --bin load --bin gen_cert
+      - name: Build the base ref's server
+        if: inputs.base_ref != ''
+        working-directory: .
+        run: |
+          git fetch --no-tags --depth=1 origin "${{ inputs.base_ref }}"
+          git worktree add ../base FETCH_HEAD
+          cd ../base/benchmarks/framework-comparison
+          CARGO_TARGET_DIR="$GITHUB_WORKSPACE/../base-target" cargo build --release --bin serve_kernway
+          echo "VARIANTS=epoll=epoll=target/release/serve_kernway uring=uring=target/release/serve_kernway uring-base=uring=$GITHUB_WORKSPACE/../base-target/release/serve_kernway" >> "$GITHUB_ENV"
       - name: Runner
         run: |
           lscpu | grep -E 'Model name|^CPU\(s\)' || true
@@ -94,18 +106,19 @@ jobs:
         run: |
           cat ratios-*.txt > all.txt
           awk '
-            { key = $1 " " $2; r[key] = r[key] " " $3; runs[key]++; if (!(key in seen)) { seen[key] = 1; order[++n] = key } }
+            { key = $1 " " $2 " " $3; r[key] = r[key] " " $4; runs[key]++; if (!(key in seen)) { seen[key] = 1; order[++n] = key } }
             function median(list,   c, a, i, j, t) { c = split(list, a, " ")
               for (i = 1; i <= c; i++) for (j = i + 1; j <= c; j++) if (a[j] + 0 < a[i] + 0) { t = a[i]; a[i] = a[j]; a[j] = t }
               return a[int((c + 1) / 2)] }
             END {
-              print "### io_uring / epoll, median across runners"; print ""
-              print "| Workload | per runner | median |"; print "|---|---|---|"
+              print "### Each variant / epoll, median across runners"; print ""
+              print "| Scheme, variant, workload | per runner | median |"; print "|---|---|---|"
               win = 0; worst = 9; worst_at = ""
               for (i = 1; i <= n; i++) { k = order[i]; m = median(r[k])
                 printf "| %s |%s | **%.3f** |\n", k, r[k], m
+                if (k !~ / uring /) continue
                 if ((k ~ / plaintext$/ || k ~ / json$/) && m >= 1.10) win = 1
                 if (m < worst) { worst = m; worst_at = k } }
               print ""
-              printf "Gate (KEP-0014): plaintext or json at least 1.10: **%s**. Worst workload %s at %.3f (floor 0.97): **%s**.\n", win ? "met" : "not met", worst_at, worst, worst >= 0.97 ? "met" : "not met"
+              printf "Gate (KEP-0014, variant uring): plaintext or json at least 1.10: **%s**. Worst workload %s at %.3f (floor 0.97): **%s**.\n", win ? "met" : "not met", worst_at, worst, worst >= 0.97 ? "met" : "not met"
             }' all.txt | tee -a "$GITHUB_STEP_SUMMARY"
