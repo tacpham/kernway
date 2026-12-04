@@ -1,0 +1,111 @@
+# KEP-0014's gate, measured on GitHub's runners: Kernway on epoll against
+# Kernway on io_uring, the same binary, interleaved on each machine. Three
+# runners at once, so one noisy machine shows up as the odd one out. The
+# summary gives each machine's io_uring / epoll ratios, their median, and the
+# gate's verdict (plaintext or json at least +10%, nothing below -3%). It
+# reports and never fails on the verdict: switching `auto` is a decision.
+#
+# Hosted runners are shared VMs, noisier than the quiet machine the KEP asks
+# for, which is why the ratio is taken per machine and across several.
+name: io-backends
+
+on:
+  workflow_dispatch:
+    inputs:
+      rounds:
+        description: Interleaved rounds per driver
+        default: "7"
+      secs:
+        description: Seconds per workload per round
+        default: "5"
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  measure:
+    name: epoll vs io_uring (runner ${{ matrix.runner }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [1, 2, 3]
+    defaults:
+      run:
+        working-directory: benchmarks/framework-comparison
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: benchmarks/framework-comparison
+      - name: Build the server and the load driver (release)
+        run: cargo build --release --bin serve_kernway --bin load --bin gen_cert
+      - name: Runner
+        run: |
+          lscpu | grep -E 'Model name|^CPU\(s\)' || true
+          uname -r
+          echo "io_uring_disabled=$(cat /proc/sys/kernel/io_uring_disabled 2>/dev/null || echo n/a)"
+      - name: HTTP
+        env:
+          ROUNDS: ${{ inputs.rounds }}
+          SECS: ${{ inputs.secs }}
+          OUT: ratios.txt
+        run: ./io_backends.sh | tee http.log
+      - name: HTTPS
+        env:
+          ROUNDS: ${{ inputs.rounds }}
+          SECS: ${{ inputs.secs }}
+          OUT: ratios.txt
+          TLS: "1"
+        run: ./io_backends.sh | tee https.log
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "### Runner ${{ matrix.runner }}: $(lscpu | sed -n 's/^Model name: *//p')"
+            echo '```'
+            sed -n '/== median/,$p' http.log
+            echo
+            sed -n '/== median/,$p' https.log
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          cp ratios.txt "ratios-${{ matrix.runner }}.txt"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: io-backends-${{ matrix.runner }}
+          path: |
+            benchmarks/framework-comparison/*.log
+            benchmarks/framework-comparison/ratios-*.txt
+
+  verdict:
+    name: gate verdict
+    needs: measure
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: io-backends-*
+          merge-multiple: true
+      - name: Median ratio across runners, and the gate
+        run: |
+          cat ratios-*.txt > all.txt
+          awk '
+            { key = $1 " " $2; r[key] = r[key] " " $3; runs[key]++; if (!(key in seen)) { seen[key] = 1; order[++n] = key } }
+            function median(list,   c, a, i, j, t) { c = split(list, a, " ")
+              for (i = 1; i <= c; i++) for (j = i + 1; j <= c; j++) if (a[j] + 0 < a[i] + 0) { t = a[i]; a[i] = a[j]; a[j] = t }
+              return a[int((c + 1) / 2)] }
+            END {
+              print "### io_uring / epoll, median across runners"; print ""
+              print "| Workload | per runner | median |"; print "|---|---|---|"
+              win = 0; worst = 9; worst_at = ""
+              for (i = 1; i <= n; i++) { k = order[i]; m = median(r[k])
+                printf "| %s |%s | **%.3f** |\n", k, r[k], m
+                if ((k ~ / plaintext$/ || k ~ / json$/) && m >= 1.10) win = 1
+                if (m < worst) { worst = m; worst_at = k } }
+              print ""
+              printf "Gate (KEP-0014): plaintext or json at least 1.10: **%s**. Worst workload %s at %.3f (floor 0.97): **%s**.\n", win ? "met" : "not met", worst_at, worst, worst >= 0.97 ? "met" : "not met"
+            }' all.txt | tee -a "$GITHUB_STEP_SUMMARY"

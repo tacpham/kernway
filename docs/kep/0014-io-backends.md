@@ -287,6 +287,14 @@ small-request differences ([BENCHMARKS]) — and on Windows for IOCP:
   **−3 %**;
 - the full CI matrix green on that driver.
 
+Without a dedicated machine, the `io-backends` workflow (run by hand) does
+the next best thing on GitHub's runners. `io_backends.sh` runs one binary on
+epoll and on io_uring, interleaved on the same machine, over every workload
+on HTTP and HTTPS. Three runners do this at once, and the summary gives each
+one's io_uring / epoll ratios, their median, and the verdict against the
+numbers above. A shared VM is noisier than a quiet machine, so a ratio has to
+hold across all three runners to count.
+
 Until a driver passes, `auto` keeps the readiness driver and the completion
 driver is opt-in. The measurements go in [BENCHMARKS] either way.
 
