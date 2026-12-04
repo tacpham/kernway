@@ -33,13 +33,13 @@ fn the_requested_driver_is_the_one_running() {
 /// 2). A kernel that refused the buffer ring would fall back to readiness
 /// reads, and CI's io_uring job would then not test them.
 #[test]
-fn io_uring_reads_by_completion() {
+fn io_uring_does_completion_io() {
     let ex = Executor::new().unwrap();
     let driver = ex.block_on(async { io_driver() }).expect("block_on").expect("inside an executor");
     if driver.running == IoBackend::Uring {
-        assert!(driver.completion_reads, "io_uring runs, but streams are read by readiness");
+        assert!(driver.completion_io, "io_uring runs, but streams use readiness I/O");
     } else {
-        assert!(!driver.completion_reads);
+        assert!(!driver.completion_io);
     }
 }
 

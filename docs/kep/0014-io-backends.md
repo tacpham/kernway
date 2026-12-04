@@ -349,6 +349,33 @@ noise. The `writev` is phase 2b's to remove. Notes:
 - The ring's memory is freed only after it is unregistered with no receive in
   flight; otherwise it is leaked, never freed under the kernel.
 
+**Phase 2b status (2026-12-04): sends done.** A write to a completion stream
+is copied into a buffer the driver owns and returns at once. The writes a
+connection makes before the shard next waits go out as one `SEND`, in that
+wait's `io_uring_enter`. A keep-alive request now costs no syscall of its
+own: 0.054 per `plaintext` request, all `io_uring_enter`, against 2.05 under
+epoll. Measured (median of 9 interleaved rounds, loaded host): io_uring
+matches or beats epoll on all four workloads, by 0–2%. That is not the
+gate's +10%, so `auto` stays on epoll ([BENCHMARKS]). Notes:
+
+- **Ordering.** While a send is in the kernel, later writes collect behind
+  it. Anything that writes the socket itself first waits for the queue to
+  drain: `sendfile`, and writes over 64 KiB (sent directly, with no copy).
+  `shutdown` with bytes queued happens once they are sent, and writes after
+  it fail with `EPIPE`, as on a socket.
+- **Backpressure.** 256 KiB may be queued per connection; past that,
+  writers wait. A send error is sticky: the next write or `flush` reports it.
+- **Close must not need the ring.** The first version handed a dropped
+  stream's queued bytes to an orphan sent by later waits. Server tests hung:
+  a `block_on` that returns never waits again, so the response never left
+  and the client never saw a FIN. Deregistration now takes the in-flight
+  send's completion if it has posted (sends run inline at submission) and
+  keeps any other completions for the next wait. Then it writes the rest
+  straight to the socket, as far as the socket buffer takes it. Only what
+  does not fit (a peer not reading) becomes an orphan, on a duplicated fd,
+  given up after 10 s.
+- `IoDriver::completion_reads` became `completion_io`.
+
 ### Not specified here
 
 - File I/O through io_uring (reads for downloads, writes for uploads). The

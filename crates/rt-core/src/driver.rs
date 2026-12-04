@@ -115,9 +115,10 @@ pub struct IoDriver {
     pub requested: IoBackend,
     /// What runs: [`IoBackend::Readiness`] or [`IoBackend::Uring`].
     pub running: IoBackend,
-    /// Whether TCP streams are read from completion receives (io_uring with
-    /// a provided-buffer ring) rather than by readiness and `recv`.
-    pub completion_reads: bool,
+    /// Whether TCP streams do completion I/O (io_uring with a provided-buffer
+    /// ring): reads from completion receives, writes as batched completion
+    /// sends, rather than readiness with `recv` and `writev`.
+    pub completion_io: bool,
     /// Why the request could not be met, when `running` is not what was asked
     /// (`auto` resolving to the readiness driver is not a fallback).
     pub fallback: Option<String>,

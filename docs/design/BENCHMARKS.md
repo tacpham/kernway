@@ -727,6 +727,27 @@ so 8 MiB uploads went through user space instead of `splice`: 15% slower
 large-read bypass brought both back level. The `writev` per request remains;
 batching sends is phase 2b.
 
+### io_uring completion sends (KEP-0014 phase 2b)
+
+Writes are queued and go out as one `SEND` per connection per shard wait,
+so the per-request `writev` is gone too. Same setup, 9 interleaved rounds,
+median (the host's load average was about 8):
+
+| Workload | epoll | io_uring | CPU µs/req (epoll → io_uring) |
+|---|---|---|---|
+| `plaintext` | 564k req/s | 576k req/s | 3.53 → 3.46 |
+| `json` | 470k req/s | 471k req/s | 4.24 → 4.23 |
+| `upload` (8 MiB) | 705 req/s | 712 req/s | 2755 → 2778 |
+| `multipart` (8 MiB) | 461 req/s | 468 req/s | 4211 → 4181 |
+
+Syscalls per `plaintext` request: 2.05 under epoll, 0.054 under io_uring
+(only `io_uring_enter`). Fewer syscalls bought little CPU. The TCP work moves
+into `io_uring_enter` rather than going away, and syscall entry is cheap on
+this VM's kernel. Under `strace`, which makes each syscall expensive, the same
+binary served 879k requests in 3 s against epoll's 40k. Hosts where syscalls
+cost more (heavier speculative-execution mitigations) should gain more. The
+gate in KEP-0014 (+10%) is not met here, so `auto` stays on epoll.
+
 ### macOS, natively
 
 Same three servers and driver on the Mac itself (Apple Silicon, 8 performance +

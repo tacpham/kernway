@@ -150,9 +150,9 @@ impl Reactor {
                 Some("the IOCP driver is not built yet (KEP-0014 phase 3)".to_owned()),
             ),
         };
-        let (running, completion_reads) = match &driver {
+        let (running, completion_io) = match &driver {
             Driver::Readiness { .. } => (IoBackend::Readiness, false),
-            Driver::Uring(uring) => (IoBackend::Uring, uring.completion_reads()),
+            Driver::Uring(uring) => (IoBackend::Uring, uring.completion_io()),
         };
         Ok(Self {
             driver,
@@ -161,7 +161,7 @@ impl Reactor {
             report: IoDriver {
                 requested: backend,
                 running,
-                completion_reads,
+                completion_io,
                 fallback,
             },
         })
@@ -202,9 +202,10 @@ impl Reactor {
         Ok(token)
     }
 
-    /// Register a TCP stream. Returns its token, and whether its reads come
-    /// from completion receives ([`recv`](Self::recv) and friends) rather
-    /// than readiness. Only the io_uring driver with a buffer ring says yes.
+    /// Register a TCP stream. Returns its token, and whether it does
+    /// completion I/O: reads through [`recv`](Self::recv) and friends, writes
+    /// through [`send`](Self::send). Only the io_uring driver with a buffer
+    /// ring says yes.
     pub fn register_stream<S: IoSource + ?Sized>(&mut self, source: &mut S) -> io::Result<(Token, bool)> {
         let token = Token(self.next_token);
         self.next_token += 1;
@@ -258,6 +259,39 @@ impl Reactor {
         match &mut self.driver {
             Driver::Readiness { .. } => RecvPause::Paused,
             Driver::Uring(uring) => uring.recv_pause(token.0),
+        }
+    }
+
+    /// Queue `parts` to send on a completion stream (see
+    /// [`register_stream`](Self::register_stream)), up to a per-connection
+    /// limit. They go out with the shard's next wait. `Some(Ok(n))`: `n` bytes
+    /// taken. `Some(Err)` of kind `WouldBlock`: the queue is full, park for
+    /// [`Direction::Write`]. `Some(Err)` otherwise: an earlier send failed.
+    /// `None`: not a completion stream, write the socket directly.
+    pub fn send(&mut self, token: Token, parts: &[io::IoSlice<'_>]) -> Option<io::Result<usize>> {
+        match &mut self.driver {
+            Driver::Readiness { .. } => None,
+            Driver::Uring(uring) => uring.send(token.0, parts),
+        }
+    }
+
+    /// Whether everything sent on `token` has left: `Some(Ok)` yes (always,
+    /// for a stream that is not a completion stream), `Some(Err)` a send
+    /// failed, `None` not yet (park for [`Direction::Write`]). The socket may
+    /// be written directly only once this says yes.
+    pub fn send_flushed(&self, token: Token) -> Option<io::Result<()>> {
+        match &self.driver {
+            Driver::Readiness { .. } => Some(Ok(())),
+            Driver::Uring(uring) => uring.send_flushed(token.0),
+        }
+    }
+
+    /// Shut `token`'s socket down once its queued sends are done. `false`
+    /// when nothing is queued: shut it down now.
+    pub fn shutdown_after_send(&mut self, token: Token, how: std::net::Shutdown) -> bool {
+        match &mut self.driver {
+            Driver::Readiness { .. } => false,
+            Driver::Uring(uring) => uring.shutdown_after_send(token.0, how),
         }
     }
 

@@ -60,8 +60,10 @@ pub struct AsyncTcpStream {
     /// Set when the last read drained the receive queue: the reactor's
     /// readable-edge count at that moment. See [`read`](Self::read).
     drained_at: Option<u32>,
-    /// Reads come from the shard's completion receives (io_uring with a
-    /// buffer ring, KEP-0014) instead of `recv` on readiness.
+    /// Completion I/O (io_uring with a buffer ring, KEP-0014): reads come from
+    /// the shard's completion receives instead of `recv` on readiness, and
+    /// writes are queued as the shard's batched completion sends instead of
+    /// `write`/`writev`.
     completion: bool,
 }
 
@@ -222,6 +224,15 @@ impl AsyncTcpStream {
     /// its queued records to one vectored write, with no copy through ours.
     /// If it fails with `WouldBlock` this waits for room and calls it again.
     pub async fn write_with<T>(&mut self, mut write: impl FnMut(&mut dyn io::Write) -> io::Result<T>) -> io::Result<T> {
+        if self.completion {
+            loop {
+                match write(&mut Sender { inner: &self.inner, token: self.token }) {
+                    Err(e) if would_block(&e) => self.park(Direction::Write).await?,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    other => return other,
+                }
+            }
+        }
         loop {
             match write(&mut self.inner) {
                 Err(e) if would_block(&e) => self.park(Direction::Write).await?,
@@ -268,6 +279,38 @@ impl AsyncTcpStream {
         }
     }
 
+    /// Write through the shard's completion sends: queue `parts` (waiting for
+    /// room if the queue is full) and return how much was taken. `None`: write
+    /// the socket directly, because this is not a completion stream or the
+    /// write is large. A large write waits for the queue to drain first, so
+    /// bytes never overtake each other.
+    async fn send_completion(&self, parts: &[io::IoSlice<'_>]) -> Option<io::Result<usize>> {
+        if !self.completion {
+            return None;
+        }
+        let token = self.token;
+        loop {
+            match rt_core::with_reactor(|r| queue_send(r, token, parts)) {
+                Some(Err(e)) if would_block(&e) => Readiness::new(token, Direction::Write).await,
+                other => return other,
+            }
+        }
+    }
+
+    /// Wait until every queued send has left (or one failed).
+    async fn flush_sends(&self) -> io::Result<()> {
+        if !self.completion {
+            return Ok(());
+        }
+        let token = self.token;
+        loop {
+            if let Some(done) = rt_core::with_reactor(|r| r.send_flushed(token)) {
+                return done;
+            }
+            Readiness::new(token, Direction::Write).await;
+        }
+    }
+
     async fn park(&mut self, direction: Direction) -> io::Result<()> {
         Readiness::new(self.token, direction).await;
         Ok(())
@@ -277,6 +320,12 @@ impl AsyncTcpStream {
     /// [`WouldBlock`](io::ErrorKind::WouldBlock) when its buffer is full. For
     /// a last word on a connection being dropped (a TLS `close_notify`).
     pub fn try_write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if self.completion {
+            let token = self.token;
+            if let Some(sent) = rt_core::with_reactor(|r| r.send(token, &[io::IoSlice::new(buf)])) {
+                return sent;
+            }
+        }
         loop {
             match self.inner.write(buf) {
                 Err(e) if would_block(&e) => return Err(io::ErrorKind::WouldBlock.into()),
@@ -287,7 +336,14 @@ impl AsyncTcpStream {
     }
 
     /// Write from `buf`, returning the number of bytes accepted (may be short).
+    ///
+    /// On a completion stream "accepted" means queued: the bytes go out with
+    /// the shard's next wait, and a failure is reported by a later write or
+    /// [`flush`](Self::flush).
     pub async fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if let Some(sent) = self.send_completion(&[io::IoSlice::new(buf)]).await {
+            return sent;
+        }
         loop {
             match self.inner.write(buf) {
                 Err(e) if would_block(&e) => self.park(Direction::Write).await?,
@@ -353,6 +409,8 @@ impl AsyncTcpStream {
     /// Send only what [`rt_core::fs::Residency`] reported in memory: a cold
     /// page would make the shard wait for the disk.
     pub async fn send_file(&mut self, file: &std::fs::File, offset: u64, len: usize) -> io::Result<usize> {
+        // `sendfile` writes the socket itself: what is queued goes first.
+        self.flush_sends().await?;
         #[cfg(unix)]
         loop {
             use std::os::fd::AsRawFd;
@@ -403,9 +461,11 @@ impl AsyncTcpStream {
             } else {
                 (&[], &body[written - head.len()..])
             };
-            let res = self
-                .inner
-                .write_vectored(&[io::IoSlice::new(h), io::IoSlice::new(b)]);
+            let slices = [io::IoSlice::new(h), io::IoSlice::new(b)];
+            let res = match self.send_completion(&slices).await {
+                Some(sent) => sent,
+                None => self.inner.write_vectored(&slices),
+            };
             match res {
                 Ok(0) => {
                     return Err(io::Error::new(
@@ -422,14 +482,21 @@ impl AsyncTcpStream {
         Ok(())
     }
 
-    /// Flush the socket. A no-op for TCP (the kernel owns the send buffer), kept
-    /// so callers can write runtime-agnostic code.
+    /// Wait until what was written has been handed to the kernel. Immediate
+    /// under readiness I/O, where every write already was. On a completion
+    /// stream it waits for the queued sends, and reports a send that failed.
     pub async fn flush(&mut self) -> io::Result<()> {
+        self.flush_sends().await?;
         self.inner.flush()
     }
 
-    /// Close one or both directions.
+    /// Close one or both directions. On a completion stream with sends still
+    /// queued, the shutdown happens once they are sent, so it never cuts them off.
     pub fn shutdown(&self, how: Shutdown) -> io::Result<()> {
+        let token = self.token;
+        if self.completion && rt_core::try_with_reactor(|r| r.shutdown_after_send(token, how)).unwrap_or(false) {
+            return Ok(());
+        }
         self.inner.shutdown(how)
     }
 
@@ -505,6 +572,9 @@ impl TcpReadHalf {
 impl TcpWriteHalf {
     /// Write from `buf`, returning the number of bytes accepted (may be short).
     pub async fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if let Some(sent) = self.stream.send_completion(&[io::IoSlice::new(buf)]).await {
+            return sent;
+        }
         loop {
             match (&self.stream.inner).write(buf) {
                 Err(e) if would_block(&e) => {
@@ -551,7 +621,11 @@ impl TcpWriteHalf {
             for b in bufs[idx + 1..].iter().take(MAX_IOV - 1) {
                 slices.push(io::IoSlice::new(b));
             }
-            let mut n = match (&self.stream.inner).write_vectored(&slices) {
+            let sent = match self.stream.send_completion(&slices).await {
+                Some(sent) => sent,
+                None => (&self.stream.inner).write_vectored(&slices),
+            };
+            let mut n = match sent {
                 Ok(0) => {
                     return Err(io::Error::new(
                         io::ErrorKind::WriteZero,
@@ -643,6 +717,52 @@ impl io::Read for Source<'_> {
         let n = self.inner.read(buf)?;
         self.short = n > 0 && n < buf.len();
         Ok(n)
+    }
+}
+
+/// Writes larger than this skip completion sends when nothing is queued: they
+/// go to the socket directly, with no copy into a send buffer.
+const BULK_WRITE: usize = 64 * 1024;
+
+/// Queue `parts` as a completion send, or `None` to write directly: a large
+/// write with nothing queued. A large write with sends still queued waits
+/// (`WouldBlock`) for them to drain, so it cannot overtake them.
+fn queue_send(r: &mut rt_core::Reactor, token: Token, parts: &[io::IoSlice<'_>]) -> Option<io::Result<usize>> {
+    let total: usize = parts.iter().map(|p| p.len()).sum();
+    if total > BULK_WRITE {
+        return match r.send_flushed(token) {
+            Some(Ok(())) => None,
+            Some(Err(e)) => Some(Err(e)),
+            None => Some(Err(io::ErrorKind::WouldBlock.into())),
+        };
+    }
+    r.send(token, parts)
+}
+
+/// The shard's completion sends as an [`io::Write`], for
+/// [`AsyncTcpStream::write_with`] (rustls's `write_tls`): `WouldBlock` when
+/// the queue is full. A large write goes to the socket, as in
+/// [`queue_send`].
+struct Sender<'a> {
+    inner: &'a mio::net::TcpStream,
+    token: Token,
+}
+
+impl io::Write for Sender<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.write_vectored(&[io::IoSlice::new(buf)])
+    }
+
+    fn write_vectored(&mut self, parts: &[io::IoSlice<'_>]) -> io::Result<usize> {
+        let token = self.token;
+        match rt_core::with_reactor(|r| queue_send(r, token, parts)) {
+            Some(sent) => sent,
+            None => (&*self.inner).write_vectored(parts),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
     }
 }
 

@@ -30,9 +30,25 @@
 //! nothing queued and no receive armed, they read the socket directly, into
 //! the caller's buffer, which copies once instead of twice.
 //!
+//! **Sends (phase 2).** A write to such a stream is copied into a buffer the
+//! driver owns and returns at once. The writes a connection makes before the
+//! shard next waits go out as one `SEND`, in the `io_uring_enter` the shard
+//! waits in. The `writev` syscall per response is gone too, so a keep-alive
+//! request costs no syscall of its own. While a send is in the kernel, later
+//! writes collect behind it and go out when it completes, so order holds. A
+//! connection may have [`SEND_LIMIT`] bytes queued; past that, writers wait.
+//! A send error is sticky: the next write or flush reports it. Large writes
+//! with nothing queued go to the socket directly (one copy, no buffer), and so
+//! does everything else that writes the socket itself (`sendfile`, a write
+//! larger than the limit), but only once the queue has drained. A stream
+//! dropped with bytes still queued hands them to the driver, which keeps a
+//! duplicate of its fd until they are sent (at most [`ORPHAN_GRACE`]), the way
+//! the kernel keeps sending what a closed socket left in its buffer.
+//!
 //! **What the kernel may touch.** Polls and cancellations name only an fd and a
-//! number. Receives write into ring buffers, never into a caller's memory, so
-//! dropping a read future cannot leave the kernel writing into freed memory.
+//! number. Receives write into ring buffers and sends read from the driver's
+//! own buffers, never a caller's memory, so dropping a future cannot leave the
+//! kernel using freed memory. A send buffer lives until its completion.
 //! The ring's memory is freed only once it is unregistered and no receive is
 //! in flight. If that cannot be confirmed, it is leaked rather than freed.
 //!
@@ -57,8 +73,8 @@ use super::IoSource;
 use crate::fasthash::BuildIdHasher;
 use crate::reactor::{Ready, RecvPause};
 
-/// `user_data` = kind in the top two bits, token below.
-const KIND_SHIFT: u32 = 62;
+/// `user_data` = kind in the top three bits, token below.
+const KIND_SHIFT: u32 = 61;
 const TOKEN_MASK: u64 = (1 << KIND_SHIFT) - 1;
 /// The source's standing multishot poll.
 const MULTI: u64 = 0;
@@ -69,6 +85,8 @@ const ONESHOT: u64 = 1 << KIND_SHIFT;
 const INTERNAL: u64 = 2 << KIND_SHIFT;
 /// A stream's receive.
 const RECV: u64 = 3 << KIND_SHIFT;
+/// A stream's send.
+const SEND: u64 = 4 << KIND_SHIFT;
 
 /// What a plain source is polled for: the readiness `mio` registers
 /// (`READABLE | WRITABLE`). `POLLERR`/`POLLHUP` are always reported.
@@ -90,6 +108,13 @@ const BGID: u16 = 0;
 const RECV_BUFFERS: u16 = 512;
 /// Bytes per receive buffer.
 const RECV_BUFFER_SIZE: u32 = 16 * 1024;
+/// Bytes one connection may have queued to send before writers wait.
+pub(crate) const SEND_LIMIT: usize = 256 * 1024;
+/// A send buffer larger than this is not kept for reuse.
+const SEND_BUFFER_KEEP: usize = 64 * 1024;
+/// How long bytes a dropped stream left queued may take to go out before they
+/// are given up (a peer that stopped reading).
+pub(crate) const ORPHAN_GRACE: Duration = Duration::from_secs(10);
 
 /// One registered fd.
 struct Armed {
@@ -100,6 +125,116 @@ struct Armed {
     failures: u8,
     /// Set for a stream whose reads come from completion receives.
     recv: Option<Box<Recv>>,
+    /// Set for a stream whose writes go out as completion sends.
+    send: Option<Box<Sending>>,
+}
+
+/// A stream's send side.
+#[derive(Default)]
+struct Sending {
+    /// The buffer handed to the kernel; its bytes from `sent` on are still to
+    /// go. Never touched while `armed`: the kernel reads it.
+    in_flight: Option<Vec<u8>>,
+    sent: usize,
+    /// A `SEND` for `in_flight` is in the kernel.
+    armed: bool,
+    /// Written since, waiting for `in_flight` to finish.
+    pending: Vec<u8>,
+    /// An emptied buffer kept for the next batch.
+    spare: Vec<u8>,
+    /// The first send error (an errno). Every later write and flush reports it.
+    error: Option<i32>,
+    /// A `shutdown` asked for while bytes were queued: done once they are sent.
+    shutdown_after: Option<std::net::Shutdown>,
+}
+
+impl Sending {
+    fn queued(&self) -> usize {
+        self.in_flight.as_ref().map_or(0, |b| b.len() - self.sent) + self.pending.len()
+    }
+
+    fn idle(&self) -> bool {
+        self.in_flight.is_none() && self.pending.is_empty()
+    }
+
+    /// Apply a send's completion: `res` bytes sent, or its error.
+    fn completed(&mut self, res: i32) {
+        self.armed = false;
+        if res > 0 {
+            self.sent += res as usize;
+            if self.in_flight.as_ref().is_some_and(|b| self.sent >= b.len()) {
+                if let Some(mut buf) = self.in_flight.take() {
+                    buf.clear();
+                    if buf.capacity() <= SEND_BUFFER_KEEP && self.spare.capacity() == 0 {
+                        self.spare = buf;
+                    }
+                }
+            }
+        } else {
+            // A send that moved nothing: the peer is gone.
+            self.error.get_or_insert(if res == 0 { libc::EPIPE } else { -res });
+            self.in_flight = None;
+            self.pending = Vec::new();
+        }
+    }
+
+    /// Write what is queued straight to the socket, without waiting, as far
+    /// as its send buffer takes it. Only when no send is in the kernel.
+    fn write_direct(&mut self, fd: RawFd) {
+        debug_assert!(!self.armed);
+        loop {
+            let (ptr, len) = match self.in_flight.as_ref() {
+                Some(buf) => (buf[self.sent..].as_ptr(), buf.len() - self.sent),
+                None if !self.pending.is_empty() => {
+                    let next = std::mem::take(&mut self.spare);
+                    self.in_flight = Some(std::mem::replace(&mut self.pending, next));
+                    self.sent = 0;
+                    continue;
+                }
+                None => return,
+            };
+            // SAFETY: `ptr` is `len` readable bytes of a buffer we own; the
+            // kernel holds no send on it (`!armed`).
+            let n = unsafe { libc::send(fd, ptr.cast(), len, libc::MSG_NOSIGNAL | libc::MSG_DONTWAIT) };
+            if n > 0 {
+                self.completed(n as i32);
+                continue;
+            }
+            let e = io::Error::last_os_error();
+            match e.raw_os_error() {
+                Some(libc::EINTR) => {}
+                Some(libc::EAGAIN) => return,
+                Some(code) => {
+                    self.completed(-code);
+                    return;
+                }
+                None => return,
+            }
+        }
+    }
+}
+
+/// The send side of a stream that was dropped with bytes still queued.
+struct Orphan {
+    /// A duplicate of the stream's fd, so the socket outlives its `close`
+    /// until the bytes are sent. `None` if `dup` failed: then only the send
+    /// already in the kernel finishes.
+    fd: Option<OwnedFd>,
+    send: Box<Sending>,
+    since: std::time::Instant,
+}
+
+/// The fd and send side of `token`, registered or orphaned.
+fn sending<'a>(
+    sources: &'a mut HashMap<usize, Armed, BuildIdHasher>,
+    orphans: &'a mut HashMap<usize, Orphan, BuildIdHasher>,
+    token: usize,
+) -> Option<(Option<RawFd>, &'a mut Sending)> {
+    if let Some(armed) = sources.get_mut(&token) {
+        let fd = armed.fd;
+        return armed.send.as_deref_mut().map(|s| (Some(fd), s));
+    }
+    orphans.get_mut(&token).map(|o| (o.fd.as_ref().map(AsRawFd::as_raw_fd), &mut *o.send))
 }
 
 /// A stream's receive side.
@@ -150,6 +285,18 @@ pub(crate) struct UringDriver {
     bufs: Option<BufRing>,
     /// Receives the kernel holds (armed, or cancelled and not yet finished).
     recvs_in_flight: usize,
+    /// Streams with bytes to send and no send in the kernel: their `SEND`
+    /// goes in just before the next wait, so a tick's writes go as one.
+    to_send: Vec<usize>,
+    /// Sends the kernel holds.
+    sends_in_flight: usize,
+    /// Dropped streams whose queued bytes are still going out.
+    orphans: HashMap<usize, Orphan, BuildIdHasher>,
+    /// Completions taken off the queue outside [`wait`](Self::wait) (by a
+    /// deregistration), handled first by the next wait.
+    backlog: Vec<(u64, i32, u32)>,
+    /// When orphans were last checked against [`ORPHAN_GRACE`].
+    orphans_checked: Option<std::time::Instant>,
     unparker: Arc<EventFd>,
 }
 
@@ -198,6 +345,11 @@ impl UringDriver {
             starved: Vec::new(),
             bufs,
             recvs_in_flight: 0,
+            to_send: Vec::new(),
+            sends_in_flight: 0,
+            orphans: HashMap::default(),
+            orphans_checked: None,
+            backlog: Vec::new(),
             unparker,
         };
         // The unparker is a source like any other, but the reactor never
@@ -209,8 +361,8 @@ impl UringDriver {
         Ok(driver)
     }
 
-    /// Whether streams get completion receives on this ring.
-    pub(crate) fn completion_reads(&self) -> bool {
+    /// Whether streams get completion receives and sends on this ring.
+    pub(crate) fn completion_io(&self) -> bool {
         self.bufs.is_some()
     }
 
@@ -223,8 +375,8 @@ impl UringDriver {
         self.register_fd(token, source.as_raw_fd(), INTEREST, false)
     }
 
-    /// Register a TCP stream. Returns whether its reads come from completion
-    /// receives ([`recv`](Self::recv)) rather than readiness.
+    /// Register a TCP stream. Returns whether it does completion I/O: reads
+    /// from [`recv`](Self::recv), writes through [`send`](Self::send).
     pub(crate) fn register_stream<S: IoSource + ?Sized>(&mut self, token: usize, source: &S) -> io::Result<bool> {
         let completion = self.bufs.is_some();
         let interest = if completion { STREAM_INTEREST } else { INTEREST };
@@ -232,10 +384,11 @@ impl UringDriver {
         Ok(completion)
     }
 
-    fn register_fd(&mut self, token: usize, fd: RawFd, interest: u32, recv: bool) -> io::Result<()> {
+    fn register_fd(&mut self, token: usize, fd: RawFd, interest: u32, completion: bool) -> io::Result<()> {
         self.arm(token, fd, MULTI, interest)?;
-        let recv = recv.then(Box::default);
-        self.sources.insert(token, Armed { fd, interest, failures: 0, recv });
+        let recv = completion.then(Box::default);
+        let send = completion.then(Box::default);
+        self.sources.insert(token, Armed { fd, interest, failures: 0, recv, send });
         Ok(())
     }
 
@@ -254,6 +407,9 @@ impl UringDriver {
     /// runs the deferred cancellation, the same one syscall `epoll_ctl(DEL)`
     /// costs. Tokens never repeat, so a completion still in flight finds no
     /// source and is dropped (its buffer, if any, goes back to the ring).
+    ///
+    /// Bytes still queued to send are not lost: the socket's fd is duplicated
+    /// and the sends carry on as an orphan (see [`ORPHAN_GRACE`]).
     pub(crate) fn deregister(&mut self, token: usize) -> io::Result<()> {
         let Some(armed) = self.sources.remove(&token) else {
             return Ok(());
@@ -271,7 +427,55 @@ impl UringDriver {
         }
         self.cancel(token as u64 | MULTI)?;
         // The cancel always posts a completion of its own, so this returns.
-        self.ring.submit_and_wait(1).map(drop)
+        self.ring.submit_and_wait(1)?;
+        if let Some(send) = armed.send {
+            self.finish_sends(token, armed.fd, send)?;
+        }
+        Ok(())
+    }
+
+    /// The send side of a stream being deregistered: what it queued must still
+    /// reach the peer, as what a closed socket left in its buffer does, even
+    /// if the shard never waits again (a `block_on` that returns).
+    ///
+    /// A send already in the kernel has often completed by now (sends run
+    /// inline at submission): its completion is taken from the queue, and the
+    /// others found with it are kept for the next [`wait`](Self::wait). Then
+    /// the rest is written straight to the socket, as far as it takes it.
+    /// Only what does not fit (a peer that is not reading) is left to an
+    /// orphan, sent as the shard keeps running, for at most [`ORPHAN_GRACE`].
+    fn finish_sends(&mut self, token: usize, fd: RawFd, mut send: Box<Sending>) -> io::Result<()> {
+        if send.armed {
+            let target = token as u64 | SEND;
+            self.backlog.extend(self.ring.completion().map(|c| (c.user_data(), c.result(), c.flags())));
+            if let Some(i) = self.backlog.iter().position(|e| e.0 == target) {
+                let (_, res, _) = self.backlog.remove(i);
+                self.sends_in_flight = self.sends_in_flight.saturating_sub(1);
+                send.completed(res);
+            }
+        }
+        if !send.armed && send.error.is_none() {
+            send.write_direct(fd);
+        }
+        if send.error.is_none() && !send.idle() {
+            // SAFETY: a plain syscall on an fd that is open (the caller
+            // closes it only after this returns).
+            let dup = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
+            // SAFETY: a fresh fd that nothing else owns.
+            let dup = (dup >= 0).then(|| unsafe { OwnedFd::from_raw_fd(dup) });
+            if dup.is_none() {
+                send.pending.clear();
+            }
+            let waiting = !send.armed;
+            self.orphans.insert(token, Orphan { fd: dup, send, since: std::time::Instant::now() });
+            if waiting {
+                self.start_send(token)?;
+            }
+        } else if send.armed {
+            // The kernel still holds its buffer until it completes.
+            self.orphans.insert(token, Orphan { fd: None, send, since: std::time::Instant::now() });
+        }
+        Ok(())
     }
 
     fn cancel(&mut self, target: u64) -> io::Result<()> {
@@ -289,6 +493,139 @@ impl UringDriver {
             .build()
             .user_data(token as u64 | kind);
         self.push(&poll)
+    }
+
+    /// Queue `parts` to send on `token`, up to [`SEND_LIMIT`] queued bytes.
+    ///
+    /// `Some(Ok(n))`: `n` bytes taken (short when the queue is near its
+    /// limit). `Some(Err)` of kind `WouldBlock`: the queue is full; the
+    /// stream's writers wake as sends complete. `Some(Err)` otherwise: an
+    /// earlier send failed. `None`: not a completion stream.
+    pub(crate) fn send(&mut self, token: usize, parts: &[io::IoSlice<'_>]) -> Option<io::Result<usize>> {
+        let s = self.sources.get_mut(&token)?.send.as_deref_mut()?;
+        if let Some(code) = s.error {
+            return Some(Err(io::Error::from_raw_os_error(code)));
+        }
+        // Shut for writing (the shutdown waits for the queue): as a socket would.
+        if matches!(s.shutdown_after, Some(std::net::Shutdown::Write | std::net::Shutdown::Both)) {
+            return Some(Err(io::Error::from_raw_os_error(libc::EPIPE)));
+        }
+        let room = SEND_LIMIT.saturating_sub(s.queued());
+        let total: usize = parts.iter().map(|p| p.len()).sum();
+        if room == 0 && total > 0 {
+            return Some(Err(io::ErrorKind::WouldBlock.into()));
+        }
+        let start = s.idle();
+        let mut took = 0;
+        for part in parts {
+            let n = part.len().min(room - took);
+            s.pending.extend_from_slice(&part[..n]);
+            took += n;
+            if took == room {
+                break;
+            }
+        }
+        if start && took > 0 {
+            self.to_send.push(token);
+        }
+        Some(Ok(took))
+    }
+
+    /// Whether everything written to `token` has been sent: `Some(Ok)` yes
+    /// (or not a completion stream), `Some(Err)` a send failed, `None` not yet.
+    pub(crate) fn send_flushed(&self, token: usize) -> Option<io::Result<()>> {
+        match self.sources.get(&token).and_then(|a| a.send.as_deref()) {
+            None => Some(Ok(())),
+            Some(s) => match s.error {
+                Some(code) => Some(Err(io::Error::from_raw_os_error(code))),
+                None if s.idle() => Some(Ok(())),
+                None => None,
+            },
+        }
+    }
+
+    /// Shut `token`'s socket down once its queued bytes are sent. `false`
+    /// when nothing is queued: the caller shuts it down now.
+    pub(crate) fn shutdown_after_send(&mut self, token: usize, how: std::net::Shutdown) -> bool {
+        match self.sources.get_mut(&token).and_then(|a| a.send.as_deref_mut()) {
+            Some(s) if !s.idle() && s.error.is_none() => {
+                s.shutdown_after = Some(how);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Hand `token`'s next bytes to the kernel, unless a send is already there.
+    fn start_send(&mut self, token: usize) -> io::Result<()> {
+        let Some((Some(fd), s)) = sending(&mut self.sources, &mut self.orphans, token) else {
+            return Ok(());
+        };
+        if s.armed || s.error.is_some() {
+            return Ok(());
+        }
+        if s.in_flight.is_none() {
+            if s.pending.is_empty() {
+                return Ok(());
+            }
+            let next = std::mem::take(&mut s.spare);
+            s.in_flight = Some(std::mem::replace(&mut s.pending, next));
+            s.sent = 0;
+        }
+        let Some(buf) = s.in_flight.as_ref() else { return Ok(()) };
+        let rest = &buf[s.sent..];
+        // At most u32::MAX at once; the rest goes after the completion.
+        let len = u32::try_from(rest.len()).unwrap_or(u32::MAX);
+        let entry = opcode::Send::new(types::Fd(fd), rest.as_ptr(), len)
+            .build()
+            .user_data(token as u64 | SEND);
+        s.armed = true;
+        self.sends_in_flight += 1;
+        self.push(&entry)
+    }
+
+    /// Hand every waiting stream's bytes to the kernel (before a wait).
+    fn start_sends(&mut self) -> io::Result<()> {
+        if self.to_send.is_empty() {
+            return Ok(());
+        }
+        let mut tokens = std::mem::take(&mut self.to_send);
+        for token in tokens.drain(..) {
+            self.start_send(token)?;
+        }
+        if self.to_send.is_empty() {
+            self.to_send = tokens; // keep the allocation
+        }
+        Ok(())
+    }
+
+    /// Give up on orphans older than [`ORPHAN_GRACE`] (checked once a second).
+    fn sweep_orphans(&mut self) -> io::Result<()> {
+        if self.orphans.is_empty() {
+            return Ok(());
+        }
+        let now = std::time::Instant::now();
+        if self.orphans_checked.is_some_and(|t| now.duration_since(t) < Duration::from_secs(1)) {
+            return Ok(());
+        }
+        self.orphans_checked = Some(now);
+        let mut expired = Vec::new();
+        self.orphans.retain(|token, o| {
+            if now.duration_since(o.since) < ORPHAN_GRACE {
+                return true;
+            }
+            o.send.pending.clear();
+            if o.send.armed {
+                expired.push(*token);
+                true // its buffer lives until the cancelled send completes
+            } else {
+                false
+            }
+        });
+        for token in expired {
+            self.cancel(token as u64 | SEND)?;
+        }
+        Ok(())
     }
 
     fn arm_recv(&mut self, token: usize) -> io::Result<()> {
@@ -314,7 +651,8 @@ impl UringDriver {
             // SAFETY: polls and cancels reference no memory, only an fd and a
             // number. A receive names a buffer group, whose memory lives as long
             // as the driver and is freed only once no receive is in flight
-            // (see `Drop`).
+            // (see `Drop`). A send reads a buffer the driver keeps, unmoved,
+            // until its completion (or leaks).
             if unsafe { self.ring.submission().push(entry) }.is_ok() {
                 return Ok(());
             }
@@ -453,6 +791,10 @@ impl UringDriver {
         woke: impl FnOnce(),
         mut on_ready: impl FnMut(Ready),
     ) -> io::Result<()> {
+        self.start_sends()?;
+        self.sweep_orphans()?;
+        // Completions already in hand: report them now rather than block.
+        let timeout = if self.backlog.is_empty() { timeout } else { Some(Duration::ZERO) };
         let waited = match timeout {
             None => self.ring.submit_and_wait(1),
             Some(d) if d.is_zero() => {
@@ -483,17 +825,51 @@ impl UringDriver {
             Err(e) => return Err(e),
         }
 
-        let Self { ring, sources, rearm, starved, bufs, recvs_in_flight, .. } = self;
+        let backlog = std::mem::take(&mut self.backlog);
+        let Self { ring, sources, rearm, starved, bufs, recvs_in_flight, to_send, sends_in_flight, orphans, .. } = self;
         let mut gave = false;
-        for cqe in ring.completion() {
-            let data = cqe.user_data();
+        let completions = backlog.into_iter().chain(ring.completion().map(|c| (c.user_data(), c.result(), c.flags())));
+        for (data, res, flags) in completions {
             let kind = data & !TOKEN_MASK;
             if kind == INTERNAL {
                 continue;
             }
             let token = (data & TOKEN_MASK) as usize;
-            let (res, flags) = (cqe.result(), cqe.flags());
             let more = cqueue::more(flags);
+
+            if kind == SEND {
+                *sends_in_flight = sends_in_flight.saturating_sub(1);
+                let registered = sources.contains_key(&token);
+                let Some((fd, s)) = sending(sources, orphans, token) else { continue };
+                s.completed(res);
+                if s.error.is_none() && !s.idle() {
+                    to_send.push(token);
+                } else if s.idle() {
+                    if let (Some(how), Some(fd)) = (s.shutdown_after.take(), fd) {
+                        let how = match how {
+                            std::net::Shutdown::Read => libc::SHUT_RD,
+                            std::net::Shutdown::Write => libc::SHUT_WR,
+                            std::net::Shutdown::Both => libc::SHUT_RDWR,
+                        };
+                        // SAFETY: a plain syscall on our open fd.
+                        unsafe { libc::shutdown(fd, how) };
+                    }
+                }
+                if registered {
+                    // Writers waiting for room, or for a flush.
+                    on_ready(Ready {
+                        token: mio::Token(token),
+                        readable: false,
+                        writable: true,
+                        error: false,
+                        read_closed: false,
+                        write_closed: false,
+                    });
+                } else if !s.armed && (s.idle() || s.error.is_some() || fd.is_none()) {
+                    orphans.remove(&token); // closes its fd
+                }
+                continue;
+            }
 
             if kind == RECV {
                 if !more {
@@ -605,35 +981,74 @@ impl Drop for UringDriver {
     /// buffer ring. Cancel everything and wait for it first. Then unregister
     /// the ring, and free its memory only if that is certain to be safe.
     fn drop(&mut self) {
-        let tokens: Vec<(usize, bool)> = self
+        let tokens: Vec<(usize, bool, bool)> = self
             .sources
             .iter()
-            .map(|(t, a)| (*t, a.recv.as_deref().is_some_and(|r| r.state != RecvState::Idle)))
+            .map(|(t, a)| {
+                let receiving = a.recv.as_deref().is_some_and(|r| r.state != RecvState::Idle);
+                let sending = a.send.as_deref().is_some_and(|s| s.armed);
+                (*t, receiving, sending)
+            })
+            .chain(self.orphans.iter().map(|(t, o)| (*t, false, o.send.armed)))
             .collect();
-        for (token, receiving) in tokens {
-            let ok = self.cancel(token as u64 | MULTI).is_ok() && (!receiving || self.cancel(token as u64 | RECV).is_ok());
+        for (token, receiving, sending) in tokens {
+            let ok = (!self.sources.contains_key(&token) || self.cancel(token as u64 | MULTI).is_ok())
+                && (!receiving || self.cancel(token as u64 | RECV).is_ok())
+                && (!sending || self.cancel(token as u64 | SEND).is_ok());
             if !ok {
+                self.leak_send_buffers();
                 return; // leaks the buffer ring, which is safe
             }
         }
+        for (data, _, flags) in std::mem::take(&mut self.backlog) {
+            let kind = data & !TOKEN_MASK;
+            if kind == RECV && !cqueue::more(flags) {
+                self.recvs_in_flight = self.recvs_in_flight.saturating_sub(1);
+            } else if kind == SEND {
+                self.sends_in_flight = self.sends_in_flight.saturating_sub(1);
+            }
+        }
         let _ = self.ring.submit_and_wait(1);
-        // Wait (boundedly) for every receive's last completion.
+        // Wait (boundedly) for every receive's and send's last completion.
         for _ in 0..50 {
             for cqe in self.ring.completion() {
-                if cqe.user_data() & !TOKEN_MASK == RECV && !cqueue::more(cqe.flags()) {
+                let kind = cqe.user_data() & !TOKEN_MASK;
+                if kind == RECV && !cqueue::more(cqe.flags()) {
                     self.recvs_in_flight = self.recvs_in_flight.saturating_sub(1);
+                } else if kind == SEND {
+                    self.sends_in_flight = self.sends_in_flight.saturating_sub(1);
                 }
             }
-            if self.recvs_in_flight == 0 {
+            if self.recvs_in_flight == 0 && self.sends_in_flight == 0 {
                 break;
             }
             let ts = types::Timespec::from(Duration::from_millis(20));
             let args = types::SubmitArgs::new().timespec(&ts);
             let _ = self.ring.submitter().submit_with_args(1, &args);
         }
+        if self.sends_in_flight > 0 {
+            self.leak_send_buffers();
+        }
         if let Some(bufs) = self.bufs.as_mut() {
             if self.recvs_in_flight == 0 && self.ring.submitter().unregister_buf_ring(BGID).is_ok() {
                 bufs.releasable = true;
+            }
+        }
+    }
+}
+
+impl UringDriver {
+    /// Leak every send buffer the kernel may still read: never free memory
+    /// under it.
+    fn leak_send_buffers(&mut self) {
+        let sends = self
+            .sources
+            .values_mut()
+            .filter_map(|a| a.send.as_deref_mut())
+            .chain(self.orphans.values_mut().map(|o| &mut *o.send));
+        for s in sends {
+            if s.armed {
+                std::mem::forget(s.in_flight.take());
             }
         }
     }

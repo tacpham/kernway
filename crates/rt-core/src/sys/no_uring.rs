@@ -20,7 +20,19 @@ impl UringDriver {
         match *self {}
     }
 
-    pub(crate) fn completion_reads(&self) -> bool {
+    pub(crate) fn completion_io(&self) -> bool {
+        match *self {}
+    }
+
+    pub(crate) fn send(&mut self, _token: usize, _parts: &[io::IoSlice<'_>]) -> Option<io::Result<usize>> {
+        match *self {}
+    }
+
+    pub(crate) fn send_flushed(&self, _token: usize) -> Option<io::Result<()>> {
+        match *self {}
+    }
+
+    pub(crate) fn shutdown_after_send(&mut self, _token: usize, _how: std::net::Shutdown) -> bool {
         match *self {}
     }
 
