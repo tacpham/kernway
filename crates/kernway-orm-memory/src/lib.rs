@@ -4,7 +4,7 @@
 //! Not suitable for production (data is lost on restart, no transactions).
 
 use kernway_orm_core::{
-    entity::Entity, error::OrmError, page::Page, query::{AggregateFn, QueryBuilder}, repository::Repository,
+    entity::{ColumnDef, ColumnType, Entity}, error::OrmError, page::Page, query::{AggregateFn, Assign, QueryBuilder}, repository::Repository,
     BoxFuture,
 };
 use serde::{de::DeserializeOwned, Serialize};
@@ -97,6 +97,43 @@ where
             limit: None,
             offset: 0,
         }
+    }
+
+    /// Every matching record changed under one lock: atomic like the SQL statement.
+    fn update_all_sync(&self, changes: &[Assign]) -> Result<u64, OrmError> {
+        if changes.is_empty() {
+            return Err(OrmError::Query("update_all with no changes".into()));
+        }
+        let cols: Vec<&'static ColumnDef> = changes.iter().map(|c| assignable::<T>(c.field())).collect::<Result<_, _>>()?;
+        let mut store = self
+            .store
+            .lock()
+            .map_err(|e| OrmError::Transaction(format!("mutex poisoned: {e}")))?;
+        let mut n = 0;
+        for entity in store.values_mut() {
+            if !self.matches_filters(entity) {
+                continue;
+            }
+            let mut v = serde_json::to_value(&*entity).map_err(|e| OrmError::TypeConversion(e.to_string()))?;
+            let obj = v.as_object_mut().ok_or_else(|| OrmError::TypeConversion("entity must serialize as an object".into()))?;
+            for (change, col) in changes.iter().zip(&cols) {
+                let now = obj.get(col.field).cloned().unwrap_or(serde_json::Value::Null);
+                let new = match change {
+                    Assign::Set(_, text) => typed_value(text, col),
+                    Assign::SetNull(_) => serde_json::Value::Null,
+                    Assign::Add(_, d) => now.as_i64().map(|x| serde_json::Value::from(x + d)).ok_or_else(|| OrmError::TypeConversion(format!("{} is not an integer", col.field)))?,
+                    Assign::AddFloat(_, d) => now.as_f64().and_then(|x| serde_json::Number::from_f64(x + d)).map(serde_json::Value::Number).ok_or_else(|| OrmError::TypeConversion(format!("{} is not a number", col.field)))?,
+                };
+                obj.insert(col.field.to_string(), new);
+            }
+            if let Some(field) = T::version_field() {
+                let next = obj.get(field).and_then(serde_json::Value::as_i64).unwrap_or(0) + 1;
+                obj.insert(field.to_string(), serde_json::Value::from(next));
+            }
+            *entity = serde_json::from_value(v).map_err(|e| OrmError::TypeConversion(e.to_string()))?;
+            n += 1;
+        }
+        Ok(n)
     }
 
     fn collect_items(&self) -> Result<Vec<T>, OrmError> {
@@ -400,6 +437,10 @@ where
         Box::pin(async move { self.fetch_count_sync() })
     }
 
+    fn update_all(self: Box<Self>, changes: Vec<Assign>) -> BoxFuture<'static, Result<u64, OrmError>> {
+        Box::pin(async move { self.update_all_sync(&changes) })
+    }
+
     fn fetch_page(
         self: Box<Self>,
         page: u64,
@@ -683,6 +724,32 @@ where
     }
 }
 
+/// The column an [`Assign`] may write: known, not the key, not the version.
+fn assignable<T: Entity>(field: &str) -> Result<&'static ColumnDef, OrmError> {
+    let col = T::columns()
+        .iter()
+        .find(|c| c.field == field || c.name == field)
+        .ok_or_else(|| OrmError::Query(format!("unknown field '{field}' for entity '{}'", T::table_name())))?;
+    if col.primary_key || T::version_field() == Some(col.field) {
+        return Err(OrmError::Query(format!("update_all cannot assign '{field}': the key and the #[version] are the ORM's")));
+    }
+    Ok(col)
+}
+
+/// A text value as JSON of its column's type (as a SQL backend binds it).
+fn typed_value(text: &str, col: &ColumnDef) -> serde_json::Value {
+    match col.col_type {
+        ColumnType::Integer | ColumnType::BigInt => text.parse::<i64>().map_or_else(|_| text.into(), serde_json::Value::from),
+        ColumnType::Float => text.parse::<f64>().ok().and_then(serde_json::Number::from_f64).map_or_else(|| text.into(), serde_json::Value::Number),
+        ColumnType::Boolean => match text {
+            "true" | "1" => true.into(),
+            "false" | "0" => false.into(),
+            _ => text.into(),
+        },
+        _ => text.into(),
+    }
+}
+
 /// The `#[version]` value of an entity.
 fn version_value<T: Serialize>(entity: &T, field: &str) -> Result<i64, OrmError> {
     serde_json::to_value(entity)
@@ -888,6 +955,23 @@ mod tests {
         title: String,
         #[version]
         version: i64,
+    }
+
+    #[test]
+    fn memory_update_all_is_conditional_and_bumps_the_version() {
+        use kernway_orm_core::query::Assign;
+        let repo = InMemoryRepository::<Doc>::new();
+        let opened = block_on(repo.save(Doc { id: 0, title: "a".into(), version: 0 })).unwrap();
+        let id = opened.id.to_string();
+        let set = |title: &str, when: &str| block_on(repo.query().filter_eq("id", &id).filter_eq("title", when).update_all(vec![Assign::Set("title", title.into())])).unwrap();
+        assert_eq!(set("b", "a"), 1);
+        assert_eq!(set("c", "a"), 0, "the condition no longer holds");
+        let now = block_on(repo.find_by_id(&opened.id)).unwrap().unwrap();
+        assert_eq!((now.title.as_str(), now.version), ("b", 1));
+        assert!(matches!(block_on(repo.save(opened)), Err(OrmError::VersionConflict { current: 1 })));
+        for bad in [vec![Assign::Set("version", "9".into())], vec![Assign::Set("id", "9".into())], vec![Assign::Add("title", 1)], vec![]] {
+            assert!(block_on(repo.query().update_all(bad.clone())).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

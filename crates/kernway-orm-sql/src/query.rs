@@ -5,7 +5,7 @@
 use crate::engine::{col_list, Sql};
 use crate::param::{column_for_field, filter_param, Param};
 use crate::{SqlConn, SqlConnect};
-use kernway_orm_core::{entity::Entity, error::OrmError, page::Page, query::{AggregateFn, QueryBuilder}, spec::Spec, BoxFuture};
+use kernway_orm_core::{entity::{ColumnDef, Entity}, error::OrmError, page::Page, query::{AggregateFn, Assign, QueryBuilder}, spec::Spec, BoxFuture};
 use kernway_wire::Pool;
 use serde::{de::DeserializeOwned, Serialize};
 use std::marker::PhantomData;
@@ -444,6 +444,45 @@ where
                 .ok_or_else(|| OrmError::Query(format!("EXPLAIN plan has none of {keys:?}")))
         })
     }
+    fn update_all(mut self: Box<Self>, changes: Vec<Assign>) -> BoxFuture<'static, Result<u64, OrmError>> {
+        Box::pin(async move {
+            self.take_error()?;
+            if changes.is_empty() {
+                return Err(OrmError::Query("update_all with no changes".into()));
+            }
+            let version = T::version_field().and_then(column_for_field::<T>);
+            let mut q = Sql::new(<C::Sql as SqlConn>::dialect());
+            q.push("UPDATE ").ident(T::table_name()).push(" SET ");
+            for (i, change) in changes.iter().enumerate() {
+                let col = assignable::<T>(change.field())?;
+                if i > 0 {
+                    q.push(", ");
+                }
+                q.ident(col.name).push(" = ");
+                match change {
+                    Assign::Set(f, v) => {
+                        q.param(filter_param::<T>(f, v));
+                    }
+                    Assign::SetNull(_) => {
+                        q.push("NULL");
+                    }
+                    Assign::Add(_, d) => {
+                        q.ident(col.name).push(" + ").param(Param::Int(*d));
+                    }
+                    Assign::AddFloat(_, d) => {
+                        q.ident(col.name).push(" + ").param(Param::Float(*d));
+                    }
+                }
+            }
+            if let Some(v) = version {
+                q.push(", ").ident(v.name).push(" = ").ident(v.name).push(" + 1");
+            }
+            self.where_into(&mut q);
+            let mut g = crate::db::checkout(&self.pool).await?;
+            let r = g.execute(&q.text, &q.params).await;
+            crate::db::settle(&mut g, r)
+        })
+    }
     fn fetch_page(mut self: Box<Self>, page: u64, size: u64) -> BoxFuture<'static, Result<Page<T>, OrmError>> {
         Box::pin(async move {
             self.take_error()?;
@@ -460,6 +499,15 @@ where
 }
 
 /// An aggregate's value as a number (`None` for NULL). Decimals come as text.
+/// The column an [`Assign`] may write: known, not the key, not the version.
+fn assignable<T: Entity>(field: &str) -> Result<&'static ColumnDef, OrmError> {
+    let col = column_for_field::<T>(field).ok_or_else(|| OrmError::Query(format!("unknown field '{field}' for entity '{}'", T::table_name())))?;
+    if col.primary_key || T::version_field() == Some(col.field) {
+        return Err(OrmError::Query(format!("update_all cannot assign '{field}': the key and the #[version] are the ORM's")));
+    }
+    Ok(col)
+}
+
 /// The first `key` in a JSON plan (depth first), as a number — plans give it
 /// as a number or as numeric text.
 fn plan_number(plan: &serde_json::Value, key: &str) -> Option<f64> {

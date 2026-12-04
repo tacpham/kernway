@@ -120,6 +120,55 @@ pub trait QueryBuilder<T: Entity> {
     fn fetch_count_estimate(self: Box<Self>) -> BoxFuture<'static, Result<u64, OrmError>> {
         Box::pin(async { Err(OrmError::Unsupported("fetch_count_estimate".into())) })
     }
+
+    /// Change **every** matching record in one atomic statement, without reading
+    /// it first; returns how many records matched. Limit, offset and order are
+    /// ignored.
+    ///
+    /// The filters are the condition, checked and applied together, so two
+    /// cashiers selling the last item cannot both succeed:
+    ///
+    /// ```ignore
+    /// let sold = repo.query()
+    ///     .filter_eq("id", "42")
+    ///     .filter_gte("stock", "2")
+    ///     .update_all(vec![Assign::Add("stock", -2)])
+    ///     .await?;
+    /// if sold == 0 { /* not enough stock (or no such product) */ }
+    /// ```
+    ///
+    /// No lost update, no version conflict to retry: the database does the
+    /// arithmetic. An entity with a `#[version]` has it bumped too, so a form
+    /// opened before still sees the record as changed. Assigning the primary
+    /// key or the version field is refused. Backends that cannot do this
+    /// refuse ([`OrmError::Unsupported`]).
+    fn update_all(self: Box<Self>, changes: Vec<Assign>) -> BoxFuture<'static, Result<u64, OrmError>> {
+        let _ = changes;
+        Box::pin(async { Err(OrmError::Unsupported("update_all".into())) })
+    }
+}
+
+/// One change in [`QueryBuilder::update_all`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum Assign {
+    /// `field = value` — the value as text, typed by the column as a filter value is.
+    Set(&'static str, String),
+    /// `field = NULL`.
+    SetNull(&'static str),
+    /// `field = field + delta` on an integer column (negative to subtract).
+    Add(&'static str, i64),
+    /// `field = field + delta` on a floating-point column.
+    AddFloat(&'static str, f64),
+}
+
+impl Assign {
+    /// The field this change writes.
+    #[must_use]
+    pub fn field(&self) -> &'static str {
+        match self {
+            Assign::Set(f, _) | Assign::SetNull(f) | Assign::Add(f, _) | Assign::AddFloat(f, _) => f,
+        }
+    }
 }
 
 /// An aggregate over one field ([`QueryBuilder::fetch_aggregates`]).

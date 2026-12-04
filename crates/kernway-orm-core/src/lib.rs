@@ -119,6 +119,6 @@ pub use entity::{ColumnDef, ColumnType, Entity, RelationDef, RelationKind};
 pub use error::OrmError;
 pub use page::Page;
 pub use spec::Spec;
-pub use query::QueryBuilder;
+pub use query::{Assign, QueryBuilder};
 pub use repository::Repository;
 pub use transaction::{Transaction, TransactionalDriver, TxRepository};

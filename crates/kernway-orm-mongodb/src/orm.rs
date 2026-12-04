@@ -29,7 +29,7 @@ use kernway_orm_core::{
     entity::{ColumnDef, ColumnType, Entity},
     error::OrmError,
     page::Page,
-    query::QueryBuilder,
+    query::{Assign, QueryBuilder},
     repository::Repository,
     spec::Spec,
     transaction::{Transaction, TransactionalDriver, TxRepository},
@@ -662,6 +662,48 @@ impl<T: Entity + DeserializeOwned + 'static> QueryBuilder<T> for MongoQuery<T> {
     fn fetch_count(self: Box<Self>) -> BoxFuture<'static, Result<u64, OrmError>> {
         Box::pin(async move { self.store.coll::<T>().count_documents(self.filter()).await.map_err(OrmError::from) })
     }
+    /// One `update` with `$set` / `$unset` / `$inc` (multi): atomic per document.
+    fn update_all(self: Box<Self>, changes: Vec<Assign>) -> BoxFuture<'static, Result<u64, OrmError>> {
+        Box::pin(async move {
+            if changes.is_empty() {
+                return Err(OrmError::Query("update_all with no changes".into()));
+            }
+            let (mut set, mut unset, mut inc) = (Document::new(), Document::new(), Document::new());
+            for change in &changes {
+                let f = change.field();
+                let c = column::<T>(f).ok_or_else(|| OrmError::Query(format!("unknown field '{f}' for entity '{}'", T::table_name())))?;
+                if c.primary_key || T::version_field() == Some(c.field) {
+                    return Err(OrmError::Query(format!("update_all cannot assign '{f}': the key and the #[version] are the ORM's")));
+                }
+                match change {
+                    Assign::Set(_, v) => {
+                        set.insert(c.name, spec_value(Some(c), v));
+                    }
+                    Assign::SetNull(_) => {
+                        unset.insert(c.name, "");
+                    }
+                    Assign::Add(_, d) => {
+                        inc.insert(c.name, Bson::Int64(*d));
+                    }
+                    Assign::AddFloat(_, d) => {
+                        inc.insert(c.name, Bson::Double(*d));
+                    }
+                }
+            }
+            if let Some(v) = T::version_field().and_then(|f| column::<T>(f)) {
+                inc.insert(v.name, Bson::Int64(1));
+            }
+            let mut update = Document::new();
+            for (op, d) in [("$set", set), ("$unset", unset), ("$inc", inc)] {
+                if !d.is_empty() {
+                    update.insert(op, d);
+                }
+            }
+            let r = self.store.coll::<T>().update_many(self.filter(), update, UpdateOptions::default()).await.map_err(OrmError::from)?;
+            Ok(r.matched)
+        })
+    }
+
     /// The collection's metadata count (`estimatedDocumentCount`) — only for
     /// an unfiltered query: MongoDB has no estimate for a filter.
     fn fetch_count_estimate(self: Box<Self>) -> BoxFuture<'static, Result<u64, OrmError>> {

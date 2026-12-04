@@ -10,7 +10,7 @@
 #![allow(missing_docs)]
 
 use kernway_orm_core::{
-    entity::Entity, error::OrmError, query::AggregateFn, spec::Spec, transaction::{Transaction, TransactionalDriver},
+    entity::Entity, error::OrmError, query::{AggregateFn, Assign}, spec::Spec, transaction::{Transaction, TransactionalDriver},
     Driver, SqlDialect,
 };
 use crate::{col, params, Agg, Cmp, Param, SqlConnect, SqlDb, Value};
@@ -144,6 +144,7 @@ pub fn run_all<H: Harness>(h: H) {
         ("raw_binary_values", raw_binary_values::<H>),
         ("unique_violation", unique_violation::<H>),
         ("optimistic_versions", optimistic_versions::<H>),
+        ("atomic_updates", atomic_updates::<H>),
         ("transactions", transactions::<H>),
         ("row_lock_no_lost_update", row_lock_no_lost_update::<H>),
         ("raw_sql", raw_sql::<H>),
@@ -160,6 +161,77 @@ pub fn run_all<H: Harness>(h: H) {
         eprintln!("conformance: {name}");
         scenario(h.clone());
     }
+}
+
+/// `update_all`: a conditional, atomic change — the stock that cannot go negative.
+fn atomic_updates<H: Harness>(h: H) {
+    block(async move {
+        let db = h.connect().await;
+        fresh_table::<Item, H>(&h, &db).await;
+        let repo = db.repository::<Item>();
+        let gel = repo.save(item("gel", 5, 2.5, true, Some("x"))).await.unwrap();
+        let other = repo.save(item("other", 5, 1.0, true, None)).await.unwrap();
+        let id = gel.id.to_string();
+        let sell = |n: i64| {
+            let (repo, id) = (&repo, id.clone());
+            async move {
+                repo.query().filter_eq("id", &id).filter_gte("qty", &n.to_string()).update_all(vec![Assign::Add("qty", -n)]).await.unwrap()
+            }
+        };
+        assert_eq!(sell(2).await, 1);
+        assert_eq!(sell(2).await, 1);
+        assert_eq!(sell(2).await, 0, "only 1 left: the condition refuses, nothing changes");
+        assert_eq!(repo.find_by_id(&gel.id).await.unwrap().unwrap().qty, 1);
+        assert_eq!(repo.find_by_id(&other.id).await.unwrap().unwrap().qty, 5, "the filter bounds the update");
+
+        // Set, null and float arithmetic in one statement.
+        let n = repo
+            .query()
+            .filter_eq("name", "gel")
+            .update_all(vec![Assign::Set("active", "false".into()), Assign::SetNull("note"), Assign::AddFloat("price", 0.25)])
+            .await
+            .unwrap();
+        assert_eq!(n, 1);
+        let now = repo.find_by_id(&gel.id).await.unwrap().unwrap();
+        assert_eq!((now.active, now.note, now.price), (false, None, 2.75));
+        // Everything matching, at once.
+        assert_eq!(repo.query().update_all(vec![Assign::Add("qty", 10)]).await.unwrap(), 2);
+        assert_eq!(repo.find_by_id(&other.id).await.unwrap().unwrap().qty, 15);
+
+        // Refusals: the key, an unknown field, nothing to do.
+        for bad in [vec![Assign::Set("id", "9".into())], vec![Assign::Add("no_such", 1)], vec![]] {
+            assert!(repo.query().update_all(bad.clone()).await.is_err(), "{bad:?}");
+        }
+
+        // Many sellers at once, more demand than stock: exactly the stock is sold.
+        let stocked = repo.save(item("last-ones", 6, 0.0, true, None)).await.unwrap();
+        let sold = std::rc::Rc::new(std::cell::Cell::new(0u64));
+        let finished = std::rc::Rc::new(std::cell::Cell::new(0));
+        for _ in 0..10 {
+            let (db, sold, finished, id) = (db.deref().clone(), sold.clone(), finished.clone(), stocked.id.to_string());
+            rt_core::spawn(async move {
+                let n = db.repository::<Item>().query().filter_eq("id", &id).filter_gte("qty", "1").update_all(vec![Assign::Add("qty", -1)]).await.unwrap();
+                sold.set(sold.get() + n);
+                finished.set(finished.get() + 1);
+            });
+        }
+        let by = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while finished.get() < 10 && std::time::Instant::now() < by {
+            rt_core::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(finished.get(), 10);
+        assert_eq!(sold.get(), 6, "no oversell");
+        assert_eq!(repo.find_by_id(&stocked.id).await.unwrap().unwrap().qty, 0);
+
+        // A #[version]ed record: the update bumps it, so a form opened before is stale.
+        fresh_table::<Doc, H>(&h, &db).await;
+        let docs = db.repository::<Doc>();
+        let opened = docs.save(Doc { id: 0, title: "a".into(), version: 0 }).await.unwrap();
+        docs.query().filter_eq("id", &opened.id.to_string()).update_all(vec![Assign::Set("title", "b".into())]).await.unwrap();
+        assert_eq!(docs.find_by_id(&opened.id).await.unwrap().unwrap().version, 1);
+        assert!(matches!(docs.save(opened).await, Err(OrmError::VersionConflict { current: 1 })));
+        assert!(docs.query().update_all(vec![Assign::Add("version", 5)]).await.is_err(), "the version is the ORM's");
+    });
 }
 
 fn optimistic_versions<H: Harness>(h: H) {

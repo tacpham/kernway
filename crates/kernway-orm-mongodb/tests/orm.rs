@@ -432,6 +432,21 @@ fn optimistic_versions() {
         assert!(matches!(r, Err(OrmError::VersionConflict { current: 1 })), "got {r:?}");
         assert_eq!(repo.find_by_id(&saved.id).await.unwrap().unwrap().title, "moved");
 
+        // update_all: conditional, atomic, and it bumps the version.
+        let fresh = repo.find_by_id(&saved.id).await.unwrap().unwrap();
+        let id = saved.id.to_string();
+        let n = repo.query().filter_eq("id", &id).filter_eq("title", "moved").update_all(vec![kernway_orm_core::Assign::Set("title", "renamed".into())]).await.unwrap();
+        assert_eq!(n, 1);
+        let n = repo.query().filter_eq("id", &id).filter_eq("title", "moved").update_all(vec![kernway_orm_core::Assign::Set("title", "again".into())]).await.unwrap();
+        assert_eq!(n, 0, "the condition no longer holds");
+        let now = repo.find_by_id(&saved.id).await.unwrap().unwrap();
+        assert_eq!((now.title.as_str(), now.ver), ("renamed", fresh.ver + 1));
+        assert!(matches!(repo.save(fresh).await, Err(OrmError::VersionConflict { .. })));
+        let codes2 = db.repository::<VCode>();
+        let before = codes2.find_by_id(&"VN".to_string()).await.unwrap().unwrap();
+        codes2.query().update_all(vec![kernway_orm_core::Assign::Add("ver", 1)]).await.unwrap_err();
+        assert_eq!(codes2.find_by_id(&"VN".to_string()).await.unwrap().unwrap(), before, "the version is the ORM's");
+
         // Row estimates: the collection's metadata count, unfiltered only.
         assert_eq!(repo.query().fetch_count_estimate().await.unwrap(), repo.count().await.unwrap());
         assert!(matches!(repo.query().filter_eq("title", "moved").fetch_count_estimate().await, Err(OrmError::Unsupported(_))));
