@@ -52,9 +52,10 @@ fn an_event_published_on_one_core_reaches_listeners_on_another_by_topic() {
     });
     let (a, b, clients) = listener.join().unwrap();
     assert!(a.contains("event: change\n") && a.contains(r#"data: {"id":"a1"}"#), "{a}");
-    assert!(!a.contains("c9"), "not its topic: {a}");
+    // The data, not a bare "c9": a generated id is hex and may contain those letters.
+    assert!(!a.contains(r#"{"id":"c9"}"#), "not its topic: {a}");
     assert!(a.contains("id: "), "every event gets an id for resume: {a}");
-    assert!(b.contains("a1") && b.contains("c9"), "{b}");
+    assert!(b.contains(r#"{"id":"a1"}"#) && b.contains(r#"{"id":"c9"}"#), "{b}");
     assert_eq!(clients, 2);
 }
 

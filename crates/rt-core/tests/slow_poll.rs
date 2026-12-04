@@ -19,15 +19,17 @@ fn reports_from(thread: &str) -> Vec<SlowPoll> {
 
 #[test]
 fn a_blocking_task_is_reported_and_an_idle_or_yielding_one_is_not() {
-    assert!(rt_core::watch_slow_polls(Duration::from_millis(10), record));
-    assert!(!rt_core::watch_slow_polls(Duration::from_millis(10), record), "starts once");
+    // The threshold sits well above scheduler noise: a loaded CI runner can
+    // stall an ordinary, yielding poll for tens of milliseconds.
+    assert!(rt_core::watch_slow_polls(Duration::from_millis(50), record));
+    assert!(!rt_core::watch_slow_polls(Duration::from_millis(50), record), "starts once");
 
-    // A shard that blocks for 80ms inside one poll.
+    // A shard that blocks for 200ms inside one poll.
     std::thread::Builder::new()
         .name("blocking-shard".into())
         .spawn(|| {
             let ex = Executor::new().unwrap();
-            ex.block_on(async { std::thread::sleep(Duration::from_millis(80)) }).unwrap();
+            ex.block_on(async { std::thread::sleep(Duration::from_millis(200)) }).unwrap();
             // Keep the executor alive but undriven for a while: that is not slow.
             std::thread::sleep(Duration::from_millis(100));
             drop(ex);
@@ -55,14 +57,14 @@ fn a_blocking_task_is_reported_and_an_idle_or_yielding_one_is_not() {
         .join()
         .unwrap();
 
-    std::thread::sleep(Duration::from_millis(50)); // one more sample after both
+    std::thread::sleep(Duration::from_millis(120)); // one more sample after both
 
     let blocking = reports_from("blocking-shard");
     assert_eq!(blocking.len(), 1, "one slow poll, reported once: {blocking:?}");
     assert!(blocking[0].finished);
     assert!(
-        blocking[0].duration >= Duration::from_millis(40),
-        "a lower bound near 80ms, to within a sampling interval: {:?}",
+        blocking[0].duration >= Duration::from_millis(150),
+        "a lower bound near 200ms, to within a sampling interval: {:?}",
         blocking[0].duration
     );
     assert!(reports_from("yielding-shard").is_empty(), "{:?}", reports_from("yielding-shard"));
