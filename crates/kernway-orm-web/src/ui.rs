@@ -30,7 +30,7 @@
 //! contains`). Each client mistake the contract names makes it return a
 //! [`ListError`] (send it as a `400`) that lists every problem. Those mistakes
 //! are: a field not declared sortable or filterable, an unknown operator, a
-//! `page` below 1, `q` without search fields, `aggregate`, a foreign cursor. A
+//! `page` below 1, `q` without search fields, an aggregate not declared, a foreign cursor. A
 //! filter is never dropped silently. A `size` / `limit` above the maximum is
 //! lowered to it, and the response gives the size actually used.
 //! [`ListQuery::fetch`] runs the query. The filters and the free-text search
@@ -50,6 +50,7 @@
 use std::fmt;
 
 use kernway_core::fields::QueryParams;
+use kernway_orm_core::query::AggregateFn;
 use kernway_orm_core::{Entity, OrmError, QueryBuilder, Repository, Spec};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -61,6 +62,7 @@ struct Field {
     field: &'static str,
     sortable: bool,
     filterable: bool,
+    aggregatable: bool,
 }
 
 /// What a list endpoint accepts ([module docs](self)).
@@ -87,14 +89,29 @@ impl ListSpec {
     }
 
     fn mark(mut self, api: &'static str, field: &'static str, sortable: bool, filterable: bool) -> Self {
-        match self.fields.iter_mut().find(|f| f.api == api) {
-            Some(f) => {
-                f.field = field;
-                f.sortable |= sortable;
-                f.filterable |= filterable;
+        let f = self.mark_field(api, field);
+        f.sortable |= sortable;
+        f.filterable |= filterable;
+        self
+    }
+
+    fn mark_field(&mut self, api: &'static str, field: &'static str) -> &mut Field {
+        let i = match self.fields.iter().position(|f| f.api == api) {
+            Some(i) => i,
+            None => {
+                self.fields.push(Field { api, field, sortable: false, filterable: false, aggregatable: false });
+                self.fields.len() - 1
             }
-            None => self.fields.push(Field { api, field, sortable, filterable }),
-        }
+        };
+        let f = &mut self.fields[i];
+        f.field = field;
+        f
+    }
+
+    /// Allow `aggregate=field:sum` (and `avg`, `min`, `max`, `count`) on `field`.
+    #[must_use]
+    pub fn aggregatable(mut self, field: &'static str) -> Self {
+        self.mark_field(field, field).aggregatable = true;
         self
     }
 
@@ -224,6 +241,7 @@ impl ListSpec {
         let mut filters = Vec::new();
         let mut fields = None;
         let mut cursor: Option<String> = None;
+        let mut aggregates = Vec::new();
 
         for (key, value) in params.iter() {
             let (key, value) = (key.to_string(), value.to_string());
@@ -251,7 +269,17 @@ impl ListSpec {
                     }
                 }
                 "cursor" => cursor = Some(value),
-                "aggregate" => bad.push("aggregate is not supported by this endpoint".into()),
+                "aggregate" => {
+                    for term in value.split(',').filter(|t| !t.is_empty()) {
+                        let (name, op) = term.split_once(':').unwrap_or((term, ""));
+                        let field = self.fields.iter().find(|f| f.api == name && f.aggregatable);
+                        match (field, AggregateFn::parse(op)) {
+                            (None, _) => bad.push(format!("cannot aggregate {name:?}")),
+                            (_, None) => bad.push(format!("unknown aggregate {op:?} on {name:?} (sum, avg, min, max, count)")),
+                            (Some(f), Some(agg)) => aggregates.push((f.api, f.field, agg)),
+                        }
+                    }
+                }
                 k if k.starts_with("filter[") => match filter(self, k, &value) {
                     Ok(spec) => filters.push(spec),
                     Err(e) => bad.push(e),
@@ -296,7 +324,7 @@ impl ListSpec {
             Paging::Pages { page: page.unwrap_or(1), size: size.unwrap_or(self.default_size).clamp(1, self.max_size) }
         };
         let search = q.map(|text| (self.search.clone(), text));
-        Ok(ListQuery { paging, sort, filters, search, fields })
+        Ok(ListQuery { paging, sort, filters, search, fields, aggregates })
     }
 }
 
@@ -494,6 +522,8 @@ pub struct ListQuery {
     pub search: Option<(Vec<&'static str>, String)>,
     /// `fields=id,label`, if the client asked for only some columns.
     pub fields: Option<Vec<String>>,
+    /// `aggregate=total:sum,…`: `(API name, entity field, function)`.
+    pub aggregates: Vec<(&'static str, &'static str, AggregateFn)>,
 }
 
 impl ListQuery {
@@ -519,8 +549,29 @@ impl ListQuery {
         query
     }
 
-    /// Run the request against `repo`: the page of rows and the total matching.
+    /// Run the request against `repo`: the page of rows, the total matching, and
+    /// the requested aggregates over every matching row.
     pub async fn fetch<T: Entity + Serialize>(&self, repo: &dyn Repository<T>) -> Result<ListPage<T>, OrmError> {
+        let mut page = self.fetch_rows(repo).await?;
+        if !self.aggregates.is_empty() {
+            let mut query = repo.query();
+            if let Some(spec) = self.spec() {
+                query = query.filter_spec(spec);
+            }
+            let values = query.fetch_aggregates(self.aggregates.iter().map(|(_, f, a)| (*f, *a)).collect()).await?;
+            let mut out = Map::new();
+            for ((api, _, agg), v) in self.aggregates.iter().zip(values) {
+                let entry = out.entry(api.to_string()).or_insert_with(|| Value::Object(Map::new()));
+                if let Value::Object(m) = entry {
+                    m.insert(agg.name().into(), v.and_then(serde_json::Number::from_f64).map_or(Value::Null, Value::Number));
+                }
+            }
+            page.aggregates = Some(out);
+        }
+        Ok(page)
+    }
+
+    async fn fetch_rows<T: Entity + Serialize>(&self, repo: &dyn Repository<T>) -> Result<ListPage<T>, OrmError> {
         match self.paging.clone() {
             Paging::Pages { page, size } => {
                 let found = self.apply(repo.query()).fetch_page(page - 1, size).await?;
@@ -591,11 +642,14 @@ pub struct ListPage<T> {
     /// Cursor mode: the cursor of the next block, `null` when this was the last.
     #[serde(rename = "nextCursor", skip_serializing_if = "Option::is_none")]
     pub next_cursor: Option<Option<String>>,
+    /// `{ "total": { "sum": 12345 } }` when the request asked for aggregates.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub aggregates: Option<Map<String, Value>>,
 }
 
 impl<T> ListPage<T> {
     fn empty() -> Self {
-        ListPage { items: Vec::new(), total: None, page: None, size: None, offset: None, limit: None, next_cursor: None }
+        ListPage { items: Vec::new(), total: None, page: None, size: None, offset: None, limit: None, next_cursor: None, aggregates: None }
     }
 
     /// The same page with each row converted (entity → API record, `{id, label}`…).
@@ -608,6 +662,7 @@ impl<T> ListPage<T> {
             offset: self.offset,
             limit: self.limit,
             next_cursor: self.next_cursor,
+            aggregates: self.aggregates,
         }
     }
 }
@@ -639,6 +694,7 @@ mod tests {
             .filterable("qty")
             .filterable("status")
             .search(&["code", "name"])
+            .aggregatable("qty")
             .max_size(100)
     }
 
@@ -712,6 +768,18 @@ mod tests {
             let refused = spec().parse(&q(&[("sort", other), ("cursor", &next)])).unwrap_err().to_string();
             assert!(refused.contains("another sort"), "{refused}");
         }
+    }
+
+    #[test]
+    fn aggregates_cover_every_matching_row_not_just_the_page() {
+        let repo = seed();
+        let query = spec().parse(&q(&[("filter[status]", "active"), ("size", "1"), ("aggregate", "qty:sum,qty:max")])).unwrap();
+        let page = block_on(query.fetch(&*repo)).unwrap();
+        assert_eq!(page.items.len(), 1);
+        let json = serde_json::to_value(&page).unwrap();
+        assert_eq!(json["aggregates"], serde_json::json!({ "qty": { "sum": 25.0, "max": 9.0 } }), "5+5+9+1+5 over the 5 active rows");
+        let refused = spec().parse(&q(&[("aggregate", "code:sum,qty:median")])).unwrap_err().to_string();
+        assert!(refused.contains("cannot aggregate \"code\"") && refused.contains("unknown aggregate \"median\""), "{refused}");
     }
 
     #[test]

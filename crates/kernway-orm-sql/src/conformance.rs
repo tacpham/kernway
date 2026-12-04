@@ -10,7 +10,7 @@
 #![allow(missing_docs)]
 
 use kernway_orm_core::{
-    entity::Entity, error::OrmError, spec::Spec, transaction::{Transaction, TransactionalDriver},
+    entity::Entity, error::OrmError, query::AggregateFn, spec::Spec, transaction::{Transaction, TransactionalDriver},
     Driver, SqlDialect,
 };
 use crate::{col, params, Agg, Cmp, Param, SqlConnect, SqlDb, Value};
@@ -300,6 +300,19 @@ fn query_builder<H: Harness>(h: H) {
         assert!(repo.query().filter_eq("no_such_field", "1").fetch_all().await.is_err(), "unknown field is an error");
         // A filter value is a bound parameter, never SQL.
         assert_eq!(repo.query().filter_eq("name", "x' OR '1'='1").fetch_count().await.unwrap(), 0);
+        // Aggregates over every matching row, whatever the window.
+        let aggs = repo
+            .query()
+            .filter_gt("qty", "10")
+            .order_by_asc("qty")
+            .limit(2)
+            .fetch_aggregates(vec![("qty", AggregateFn::Sum), ("qty", AggregateFn::Avg), ("qty", AggregateFn::Min), ("qty", AggregateFn::Max), ("note", AggregateFn::Count), ("price", AggregateFn::Sum)])
+            .await
+            .unwrap();
+        assert_eq!(aggs, [Some(155.0), Some(15.5), Some(11.0), Some(20.0), Some(7.0), Some(232.5)]);
+        let none = repo.query().filter_gt("qty", "999").fetch_aggregates(vec![("qty", AggregateFn::Sum), ("qty", AggregateFn::Count)]).await.unwrap();
+        assert_eq!(none, [None, Some(0.0)], "no rows: SUM is NULL, COUNT is 0");
+        assert!(repo.query().fetch_aggregates(vec![("no_such_field", AggregateFn::Sum)]).await.is_err());
         // `contains` is literal text: the LIKE wildcards and the escape char are characters.
         for name in ["50% off", "a_b", "say! [now]"] {
             repo.save(Item { id: 0, name: name.into(), qty: 100, price: 0.0, active: false, note: None }).await.unwrap();

@@ -97,4 +97,58 @@ pub trait QueryBuilder<T: Entity> {
         page: u64,
         size: u64,
     ) -> BoxFuture<'static, Result<Page<T>, OrmError>>;
+
+    /// Aggregates over **every** matching record (limit, offset and order are
+    /// ignored), one result per request in order: `None` when there is nothing to
+    /// aggregate (no rows, or only nulls). A table's totals row. Backends that can
+    /// compute them override this; the default refuses ([`OrmError::Unsupported`]).
+    fn fetch_aggregates(
+        self: Box<Self>,
+        requests: Vec<(&'static str, AggregateFn)>,
+    ) -> BoxFuture<'static, Result<Vec<Option<f64>>, OrmError>> {
+        let _ = requests;
+        Box::pin(async { Err(OrmError::Unsupported("fetch_aggregates".into())) })
+    }
+}
+
+/// An aggregate over one field ([`QueryBuilder::fetch_aggregates`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AggregateFn {
+    /// Sum of the values.
+    Sum,
+    /// Mean of the values.
+    Avg,
+    /// Smallest value.
+    Min,
+    /// Largest value.
+    Max,
+    /// Number of non-null values.
+    Count,
+}
+
+impl AggregateFn {
+    /// From its name in an API (`sum`, `avg`, `min`, `max`, `count`).
+    #[must_use]
+    pub fn parse(name: &str) -> Option<Self> {
+        Some(match name {
+            "sum" => Self::Sum,
+            "avg" => Self::Avg,
+            "min" => Self::Min,
+            "max" => Self::Max,
+            "count" => Self::Count,
+            _ => return None,
+        })
+    }
+
+    /// Its name in an API.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Sum => "sum",
+            Self::Avg => "avg",
+            Self::Min => "min",
+            Self::Max => "max",
+            Self::Count => "count",
+        }
+    }
 }

@@ -4,7 +4,7 @@
 //! Not suitable for production (data is lost on restart, no transactions).
 
 use kernway_orm_core::{
-    entity::Entity, error::OrmError, page::Page, query::QueryBuilder, repository::Repository,
+    entity::Entity, error::OrmError, page::Page, query::{AggregateFn, QueryBuilder}, repository::Repository,
     BoxFuture,
 };
 use serde::{de::DeserializeOwned, Serialize};
@@ -401,6 +401,29 @@ where
         size: u64,
     ) -> BoxFuture<'static, Result<Page<T>, OrmError>> {
         Box::pin(async move { self.fetch_page_sync(page, size) })
+    }
+
+    fn fetch_aggregates(
+        self: Box<Self>,
+        requests: Vec<(&'static str, AggregateFn)>,
+    ) -> BoxFuture<'static, Result<Vec<Option<f64>>, OrmError>> {
+        Box::pin(async move {
+            let items = self.collect_items()?;
+            Ok(requests
+                .iter()
+                .map(|(field, agg)| {
+                    let values: Vec<f64> = items.iter().filter_map(|e| raw_field_value(e, field)).filter_map(|v| v.as_f64()).collect();
+                    match agg {
+                        AggregateFn::Count => Some(values.len() as f64),
+                        _ if values.is_empty() => None,
+                        AggregateFn::Sum => Some(values.iter().sum()),
+                        AggregateFn::Avg => Some(values.iter().sum::<f64>() / values.len() as f64),
+                        AggregateFn::Min => values.iter().copied().reduce(f64::min),
+                        AggregateFn::Max => values.iter().copied().reduce(f64::max),
+                    }
+                })
+                .collect())
+        })
     }
 }
 

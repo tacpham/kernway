@@ -5,7 +5,7 @@
 use crate::engine::{col_list, Sql};
 use crate::param::{column_for_field, filter_param, Param};
 use crate::{SqlConn, SqlConnect};
-use kernway_orm_core::{entity::Entity, error::OrmError, page::Page, query::QueryBuilder, spec::Spec, BoxFuture};
+use kernway_orm_core::{entity::Entity, error::OrmError, page::Page, query::{AggregateFn, QueryBuilder}, spec::Spec, BoxFuture};
 use kernway_wire::Pool;
 use serde::{de::DeserializeOwned, Serialize};
 use std::marker::PhantomData;
@@ -373,6 +373,44 @@ where
             self.total().await
         })
     }
+    fn fetch_aggregates(mut self: Box<Self>, requests: Vec<(&'static str, AggregateFn)>) -> BoxFuture<'static, Result<Vec<Option<f64>>, OrmError>> {
+        Box::pin(async move {
+            let cols: Vec<Option<&'static str>> = requests.iter().map(|(f, _)| self.resolve(f)).collect();
+            self.take_error()?;
+            if requests.is_empty() {
+                return Ok(Vec::new());
+            }
+            let mut q = Sql::new(<C::Sql as SqlConn>::dialect());
+            q.push("SELECT ");
+            for (i, ((_, agg), col)) in requests.iter().zip(&cols).enumerate() {
+                if i > 0 {
+                    q.push(", ");
+                }
+                let f = match agg {
+                    AggregateFn::Sum => "SUM(",
+                    AggregateFn::Avg => "AVG(",
+                    AggregateFn::Min => "MIN(",
+                    AggregateFn::Max => "MAX(",
+                    AggregateFn::Count => "COUNT(",
+                };
+                q.push(f).ident(col.unwrap_or_default()).push(")");
+            }
+            q.push(" FROM ").ident(T::table_name());
+            self.where_into(&mut q);
+            let mut out = vec![None; requests.len()];
+            let mut g = crate::db::checkout(&self.pool).await?;
+            let r = g
+                .query_each(&q.text, &q.params, |row| {
+                    for (slot, v) in out.iter_mut().zip(row) {
+                        *slot = number(&v);
+                    }
+                    Ok(())
+                })
+                .await;
+            crate::db::settle(&mut g, r)?;
+            Ok(out)
+        })
+    }
     fn fetch_page(mut self: Box<Self>, page: u64, size: u64) -> BoxFuture<'static, Result<Page<T>, OrmError>> {
         Box::pin(async move {
             self.take_error()?;
@@ -385,5 +423,16 @@ where
             let items = self.rows().await?;
             Ok(Page::new(items, total, page, size))
         })
+    }
+}
+
+/// An aggregate's value as a number (`None` for NULL). Decimals come as text.
+fn number(v: &crate::Value) -> Option<f64> {
+    match v {
+        crate::Value::Int(i) => Some(*i as f64),
+        crate::Value::UInt(u) => Some(*u as f64),
+        crate::Value::Float(f) => Some(*f),
+        crate::Value::Decimal(t) | crate::Value::Text(t) => t.trim().parse().ok(),
+        _ => None,
     }
 }
