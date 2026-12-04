@@ -104,6 +104,14 @@ jobs:
           workspaces: benchmarks/framework-comparison
       - name: Build the three servers and the load driver (release)
         run: cargo build --release
+      # Runners come from a pool of CPU generations, and the ratios move with
+      # it (Dec 2026: actix gained more than Kernway on a faster pool). Name
+      # the machine, so a floor miss can be told apart from a slower Kernway.
+      - name: Runner hardware
+        run: |
+          lscpu | grep -E 'Model name|^CPU\(s\)|MHz|L3' || true
+          uname -r
+          df -hT /tmp | tail -1
       # Each fails the job if Kernway's lead over axum or actix falls below
       # its floor in floors.txt (ratios, so the runner's speed cancels out).
       - name: Interleaved comparison (HTTP)
