@@ -41,7 +41,12 @@ pub struct KeepAliveConfig {
     pub enabled: bool,
     /// How long to wait for the next request before closing an idle connection.
     pub idle_timeout: Duration,
-    /// Most requests to serve on one connection before closing it.
+    /// Most requests to serve on one connection before closing it, so a
+    /// long-lived client is eventually rebalanced across instances. Memory
+    /// does not need it: a connection's read buffer shrinks back after a large
+    /// request. Each recycle costs the client a reconnect — over HTTPS a full
+    /// handshake — so the default is high (100 000) where nginx's
+    /// `keepalive_requests` is 1000.
     pub max_requests: u32,
 }
 
@@ -52,7 +57,7 @@ impl Default for KeepAliveConfig {
             // Long enough for a browser to reuse the connection across a page
             // load, short enough that abandoned sockets do not accumulate.
             idle_timeout: Duration::from_secs(5),
-            max_requests: 1000,
+            max_requests: 100_000,
         }
     }
 }

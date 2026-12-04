@@ -25,8 +25,11 @@ plaintext    0    actix  0.89   0.99      CI 042ffbb
 # (local cb0e7de); the runner then measured three times (a19418a, 41a9380,
 # d1cbc62) and these are the medians of those runs less the 10 % margin. On
 # 4 vCPU small requests over TLS are only level with axum and actix
-# (plaintext 0.95-1.04x axum), not ahead as on plain HTTP. Why is not measured
-# yet (all three use rustls); it is a lead still to win, not a regression.
+# (plaintext 0.95-1.04x axum), not ahead as on plain HTTP. The cause, found
+# later: Kernway recycled each connection after 1000 requests, so the driver
+# made ~2 300 full TLS handshakes in 8 s. With the default raised to 100 000 a
+# local 4-vCPU run measured plaintext 1.21x axum / 1.15x actix, json 1.50x /
+# 1.15x; CI's next runs ratchet these floors up.
 download     1    axum   1.16   1.29      CI median a19418a 41a9380 d1cbc62
 download     1    actix  1.22   1.35      CI median a19418a 41a9380 d1cbc62
 upload       1    axum   0.95   1.06      CI median a19418a 41a9380 d1cbc62

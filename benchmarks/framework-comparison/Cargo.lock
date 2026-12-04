@@ -1155,6 +1155,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "kernway-events"
+version = "0.1.0"
+dependencies = [
+ "kernway-log",
+ "rt-core",
+]
+
+[[package]]
 name = "kernway-http"
 version = "0.1.0"
 dependencies = [
@@ -1167,6 +1175,14 @@ name = "kernway-log"
 version = "0.1.0"
 
 [[package]]
+name = "kernway-scheduler"
+version = "0.1.0"
+dependencies = [
+ "kernway-log",
+ "rt-core",
+]
+
+[[package]]
 name = "kernway-security"
 version = "0.1.0"
 dependencies = [
@@ -1174,6 +1190,7 @@ dependencies = [
  "kernway-codec",
  "kernway-core",
  "kernway-log",
+ "rt-core",
 ]
 
 [[package]]
@@ -1183,8 +1200,10 @@ dependencies = [
  "di-core",
  "kernway-config",
  "kernway-core",
+ "kernway-events",
  "kernway-http",
  "kernway-log",
+ "kernway-scheduler",
  "kernway-security",
  "kernway-static",
  "kernway-tls",

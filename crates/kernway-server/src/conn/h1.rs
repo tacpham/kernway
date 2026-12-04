@@ -40,8 +40,9 @@ use crate::dispatch::*;
 /// - [`ServerLimits::request_timeout`] — the handler;
 /// - [`ServerLimits::write_timeout`] — each part of the response the client
 ///   must take;
-/// - [`KeepAliveConfig::max_requests`] — requests per connection, so buffers
-///   and per-connection state are eventually reclaimed.
+/// - [`KeepAliveConfig::max_requests`] — requests per connection, so a
+///   long-lived client is eventually rebalanced (buffers do not need it: the
+///   read buffer shrinks back after a large request, `settle_read_buf`).
 pub(crate) async fn serve_connection<T: Transport>(
     mut stream: T,
     router: Arc<Router>,
@@ -310,6 +311,19 @@ pub(crate) async fn serve_connection<T: Transport>(
         // Drop this request's bytes; anything left is a pipelined next request
         // and must survive into the following iteration.
         buf.drain(..consumed);
+        settle_read_buf(&mut buf);
+    }
+}
+
+/// A read buffer above this, once a request is done with it, is shrunk back.
+const READ_BUF_KEEP: usize = 4 * READ_CHUNK;
+
+/// After a large request head ballooned `buf`, give the memory back instead of
+/// holding it for the connection's life. Ordinary requests never reach the
+/// threshold, so this costs them nothing.
+fn settle_read_buf(buf: &mut Vec<u8>) {
+    if buf.capacity() > READ_BUF_KEEP && buf.len() <= READ_CHUNK {
+        buf.shrink_to(READ_CHUNK);
     }
 }
 
@@ -1314,6 +1328,18 @@ mod keep_alive_tests {
             waited < Duration::from_secs(3),
             "idle timeout did not fire: {waited:?}"
         );
+    }
+
+    #[test]
+    fn a_ballooned_read_buffer_shrinks_back_and_a_normal_one_is_left_alone() {
+        let mut big = Vec::with_capacity(256 * 1024);
+        big.extend_from_slice(b"GET / HTTP/1.1\r\n");
+        settle_read_buf(&mut big);
+        assert!(big.capacity() <= READ_BUF_KEEP && big.starts_with(b"GET /"), "{}", big.capacity());
+        let mut normal = Vec::with_capacity(READ_CHUNK);
+        let before = normal.as_ptr();
+        settle_read_buf(&mut normal);
+        assert_eq!(normal.as_ptr(), before, "no reallocation on the ordinary path");
     }
 
     #[test]

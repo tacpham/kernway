@@ -713,10 +713,13 @@ Caveats:
   reply, so a stall delays the requests behind it instead of counting against
   them (coordinated omission): the tails are lower bounds, comparable between the
   three servers, not an SLO figure.
-- **Kernway closes a connection after 1000 requests** (`keep_alive.max_requests`,
-  nginx's `keepalive_requests` default too); the driver reconnects, as clients do,
-  and the reconnects are inside Kernway's numbers. axum and actix keep
-  connections open indefinitely by default.
+- **Kernway recycles a connection after 100 000 requests**
+  (`keep_alive.max_requests`); the driver reconnects, as clients do, and the
+  reconnects are inside Kernway's numbers. axum and actix keep connections open
+  indefinitely by default. Until December 2026 the default was nginx's 1000:
+  over HTTPS that is a full handshake every 1000 requests, which on 4 vCPU cost
+  small-request HTTPS its lead (~2 300 reconnects in 8 s, p99 1.1 ms against
+  0.3 ms).
 - The large-body figures are loopback and memory-bandwidth-bound (multi-GB/s):
   they measure per-byte framework overhead, not a disk.
 - A virtualized box under a desktop's background load. Re-run on your own setup
