@@ -9,12 +9,12 @@ license.workspace = true
 kernway-orm-core = { workspace = true }
 kernway-core     = { workspace = true }   # QueryParams
 serde            = { workspace = true }
+serde_json       = { workspace = true }   # ui: selections and filter values are JSON
 
 [dev-dependencies]
 kernway-orm-memory = { workspace = true }
 kernway-orm-macro  = { workspace = true }
 rt-core            = { workspace = true }
-serde_json         = { workspace = true }
 
 [lints]
 workspace = true

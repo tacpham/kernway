@@ -37,6 +37,11 @@
 //! total. The sort always ends on the id, so equal rows keep their order
 //! across pages.
 //!
+//! Bulk actions (`POST /{res}/actions/{a}`) and exports take a [`Selection`];
+//! [`ListSpec::selection`] turns it into one [`Spec`] under the same whitelist,
+//! and the action answers a [`BulkResult`]. Reference fields go out as
+//! [`Reference`] (`{ id, label }`).
+//!
 //! The parts can be used one at a time. [`ListQuery::apply`] adds the query to
 //! a builder you already have. The parsed [`filters`](ListQuery::filters) and
 //! [`sort`](ListQuery::sort) are public fields.
@@ -45,7 +50,8 @@ use std::fmt;
 
 use kernway_core::fields::QueryParams;
 use kernway_orm_core::{Entity, OrmError, QueryBuilder, Repository, Spec};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 
 /// One declared field: its name in the API, its entity field, what it allows.
 #[derive(Debug, Clone)]
@@ -149,8 +155,60 @@ impl ListSpec {
         declared.or((api == self.id).then_some(self.id))
     }
 
+    /// A declared filterable field, or the id (always filterable: pickers fetch the
+    /// labels of chosen values with `filter[id][in]=5,9`).
     fn filterable_field(&self, api: &str) -> Option<&'static str> {
-        self.fields.iter().find(|f| f.api == api && f.filterable).map(|f| f.field)
+        let declared = self.fields.iter().find(|f| f.api == api && f.filterable).map(|f| f.field);
+        declared.or((api == self.id).then_some(self.id))
+    }
+
+    /// The rows a bulk action or export targets (contract section 2.2), as one spec:
+    /// the listed `ids`, or every row matching `q` and `filter` (same whitelist as the
+    /// list) except `except`. A filter the list would refuse is refused here too.
+    pub fn selection(&self, selection: &Selection) -> Result<Spec, ListError> {
+        let id = self.id;
+        let in_ids = |ids: &[Value]| Spec::In(id, ids.iter().map(scalar).collect());
+        match selection {
+            Selection::Ids { ids } => Ok(in_ids(ids)),
+            Selection::All { all, q, filter, except } => {
+                let mut bad = Vec::new();
+                if !*all {
+                    bad.push("\"all\" must be true (or send \"ids\")".to_string());
+                }
+                let mut parts = Vec::new();
+                for (name, cond) in filter {
+                    match cond {
+                        Value::Object(ops) => {
+                            for (op, v) in ops {
+                                match leaf(self, name, op, &as_filter_value(v)) {
+                                    Ok(spec) => parts.push(spec),
+                                    Err(e) => bad.push(e),
+                                }
+                            }
+                        }
+                        v => match leaf(self, name, "eq", &as_filter_value(v)) {
+                            Ok(spec) => parts.push(spec),
+                            Err(e) => bad.push(e),
+                        },
+                    }
+                }
+                match q.as_deref().filter(|q| !q.is_empty()) {
+                    Some(_) if self.search.is_empty() => bad.push("q (search) is not supported by this endpoint".into()),
+                    Some(text) => parts.extend(
+                        self.search.iter().map(|f| Spec::Contains(f, text.to_string())).reduce(|a, b| Spec::Or(Box::new(a), Box::new(b))),
+                    ),
+                    None => {}
+                }
+                if !bad.is_empty() {
+                    return Err(ListError(bad));
+                }
+                if !except.is_empty() {
+                    parts.push(Spec::Not(Box::new(in_ids(except))));
+                }
+                // Nothing to narrow by: every row (`id IS NOT NULL` holds for all).
+                Ok(parts.into_iter().reduce(|a, b| Spec::And(Box::new(a), Box::new(b))).unwrap_or(Spec::IsNotNull(id)))
+            }
+        }
     }
 
     /// Read a list request's (decoded) query parameters.
@@ -232,6 +290,11 @@ fn filter(spec: &ListSpec, key: &str, value: &str) -> Result<Spec, String> {
         "" => "eq",
         r => r.strip_prefix('[').and_then(|r| r.strip_suffix(']')).ok_or_else(|| format!("malformed {key:?}"))?,
     };
+    leaf(spec, name, op, value)
+}
+
+/// One filter condition: `name` must be filterable, `op` known.
+fn leaf(spec: &ListSpec, name: &str, op: &str, value: &str) -> Result<Spec, String> {
     let field = spec.filterable_field(name).ok_or_else(|| format!("cannot filter by {name:?}"))?;
     let v = value.to_string();
     Ok(match op {
@@ -258,6 +321,75 @@ impl fmt::Display for ListError {
 }
 
 impl std::error::Error for ListError {}
+
+/// The rows a bulk action or export applies to (contract section 2.2).
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(untagged)]
+pub enum Selection {
+    /// `{ "ids": [...] }`: exactly these.
+    Ids {
+        /// The ids (numbers or strings).
+        ids: Vec<Value>,
+    },
+    /// `{ "all": true, "q": ..., "filter": {...}, "except": [...] }`: every row
+    /// matching at execution time, except some.
+    All {
+        /// Must be `true`.
+        all: bool,
+        /// Free-text search, as the list's `q`.
+        #[serde(default)]
+        q: Option<String>,
+        /// `{ "status": "active", "total": { "gte": 100 } }`: the list's filters as JSON.
+        #[serde(default)]
+        filter: Map<String, Value>,
+        /// Ids left out.
+        #[serde(default)]
+        except: Vec<Value>,
+    },
+}
+
+/// A JSON id or filter value as the text a [`Spec`] carries.
+fn scalar(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    }
+}
+
+/// A JSON filter value; an array (for `in`) is the list's comma-separated form.
+fn as_filter_value(v: &Value) -> String {
+    match v {
+        Value::Array(items) => items.iter().map(scalar).collect::<Vec<_>>().join(","),
+        other => scalar(other),
+    }
+}
+
+/// What a bulk action answers (`200`): how many rows it did, and each that failed.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct BulkResult {
+    /// Rows the action succeeded on.
+    pub done: u64,
+    /// Rows it failed on, each with a problem (`{ type, title, status, … }`).
+    pub failed: Vec<BulkFailure>,
+}
+
+/// One row a bulk action failed on.
+#[derive(Debug, Clone, Serialize)]
+pub struct BulkFailure {
+    /// The row's id.
+    pub id: Value,
+    /// Why, as an RFC 9457 problem object.
+    pub error: Value,
+}
+
+/// A reference field as the contract returns it: `{ "id": 5, "label": "District 1" }`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Reference<I> {
+    /// The referenced record's id (all the client sends back).
+    pub id: I,
+    /// Its display text.
+    pub label: String,
+}
 
 /// How a request pages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -421,6 +553,38 @@ mod tests {
             block_on(repo.save(Item { id: 0, code: code.into(), name: name.into(), qty, status: status.into() })).unwrap();
         }
         repo
+    }
+
+    #[test]
+    fn a_selection_is_the_ids_or_the_filtered_rows_minus_the_exceptions() {
+        let repo = seed();
+        let rows = |body: serde_json::Value| -> Result<Vec<String>, ListError> {
+            let spec = spec().selection(&serde_json::from_value(body).unwrap())?;
+            let mut found = block_on(repo.query().filter_spec(spec).order_by_asc("id").fetch_all()).unwrap();
+            found.sort_by_key(|i| i.id);
+            Ok(found.into_iter().map(|i| i.code).collect())
+        };
+        assert_eq!(rows(serde_json::json!({ "ids": [1, 3] })).unwrap(), ["A-1", "C-1"]);
+        assert_eq!(
+            rows(serde_json::json!({ "all": true, "filter": { "status": "active", "qty": { "gte": 5 } }, "except": [2] })).unwrap(),
+            ["A-1", "D-1", "F-1"]
+        );
+        assert_eq!(rows(serde_json::json!({ "all": true, "q": "an" })).unwrap(), ["B-1", "D-1"]);
+        assert_eq!(rows(serde_json::json!({ "all": true, "filter": { "code": { "in": ["E-1", "F-1"] } } })).unwrap(), ["E-1", "F-1"]);
+        assert_eq!(rows(serde_json::json!({ "all": true })).unwrap().len(), 6);
+        let refused = rows(serde_json::json!({ "all": true, "filter": { "name": "x", "qty": { "near": 1 } } })).unwrap_err().to_string();
+        assert!(refused.contains("cannot filter by \"name\"") && refused.contains("unknown filter operator \"near\""), "{refused}");
+    }
+
+    #[test]
+    fn the_id_is_always_filterable_so_pickers_can_fetch_labels() {
+        let query = spec().parse(&q(&[("filter[id][in]", "5,9"), ("fields", "id,label")])).unwrap();
+        assert_eq!(query.filters, vec![Spec::In("id", vec!["5".into(), "9".into()])]);
+        assert_eq!(query.fields, Some(vec!["id".to_string(), "label".to_string()]));
+        let r = serde_json::to_value(Reference { id: 5, label: "District 1".into() }).unwrap();
+        assert_eq!(r, serde_json::json!({ "id": 5, "label": "District 1" }));
+        let b = serde_json::to_value(BulkResult { done: 2, failed: vec![BulkFailure { id: "a7".into(), error: serde_json::json!({ "status": 409 }) }] }).unwrap();
+        assert_eq!(b, serde_json::json!({ "done": 2, "failed": [{ "id": "a7", "error": { "status": 409 } }] }));
     }
 
     fn codes(page: &ListPage<Item>) -> Vec<&str> {
