@@ -139,6 +139,8 @@ futures-core = "0.3"
 # (Task, Waker, Executor, Reactor) is hand-written — see docs/design/modules/rt-core.md.
 mio  = { version = "1", features = ["os-poll", "net"] }
 libc = "0.2"
+# io_uring for the Linux completion driver (KEP-0014); only libc beneath.
+io-uring = "0.7"
 
 # Internal crates
 kernway-codec        = { path = "crates/kernway-codec" }

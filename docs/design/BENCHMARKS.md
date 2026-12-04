@@ -684,6 +684,28 @@ and every server lost a third to half of its throughput (actix json 558k → 299
 it is not quoted. Interleaving keeps the comparison fair; absolute numbers need
 a quiet machine — the dedicated CI box is still to come.
 
+### io_uring as a readiness source (KEP-0014 phase 1)
+
+Phase 1 swaps `epoll_wait` for io_uring's multishot `POLL_ADD`, waited on with
+the same `io_uring_enter` that submits new polls. Reads and writes stay direct
+syscalls. It runs only where asked for (`server.io_backend = "uring"`) and
+where the kernel allows it (`--security-opt seccomp=unconfined` in Docker).
+One binary, the driver picked by `KW_SERVER_IO_BACKEND`, 5 interleaved rounds,
+server on 2 cores and the tokio load driver on 2:
+
+| Workload | epoll | io_uring (readiness) |
+|---|---|---|
+| `plaintext` | 680k req/s, 2.93 µs CPU/req | 667k req/s, 2.99 µs CPU/req |
+| `json` | 483k req/s, 4.17 µs CPU/req | 475k req/s, 4.20 µs CPU/req |
+
+This is what the KEP expected: the I/O syscalls per request are unchanged
+(one `recv`, one `writev`), so nothing could get faster. The cost is about 2%,
+within this host's noise. `auto` stays on epoll. Phase 2 (buffer-ring
+receives, batched sends) is where the per-request syscalls go away, and the
+gate in the KEP is measured there. The same run confirmed that the refactor
+left the default path alone: HEAD against the new build, both on epoll,
+plaintext 571k vs 588k and json 495k vs 501k (new build first both times).
+
 ### macOS, natively
 
 Same three servers and driver on the Mac itself (Apple Silicon, 8 performance +

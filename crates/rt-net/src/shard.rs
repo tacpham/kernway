@@ -383,6 +383,9 @@ where
     let executor = Executor::new()?;
     executor.block_on(async move {
         let listener = listener.map(AsyncTcpListener::from_std).transpose()?;
+        if index == 0 {
+            log_io_driver();
+        }
         // After the listener is registered (a bind failure surfaces first) and
         // before the first accept, so shard-local tasks exist by the time the
         // first connection could need them.
@@ -541,6 +544,25 @@ async fn drain(timeout: Duration) -> Abandoned {
     Abandoned {
         connections: connections.active(),
         background: background.active(),
+    }
+}
+
+/// Say which I/O driver the shards run (KEP-0014). A fallback is a warning
+/// with its reason; an explicit choice that was met is info; `auto` on the
+/// readiness driver, the everyday case, stays at debug.
+fn log_io_driver() {
+    let Some(driver) = rt_core::io_driver() else { return };
+    match &driver.fallback {
+        Some(why) => kernway_log::warn!(
+            target: "rt_net",
+            "I/O driver: {} requested, running {} instead: {why}",
+            driver.requested,
+            driver.running
+        ),
+        None if driver.requested == rt_core::IoBackend::Auto => {
+            kernway_log::debug!(target: "rt_net", "I/O driver: {} (auto)", driver.running)
+        }
+        None => kernway_log::info!(target: "rt_net", "I/O driver: {}", driver.running),
     }
 }
 

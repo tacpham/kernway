@@ -86,7 +86,7 @@ to keep.
 | [0011](0011-request-deadlines.md) | Request deadlines — cancel by drop, an explicit Deadline in the request scope | Draft |
 | [0012](0012-scheduled-jobs.md) | Scheduled jobs — one shard runs them, cron in a real time zone, a lease across instances | Draft |
 | [0013](0013-application-events.md) | Application events — typed listeners on the publisher's shard; after-commit is after the await | Draft |
-| [0014](0014-io-backends.md) | I/O backends per platform — io_uring and native IOCP behind the same stream API, epoll/kqueue always there | Draft |
+| [0014](0014-io-backends.md) | I/O backends per platform — io_uring and native IOCP behind the same stream API, epoll/kqueue always there | Accepted |
 
 ## The first two are different from the rest
 

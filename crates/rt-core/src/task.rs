@@ -35,6 +35,22 @@ pub type TaskId = usize;
 /// park so the loop re-polls the blocked-on future.
 pub(crate) const MAIN_TASK: TaskId = usize::MAX;
 
+/// Interrupts a shard's I/O wait from any thread: `mio`'s waker for the
+/// readiness driver, an eventfd the ring polls for io_uring.
+pub(crate) enum Unparker {
+    Readiness(mio::Waker),
+    Uring(std::sync::Arc<crate::sys::EventFd>),
+}
+
+impl Unparker {
+    pub(crate) fn wake(&self) -> std::io::Result<()> {
+        match self {
+            Self::Readiness(waker) => waker.wake(),
+            Self::Uring(eventfd) => eventfd.wake(),
+        }
+    }
+}
+
 /// Cross-thread half of a shard: the wake queue plus the means to interrupt a
 /// reactor that is parked inside `poll()`.
 pub(crate) struct Shared {
@@ -42,8 +58,8 @@ pub(crate) struct Shared {
     /// because the same-thread case is uncontended and this is not yet the
     /// measured bottleneck — revisit with the v0.2 echo benchmark.
     ready: Mutex<VecDeque<TaskId>>,
-    /// Wakes a reactor blocked in `mio::Poll::poll`.
-    unparker: mio::Waker,
+    /// Wakes a reactor blocked waiting for I/O.
+    unparker: Unparker,
     /// `true` while the reactor is parked — lets same-thread wakes skip the
     /// `unparker.wake()` syscall entirely.
     parked: AtomicBool,
@@ -54,7 +70,7 @@ pub(crate) struct Shared {
 }
 
 impl Shared {
-    pub(crate) fn new(unparker: mio::Waker) -> Self {
+    pub(crate) fn new(unparker: Unparker) -> Self {
         Self {
             ready: Mutex::new(VecDeque::new()),
             unparker,
@@ -224,7 +240,7 @@ mod tests {
 
     fn shared() -> Arc<Shared> {
         let poll = mio::Poll::new().unwrap();
-        let unparker = mio::Waker::new(poll.registry(), mio::Token(0)).unwrap();
+        let unparker = Unparker::Readiness(mio::Waker::new(poll.registry(), mio::Token(0)).unwrap());
         // The `Poll` is dropped here; `mio::Waker` keeps its own handle alive,
         // which is all these queue-level tests need.
         Arc::new(Shared::new(unparker))

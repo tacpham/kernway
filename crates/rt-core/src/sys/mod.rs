@@ -10,6 +10,28 @@ mod linux;
 #[cfg(target_os = "linux")]
 use linux as imp;
 
+// The io_uring driver (KEP-0014). Elsewhere an uninhabited stand-in whose
+// constructor explains why, so the reactor needs no `#[cfg]`.
+#[cfg(target_os = "linux")]
+mod uring;
+#[cfg(not(target_os = "linux"))]
+#[path = "no_uring.rs"]
+mod uring;
+pub(crate) use uring::{EventFd, UringDriver};
+
+/// What a reactor can register: a `mio` source the driver can also reach by
+/// its raw handle (the io_uring driver polls the fd itself). Every `mio`
+/// socket and pipe qualifies.
+#[cfg(unix)]
+pub trait IoSource: mio::event::Source + std::os::fd::AsRawFd {}
+#[cfg(unix)]
+impl<T: mio::event::Source + std::os::fd::AsRawFd + ?Sized> IoSource for T {}
+/// What a reactor can register: any `mio` source.
+#[cfg(not(unix))]
+pub trait IoSource: mio::event::Source {}
+#[cfg(not(unix))]
+impl<T: mio::event::Source + ?Sized> IoSource for T {}
+
 #[cfg(target_vendor = "apple")]
 mod macos;
 #[cfg(target_vendor = "apple")]

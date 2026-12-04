@@ -1,9 +1,9 @@
 ---
 kep: 0014
 title: I/O backends per platform — io_uring and native IOCP behind the same stream API, epoll/kqueue always there
-status: Draft
+status: Accepted
 created: 2026-12-04
-decided:
+decided: 2026-12-04
 ---
 
 # KEP-0014: I/O backends per platform
@@ -299,6 +299,28 @@ driver is opt-in. The measurements go in [BENCHMARKS] either way.
 4. Optional, each behind its own measurement: direct descriptors, `SEND_ZC`
    for large bodies, `IORING_OP_SPLICE`/`READ` for file paths, registered
    send buffers.
+
+**Phase 1 status (2026-12-04): done.** `rt_core::IoBackend` /
+`set_io_backend` / `io_driver`, `server.io_backend` (+ `AppBuilder::io_backend`;
+a value naming no driver refuses to start), the startup log, and the
+`io-uring` CI job are in. The io_uring driver lives in
+`rt-core/src/sys/uring.rs`. Notes from building it:
+
+- **Cancel, don't remove.** `POLL_REMOVE` refuses a poll whose completion work
+  is already queued (`EALREADY`), and leaves it armed. The poll holds a
+  reference to the socket, so the fd closed but the socket did not, and a UDP
+  port stayed bound. `ASYNC_CANCEL` marks the poll and lets that queued work
+  end it.
+- **Deregistering waits.** A queued cancel would leave the socket open (no
+  FIN, port still bound) until the shard next entered the kernel. Closing a
+  ring also cancels asynchronously. So `deregister`, and dropping the driver,
+  submit the cancel and run the deferred work at once. That costs one syscall,
+  the same as `epoll_ctl(DEL)`.
+- **A busy shard's poll is free when nothing is pending.** With
+  `TASKRUN_FLAG`, a non-blocking poll that has nothing to submit and no
+  completion work flagged reads the completion queue without a syscall.
+- Measured as expected, about 2% behind epoll with the same syscalls per
+  request ([BENCHMARKS]). `auto` stays on epoll.
 
 ### Not specified here
 

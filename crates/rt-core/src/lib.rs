@@ -34,6 +34,7 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 pub mod blocking;
+pub mod driver;
 pub mod executor;
 pub mod mailbox;
 pub mod reactor;
@@ -47,12 +48,13 @@ pub mod time;
 pub mod watchdog;
 
 pub use blocking::{spawn_blocking, Blocking};
-pub use executor::{spawn, try_handle, try_with_reactor, with_reactor, Executor, Handle};
+pub use driver::{requested_io_backend, set_io_backend, IoBackend, IoDriver, UnknownIoBackend, IO_BACKEND_ENV};
+pub use executor::{io_driver, spawn, try_handle, try_with_reactor, with_reactor, Executor, Handle};
 pub use mailbox::{mailbox, MailboxReceiver, MailboxSender, TryRecvError, TrySendError};
 pub use reactor::{Direction, Reactor};
 pub use shutdown::{until_shutdown, Shutdown, Until, Waiting};
 pub use state::{Counter, PerShard, SharedMap, Snapshot};
-pub use sys::{default_shard_count, on_interrupt, pin_current_thread_to_core};
+pub use sys::{IoSource, default_shard_count, on_interrupt, pin_current_thread_to_core};
 pub use task::TaskId;
 pub use time::{sleep, timeout, Elapsed};
 pub use watchdog::{watch_slow_polls, SlowPoll};

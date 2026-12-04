@@ -98,6 +98,8 @@ pub mod upload;
 
 pub use app::{AppBuilder, Controller, KeepAliveConfig, KernwayApp};
 pub use limits::ServerLimits;
+/// The I/O driver choice for [`AppBuilder::io_backend`] (KEP-0014).
+pub use rt_core::IoBackend;
 pub use access_log::{AccessFormat, AccessLog};
 pub use middleware::{Middleware, Next};
 pub use router::Router;

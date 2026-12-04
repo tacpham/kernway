@@ -1,16 +1,27 @@
-//! Reactor — I/O readiness on top of `mio::Poll` (epoll / kqueue / IOCP).
+//! Reactor: I/O readiness for one shard, from the driver the platform and
+//! configuration allow (KEP-0014).
 //!
 //! One reactor per shard. It owns the readiness registry: a source registers
 //! once and gets a [`Token`]; each time a future on that source returns
 //! `Pending` it parks its [`Waker`] here, and [`Reactor::poll`] hands the waker
 //! back when the OS reports readiness.
+//!
+//! Readiness comes from one of two drivers, chosen when the reactor is built:
+//! `mio` (`epoll` / `kqueue` / AFD), or io_uring's multishot poll on Linux
+//! (see `sys/uring.rs`). Both deliver the same edge-triggered events, and
+//! everything above the driver (parking, remembered edges, drain counting) is
+//! the same code.
 
 use std::collections::HashMap;
 use std::io;
 use std::task::Waker;
 use std::time::Duration;
 
-use mio::{event::Source, Events, Interest, Poll, Registry, Token};
+use mio::{Events, Interest, Poll, Token};
+
+use crate::driver::{requested_io_backend, IoBackend, IoDriver};
+use crate::sys::{IoSource, UringDriver};
+use crate::task::Unparker;
 
 /// Reserved for the cross-thread unparker — never dispatched to a task waker.
 pub(crate) const UNPARK_TOKEN: Token = Token(0);
@@ -24,13 +35,36 @@ pub enum Direction {
     Write,
 }
 
+/// One readiness report, whichever driver produced it.
+pub(crate) struct Ready {
+    pub(crate) token: Token,
+    pub(crate) readable: bool,
+    pub(crate) writable: bool,
+    pub(crate) error: bool,
+    pub(crate) read_closed: bool,
+    pub(crate) write_closed: bool,
+}
+
+impl Ready {
+    fn from_mio(event: &mio::event::Event) -> Self {
+        Self {
+            token: event.token(),
+            readable: event.is_readable(),
+            writable: event.is_writable(),
+            error: event.is_error(),
+            read_closed: event.is_read_closed(),
+            write_closed: event.is_write_closed(),
+        }
+    }
+}
+
 /// Wakers parked on one registered source.
 #[derive(Default)]
 struct Parked {
     read: Option<Waker>,
     write: Option<Waker>,
     /// A readiness edge that arrived while no waker was parked for that direction.
-    /// `mio` is edge-triggered, so the OS will NOT re-deliver it — we remember it
+    /// Both drivers are edge-triggered, so the OS will NOT re-deliver it — we remember it
     /// and honour it at the next `park`, otherwise the waiter sleeps until its
     /// timeout even though the kernel already has the data. This closes a
     /// lost-wakeup that shows up under concurrent connect→read transitions (a
@@ -48,24 +82,30 @@ struct Parked {
     read_closed: bool,
 }
 
+type ParkedMap = HashMap<Token, Parked, crate::fasthash::BuildIdHasher>;
+
+/// Where readiness comes from. Static dispatch: no `dyn` on the hot path.
+/// The ring's state is boxed: it is several times the size of `mio`'s, and
+/// costs one pointer hop per wait.
+enum Driver {
+    Readiness { poll: Poll, events: Events },
+    Uring(Box<UringDriver>),
+}
+
 /// I/O event demultiplexer for a single shard.
 pub struct Reactor {
-    poll: Poll,
-    events: Events,
-    parked: HashMap<Token, Parked, crate::fasthash::BuildIdHasher>,
+    driver: Driver,
+    parked: ParkedMap,
     /// Token 0 is the unparker, so real sources start at 1.
     next_token: usize,
+    report: IoDriver,
 }
 
 impl Reactor {
-    /// Create a reactor with the given event-buffer capacity.
+    /// Create a reactor with the given event-buffer capacity, on the driver
+    /// [`requested_io_backend`] names.
     pub fn with_capacity(capacity: usize) -> io::Result<Self> {
-        Ok(Self {
-            poll: Poll::new()?,
-            events: Events::with_capacity(capacity),
-            parked: HashMap::default(),
-            next_token: UNPARK_TOKEN.0 + 1,
-        })
+        Self::with_backend(requested_io_backend(), capacity)
     }
 
     /// Create a reactor with a 1024-event buffer.
@@ -73,9 +113,61 @@ impl Reactor {
         Self::with_capacity(1024)
     }
 
-    /// The underlying registry — used to build the shard's unparker.
-    pub fn registry(&self) -> &Registry {
-        self.poll.registry()
+    /// Create a reactor on `backend`, whatever the process-wide choice says.
+    /// A driver that cannot run here falls back to the readiness driver;
+    /// [`driver`](Self::driver) says which runs and why.
+    pub fn with_backend(backend: IoBackend, capacity: usize) -> io::Result<Self> {
+        let readiness = || -> io::Result<Driver> {
+            Ok(Driver::Readiness {
+                poll: Poll::new()?,
+                events: Events::with_capacity(capacity),
+            })
+        };
+        let (driver, fallback) = match backend {
+            // No completion driver has passed KEP-0014's gate yet.
+            IoBackend::Auto | IoBackend::Readiness => (readiness()?, None),
+            IoBackend::Uring => {
+                let entries = (capacity.clamp(64, 4096) as u32).next_power_of_two();
+                match UringDriver::new(entries, UNPARK_TOKEN.0) {
+                    Ok(uring) => (Driver::Uring(Box::new(uring)), None),
+                    Err(why) => (readiness()?, Some(why)),
+                }
+            }
+            IoBackend::Iocp => (
+                readiness()?,
+                Some("the IOCP driver is not built yet (KEP-0014 phase 3)".to_owned()),
+            ),
+        };
+        let running = match driver {
+            Driver::Readiness { .. } => IoBackend::Readiness,
+            Driver::Uring(_) => IoBackend::Uring,
+        };
+        Ok(Self {
+            driver,
+            parked: HashMap::default(),
+            next_token: UNPARK_TOKEN.0 + 1,
+            report: IoDriver {
+                requested: backend,
+                running,
+                fallback,
+            },
+        })
+    }
+
+    /// Which driver this reactor runs, what was asked for, and why they differ.
+    pub fn driver(&self) -> &IoDriver {
+        &self.report
+    }
+
+    /// The cross-thread wake-up that interrupts exactly this reactor's wait.
+    pub(crate) fn unparker(&self) -> io::Result<Unparker> {
+        match &self.driver {
+            Driver::Readiness { poll, .. } => Ok(Unparker::Readiness(mio::Waker::new(
+                poll.registry(),
+                UNPARK_TOKEN,
+            )?)),
+            Driver::Uring(uring) => Ok(Unparker::Uring(uring.unparker())),
+        }
     }
 
     /// Register an I/O source and return the token identifying it.
@@ -83,47 +175,58 @@ impl Reactor {
     /// Registers for read **and** write readiness: a socket is typically read
     /// and written by the same task, and re-registering per direction costs an
     /// extra syscall per switch.
-    pub fn register<S: Source + ?Sized>(&mut self, source: &mut S) -> io::Result<Token> {
+    pub fn register<S: IoSource + ?Sized>(&mut self, source: &mut S) -> io::Result<Token> {
         let token = Token(self.next_token);
         self.next_token += 1;
-        self.poll
-            .registry()
-            .register(source, token, Interest::READABLE | Interest::WRITABLE)?;
+        match &mut self.driver {
+            Driver::Readiness { poll, .. } => {
+                poll.registry()
+                    .register(source, token, Interest::READABLE | Interest::WRITABLE)?
+            }
+            Driver::Uring(uring) => uring.register(token.0, source)?,
+        }
         self.parked.insert(token, Parked::default());
         Ok(token)
     }
 
     /// Re-arm an already-registered source's interest.
     ///
-    /// `mio` is edge-triggered: a readiness edge is delivered once and never
+    /// Both drivers are edge-triggered: a readiness edge is delivered once and never
     /// repeated. If it is consumed while no waker is parked (a busy shard polling
     /// the reactor between a socket's read attempts, or the connect→read handoff),
     /// the waiter would sleep on an edge that will never come again. Re-registering
-    /// with `EPOLL_CTL_MOD` re-evaluates the fd and re-delivers current readiness as
-    /// a fresh edge, so a `park` that follows a lost edge still gets woken.
-    pub fn reregister<S: Source + ?Sized>(
+    /// re-evaluates the fd (`EPOLL_CTL_MOD`, or a one-shot io_uring poll) and
+    /// re-delivers current readiness as a fresh edge, so a `park` that follows a
+    /// lost edge still gets woken.
+    pub fn reregister<S: IoSource + ?Sized>(
         &mut self,
         source: &mut S,
         token: Token,
     ) -> io::Result<()> {
-        self.poll
-            .registry()
-            .reregister(source, token, Interest::READABLE | Interest::WRITABLE)
+        match &mut self.driver {
+            Driver::Readiness { poll, .. } => {
+                poll.registry()
+                    .reregister(source, token, Interest::READABLE | Interest::WRITABLE)
+            }
+            Driver::Uring(uring) => uring.reregister(token.0, source),
+        }
     }
 
     /// Drop a source's registration and any wakers parked on it.
     ///
     /// The token is not recycled — `next_token` only moves forward, so a stale
     /// event can never be delivered to a later source that reused the number.
-    pub fn deregister<S: Source + ?Sized>(
+    pub fn deregister<S: IoSource + ?Sized>(
         &mut self,
         source: &mut S,
         token: Token,
     ) -> io::Result<()> {
         self.parked.remove(&token);
-        self.poll.registry().deregister(source)
+        match &mut self.driver {
+            Driver::Readiness { poll, .. } => poll.registry().deregister(source),
+            Driver::Uring(uring) => uring.deregister(token.0),
+        }
     }
-
     /// Park `waker` until `token` is ready in `direction`.
     ///
     /// Replacing an existing waker is correct and expected: only the most recent
@@ -199,55 +302,69 @@ impl Reactor {
     /// sent while the flag is still up is taken for a cross-thread wake and
     /// costs an unpark syscall, though this thread is already awake to see it.
     pub fn poll_then(&mut self, timeout: Option<Duration>, woke: impl FnOnce()) -> io::Result<usize> {
-        let waited = self.poll.poll(&mut self.events, timeout);
-        woke();
-        match waited {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => return Ok(0),
-            Err(e) => return Err(e),
-        }
-
+        let parked = &mut self.parked;
         let mut woken = 0;
-        for event in self.events.iter() {
-            let token = event.token();
-            if token == UNPARK_TOKEN {
-                continue; // the cross-thread unparker; the queue drain handles it
-            }
-            let Some(slot) = self.parked.get_mut(&token) else {
-                continue; // source deregistered between poll and dispatch
-            };
-            // An error/HUP wakes both halves so the task observes the failure on
-            // whichever side it happens to be waiting.
-            let failed = event.is_error() || event.is_read_closed() || event.is_write_closed();
-            if event.is_error() || event.is_read_closed() {
-                slot.read_closed = true;
-            }
-            if event.is_readable() || failed {
-                // Counted even when a waker takes the edge: a stale waker (left by
-                // a cancelled read) must not hide new data from a drained reader.
-                slot.read_edges = slot.read_edges.wrapping_add(1);
-                match slot.read.take() {
-                    Some(w) => {
-                        w.wake();
-                        woken += 1;
-                    }
-                    // No waiter yet — remember the edge so the next `park` honours it
-                    // instead of sleeping on an edge that will never be re-delivered.
-                    None => slot.read_ready = true,
+        match &mut self.driver {
+            Driver::Readiness { poll, events } => {
+                let waited = poll.poll(events, timeout);
+                woke();
+                match waited {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => return Ok(0),
+                    Err(e) => return Err(e),
+                }
+                for event in events.iter() {
+                    woken += dispatch(parked, Ready::from_mio(event));
                 }
             }
-            if event.is_writable() || failed {
-                match slot.write.take() {
-                    Some(w) => {
-                        w.wake();
-                        woken += 1;
-                    }
-                    None => slot.write_ready = true,
-                }
+            Driver::Uring(uring) => {
+                uring.wait(timeout, woke, |ready| woken += dispatch(parked, ready))?;
             }
         }
         Ok(woken)
     }
+}
+
+/// Hand one readiness report to the wakers parked on its source; returns how
+/// many were woken.
+fn dispatch(parked: &mut ParkedMap, event: Ready) -> usize {
+    if event.token == UNPARK_TOKEN {
+        return 0; // the cross-thread unparker; the queue drain handles it
+    }
+    let Some(slot) = parked.get_mut(&event.token) else {
+        return 0; // source deregistered between poll and dispatch
+    };
+    let mut woken = 0;
+    // An error/HUP wakes both halves so the task observes the failure on
+    // whichever side it happens to be waiting.
+    let failed = event.error || event.read_closed || event.write_closed;
+    if event.error || event.read_closed {
+        slot.read_closed = true;
+    }
+    if event.readable || failed {
+        // Counted even when a waker takes the edge: a stale waker (left by
+        // a cancelled read) must not hide new data from a drained reader.
+        slot.read_edges = slot.read_edges.wrapping_add(1);
+        match slot.read.take() {
+            Some(w) => {
+                w.wake();
+                woken += 1;
+            }
+            // No waiter yet — remember the edge so the next `park` honours it
+            // instead of sleeping on an edge that will never be re-delivered.
+            None => slot.read_ready = true,
+        }
+    }
+    if event.writable || failed {
+        match slot.write.take() {
+            Some(w) => {
+                w.wake();
+                woken += 1;
+            }
+            None => slot.write_ready = true,
+        }
+    }
+    woken
 }
 
 #[cfg(test)]
@@ -286,9 +403,48 @@ mod tests {
         unsafe { Waker::from_raw(RawWaker::new(ptr, &VT)) }
     }
 
+    /// One reactor per driver this host can run. A run that asked for
+    /// io_uring (`KW_SERVER_IO_BACKEND=uring`, as CI's io_uring job does) fails
+    /// when it cannot run, instead of passing on `epoll` alone.
+    fn reactors() -> Vec<Reactor> {
+        let mut all = vec![Reactor::with_backend(IoBackend::Readiness, 64).unwrap()];
+        let uring = Reactor::with_backend(IoBackend::Uring, 64).unwrap();
+        if uring.driver().running == IoBackend::Uring {
+            all.push(uring);
+        } else if requested_io_backend() == IoBackend::Uring {
+            panic!("io_uring was requested but cannot run: {:?}", uring.driver().fallback);
+        }
+        all
+    }
+
+    /// A connected pair: a blocking client and a registered non-blocking server end.
+    fn pair(reactor: &mut Reactor) -> (std::net::TcpStream, mio::net::TcpStream, Token) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        server.set_nonblocking(true).unwrap();
+        let mut server = mio::net::TcpStream::from_std(server);
+        let token = reactor.register(&mut server).unwrap();
+        (client, server, token)
+    }
+
+    /// Poll until `hits` reaches `want` or two seconds pass.
+    fn poll_until(reactor: &mut Reactor, hits: &AtomicUsize, want: usize) {
+        for _ in 0..200 {
+            if hits.load(Ordering::SeqCst) >= want {
+                return;
+            }
+            reactor.poll(Some(Duration::from_millis(10))).unwrap();
+        }
+    }
+
+    fn name(reactor: &Reactor) -> IoBackend {
+        reactor.driver().running
+    }
+
     #[test]
     fn tokens_start_after_the_unparker_and_never_repeat() {
-        let mut reactor = Reactor::new().unwrap();
+        for mut reactor in reactors() {
         let mut a = mio::net::TcpListener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
         let mut b = mio::net::TcpListener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
         let ta = reactor.register(&mut a).unwrap();
@@ -301,6 +457,7 @@ mod tests {
         reactor.deregister(&mut a, ta).unwrap();
         let mut c = mio::net::TcpListener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
         assert_ne!(reactor.register(&mut c).unwrap(), ta);
+        }
     }
 
     #[test]
@@ -354,50 +511,155 @@ mod tests {
     #[test]
     fn readable_source_wakes_its_parked_task() {
         use std::io::Write;
-        use std::net::TcpStream;
 
-        let mut reactor = Reactor::new().unwrap();
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
+        for mut reactor in reactors() {
+            let (mut client, _server, token) = pair(&mut reactor);
+            let hits = Arc::new(AtomicUsize::new(0));
+            reactor.park(token, Direction::Read, counting_waker(Arc::clone(&hits)));
 
-        let mut client = TcpStream::connect(addr).unwrap();
-        let (server, _) = listener.accept().unwrap();
-        server.set_nonblocking(true).unwrap();
-        let mut server = mio::net::TcpStream::from_std(server);
+            client.write_all(b"ping").unwrap();
+            poll_until(&mut reactor, &hits, 1);
+            assert_eq!(hits.load(Ordering::SeqCst), 1, "{}: incoming data must wake the reader", name(&reactor));
+        }
+    }
 
-        let token = reactor.register(&mut server).unwrap();
-        let hits = Arc::new(AtomicUsize::new(0));
-        reactor.park(token, Direction::Read, counting_waker(Arc::clone(&hits)));
+    #[test]
+    fn readiness_keeps_coming_after_the_first_edge() {
+        // io_uring's poll is multishot: one arm must report every later arrival,
+        // as epoll's edge-triggered registration does.
+        use std::io::{Read, Write};
 
-        client.write_all(b"ping").unwrap();
-        // Bounded retries: readiness may need more than one poll to surface.
-        for _ in 0..50 {
-            reactor.poll(Some(Duration::from_millis(100))).unwrap();
-            if hits.load(Ordering::SeqCst) > 0 {
-                break;
+        for mut reactor in reactors() {
+            let (mut client, mut server, token) = pair(&mut reactor);
+            for round in 1..=3 {
+                let hits = Arc::new(AtomicUsize::new(0));
+                reactor.park(token, Direction::Read, counting_waker(Arc::clone(&hits)));
+                client.write_all(b"ping").unwrap();
+                poll_until(&mut reactor, &hits, 1);
+                assert_eq!(hits.load(Ordering::SeqCst), 1, "{}: round {round}", name(&reactor));
+                let mut buf = [0u8; 16];
+                while server.read(&mut buf).is_ok() {}
+                reactor.drained(token);
             }
         }
-        assert_eq!(
-            hits.load(Ordering::SeqCst),
-            1,
-            "incoming data must wake the reader"
-        );
+    }
+
+    #[test]
+    fn a_closed_peer_closes_the_read_side() {
+        for mut reactor in reactors() {
+            let (client, _server, token) = pair(&mut reactor);
+            let hits = Arc::new(AtomicUsize::new(0));
+            reactor.park(token, Direction::Read, counting_waker(Arc::clone(&hits)));
+            drop(client);
+            poll_until(&mut reactor, &hits, 1);
+            assert_eq!(hits.load(Ordering::SeqCst), 1, "{}", name(&reactor));
+            assert!(reactor.parked[&token].read_closed, "{}: end of stream is sticky", name(&reactor));
+        }
+    }
+
+    #[test]
+    fn reregister_delivers_current_readiness_again() {
+        for mut reactor in reactors() {
+            let (_client, mut server, token) = pair(&mut reactor);
+            // The registration's writable edge, consumed with no waiter parked.
+            let first = Arc::new(AtomicUsize::new(0));
+            reactor.park(token, Direction::Write, counting_waker(Arc::clone(&first)));
+            poll_until(&mut reactor, &first, 1);
+            assert_eq!(first.load(Ordering::SeqCst), 1, "{}: initial edge", name(&reactor));
+
+            // No new edge: a parked writer sleeps...
+            let second = Arc::new(AtomicUsize::new(0));
+            reactor.park(token, Direction::Write, counting_waker(Arc::clone(&second)));
+            reactor.poll(Some(Duration::from_millis(20))).unwrap();
+            assert_eq!(second.load(Ordering::SeqCst), 0, "{}: no edge, no wake", name(&reactor));
+            // ...until reregister reports the socket's state afresh.
+            reactor.reregister(&mut server, token).unwrap();
+            poll_until(&mut reactor, &second, 1);
+            assert_eq!(second.load(Ordering::SeqCst), 1, "{}: re-delivered", name(&reactor));
+        }
+    }
+
+    #[test]
+    fn a_deregistered_socket_closes_at_once() {
+        // The io_uring poll holds a reference to the socket: if deregistering
+        // left it armed (POLL_REMOVE refuses a poll that just fired), closing
+        // the fd would not close the socket and the port would stay bound.
+        for mut reactor in reactors() {
+            for settle in [false, true] {
+                let mut socket = mio::net::UdpSocket::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+                let addr = socket.local_addr().unwrap();
+                let token = reactor.register(&mut socket).unwrap();
+                if settle {
+                    reactor.poll(Some(Duration::from_millis(5))).unwrap();
+                }
+                reactor.deregister(&mut socket, token).unwrap();
+                drop(socket);
+                assert!(
+                    std::net::UdpSocket::bind(addr).is_ok(),
+                    "{}: the port outlived the socket (settled: {settle})",
+                    name(&reactor)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_unparker_interrupts_an_unbounded_wait() {
+        for mut reactor in reactors() {
+            let unparker = reactor.unparker().unwrap();
+            for _ in 0..3 {
+                let started = std::time::Instant::now();
+                std::thread::scope(|s| {
+                    s.spawn(|| {
+                        std::thread::sleep(Duration::from_millis(20));
+                        unparker.wake().unwrap();
+                    });
+                    // `None` would hang the test on a lost wake; ten seconds
+                    // stands in for "forever" and fails loudly instead.
+                    while started.elapsed() < Duration::from_millis(20) {
+                        reactor.poll(Some(Duration::from_secs(10))).unwrap();
+                    }
+                });
+                assert!(started.elapsed() < Duration::from_secs(5), "{}: the wake was lost", name(&reactor));
+            }
+        }
+    }
+
+    #[test]
+    fn a_driver_that_cannot_run_falls_back_and_says_why() {
+        let iocp = Reactor::with_backend(IoBackend::Iocp, 64).unwrap();
+        assert_eq!(iocp.driver().running, IoBackend::Readiness);
+        assert_eq!(iocp.driver().requested, IoBackend::Iocp);
+        assert!(iocp.driver().fallback.as_deref().unwrap().contains("IOCP"));
+
+        let auto = Reactor::with_backend(IoBackend::Auto, 64).unwrap();
+        assert_eq!(auto.driver().running, IoBackend::Readiness);
+        assert_eq!(auto.driver().fallback, None, "auto choosing readiness is not a fallback");
+
+        let uring = Reactor::with_backend(IoBackend::Uring, 64).unwrap();
+        match uring.driver().running {
+            IoBackend::Uring => assert_eq!(uring.driver().fallback, None),
+            _ => assert!(uring.driver().fallback.is_some(), "a fallback always carries its reason"),
+        }
     }
 
     #[test]
     fn poll_with_no_sources_times_out_cleanly() {
-        let mut reactor = Reactor::new().unwrap();
-        assert_eq!(reactor.poll(Some(Duration::from_millis(1))).unwrap(), 0);
+        for mut reactor in reactors() {
+            assert_eq!(reactor.poll(Some(Duration::from_millis(1))).unwrap(), 0);
+            assert_eq!(reactor.poll(Some(Duration::ZERO)).unwrap(), 0);
+        }
     }
 
     #[test]
     fn events_for_an_unknown_token_are_ignored() {
         // Deregistered mid-flight: dispatch must skip it, not panic.
-        let mut reactor = Reactor::new().unwrap();
-        let mut listener = mio::net::TcpListener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
-        let token = reactor.register(&mut listener).unwrap();
-        reactor.deregister(&mut listener, token).unwrap();
-        assert_eq!(reactor.source_count(), 0);
-        assert_eq!(reactor.poll(Some(Duration::from_millis(1))).unwrap(), 0);
+        for mut reactor in reactors() {
+            let mut listener = mio::net::TcpListener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+            let token = reactor.register(&mut listener).unwrap();
+            reactor.deregister(&mut listener, token).unwrap();
+            assert_eq!(reactor.source_count(), 0);
+            assert_eq!(reactor.poll(Some(Duration::from_millis(1))).unwrap(), 0);
+        }
     }
 }

@@ -104,6 +104,8 @@ pub struct AppBuilder {
     upload: UploadConfig,
     shards: Option<usize>,
     pin_shards: Option<bool>,
+    /// Set with `io_backend`; otherwise read from `server.io_backend` at `build`.
+    io_backend: Option<rt_core::IoBackend>,
     /// Set with `access_log`; otherwise read from `server.access-log` at `build`.
     access_log: Option<crate::access_log::AccessLog>,
     /// Set with `tls_files` / `tls_config`; otherwise read from `server.tls.*` at `build`.
@@ -160,6 +162,7 @@ impl AppBuilder {
             upload: UploadConfig::default(),
             shards: None,
             pin_shards: None,
+            io_backend: None,
             access_log: None,
             #[cfg(feature = "tls")]
             tls: None,
@@ -322,6 +325,19 @@ impl AppBuilder {
     /// core. Turn it on only where the cores are Kernway's alone, and measure.
     pub fn pin_shards(mut self, pin: bool) -> Self {
         self.pin_shards = Some(pin);
+        self
+    }
+
+    /// Choose the I/O driver every shard runs (config key `server.io_backend`:
+    /// `auto`, `epoll` / `readiness`, `uring`, `iocp`; KEP-0014).
+    ///
+    /// `auto` (the default) runs the readiness driver (`epoll`, `kqueue`)
+    /// until a completion driver has been measured to win. `uring` asks for
+    /// io_uring on Linux 6.1+. Where the kernel, a seccomp profile or the
+    /// platform refuses it, shards fall back to the readiness driver and log
+    /// why at startup; the server still starts.
+    pub fn io_backend(mut self, backend: rt_core::IoBackend) -> Self {
+        self.io_backend = Some(backend);
         self
     }
 
@@ -582,6 +598,16 @@ impl AppBuilder {
             .pin_shards
             .or_else(|| config.get_str("server.pin_shards").map(|v| v.trim() == "true"))
             .unwrap_or(false);
+        // A value that names no driver is kept as an error and refused when the
+        // server starts: `build` cannot fail, and a typo must not quietly mean
+        // `auto`.
+        let io_backend = match self.io_backend {
+            Some(b) => Ok(Some(b)),
+            None => config
+                .get_str("server.io_backend")
+                .map(|v| v.parse::<rt_core::IoBackend>())
+                .transpose(),
+        };
         let access_log = self.access_log.take().or_else(|| access_log_from_config(&config));
         #[cfg(feature = "tls")]
         let tls = self.tls.take().or_else(|| crate::tls::TlsSource::from_config(&config));
@@ -637,6 +663,7 @@ impl AppBuilder {
             addr: self.addr,
             shards: self.shards,
             pin_shards,
+            io_backend,
             drain: self.drain,
             shutdown,
             router: Arc::new(self.router),
@@ -816,6 +843,9 @@ pub struct KernwayApp {
     addr: String,
     shards: Option<usize>,
     pin_shards: bool,
+    /// `None`: not configured, so rt-core's default (`KW_SERVER_IO_BACKEND`,
+    /// else `auto`) applies.
+    io_backend: Result<Option<rt_core::IoBackend>, rt_core::UnknownIoBackend>,
     drain: Duration,
     shutdown: Shutdown,
     pub(crate) router: Arc<Router>,
@@ -903,6 +933,18 @@ impl KernwayApp {
             .pin_threads(self.pin_shards);
         if let Some(shards) = self.shards {
             config = config.shards(shards);
+        }
+
+        // Before the shards start: their reactors pick the driver when created.
+        match &self.io_backend {
+            Ok(Some(backend)) => rt_core::set_io_backend(*backend),
+            Ok(None) => {}
+            Err(e) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("server.io_backend: {e}"),
+                ))
+            }
         }
 
         // Before the shards start: only executors created after this are watched.
@@ -1077,6 +1119,32 @@ mod tests {
             app.addr, "127.0.0.1:2222",
             "explicit bind is not overridden by config"
         );
+    }
+
+    /// `server.io_backend` is read at build; code wins over config; a value
+    /// naming no driver refuses to start instead of meaning `auto`.
+    #[test]
+    fn the_io_backend_comes_from_config_and_a_typo_refuses_to_start() {
+        use rt_core::IoBackend;
+        let config = |text: &str| Config::builder().parse(text).build();
+
+        let app = KernwayApp::builder().config(config("server.port = 1")).build();
+        assert_eq!(app.io_backend, Ok(None), "unset: rt-core's default applies");
+        let app = KernwayApp::builder().config(config("server.io_backend = uring")).build();
+        assert_eq!(app.io_backend, Ok(Some(IoBackend::Uring)));
+        let app = KernwayApp::builder()
+            .io_backend(IoBackend::Readiness)
+            .config(config("server.io_backend = uring"))
+            .build();
+        assert_eq!(app.io_backend, Ok(Some(IoBackend::Readiness)), "code wins");
+
+        let app = KernwayApp::builder()
+            .bind("127.0.0.1:0")
+            .config(config("server.io_backend = epol"))
+            .build();
+        let err = app.run_until_shutdown().unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("epol"), "{err}");
     }
 
     /// Shards float by default; config can pin them; code wins over config.

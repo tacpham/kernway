@@ -18,7 +18,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
-use crate::reactor::{Reactor, UNPARK_TOKEN};
+use crate::reactor::Reactor;
 use crate::task::{waker_for, Shared, Task, TaskId, MAIN_TASK};
 use crate::time::Timers;
 use crate::watchdog::Beat;
@@ -305,9 +305,9 @@ impl Executor {
     /// Create an executor and its reactor.
     pub fn new() -> io::Result<Self> {
         let reactor = Reactor::new()?;
-        // The unparker shares the reactor's registry, so a cross-thread wake
-        // interrupts exactly the `poll()` this shard sleeps in.
-        let unparker = mio::Waker::new(reactor.registry(), UNPARK_TOKEN)?;
+        // The unparker belongs to the reactor's driver, so a cross-thread wake
+        // interrupts exactly the wait this shard sleeps in.
+        let unparker = reactor.unparker()?;
         Ok(Self {
             inner: Rc::new(Inner {
                 tasks: RefCell::new(Slab::default()),
@@ -510,6 +510,13 @@ pub(crate) fn try_with_timers<R>(f: impl FnOnce(&mut Timers) -> R) -> Option<R> 
     // (dropping tasks): skipping is right — the heap is going away.
     let mut timers = inner.timers.try_borrow_mut().ok()?;
     Some(f(&mut timers))
+}
+
+/// The I/O driver the current thread's executor runs, or `None` outside an
+/// executor. Shard 0 logs it at startup; tests use it to check that the
+/// driver they asked for is the one that ran.
+pub fn io_driver() -> Option<crate::IoDriver> {
+    try_with_reactor(|r| r.driver().clone())
 }
 
 /// Like [`with_reactor`], but returns `None` instead of panicking when no

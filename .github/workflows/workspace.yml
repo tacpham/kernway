@@ -35,6 +35,27 @@ jobs:
       - name: Every crate's tests
         run: cargo test --workspace --all-features
 
+  # The same I/O suites again with every shard on io_uring (KEP-0014). The
+  # executor test `the_requested_driver_is_the_one_running` fails the job if
+  # the runner's kernel or a seccomp profile made the shards fall back to
+  # epoll, so a fallback cannot pass the job without exercising io_uring.
+  io-uring:
+    name: test (ubuntu, io_uring driver)
+    runs-on: ubuntu-latest
+    env:
+      KW_SERVER_IO_BACKEND: uring
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Kernel and io_uring policy
+        run: uname -r; cat /proc/sys/kernel/io_uring_disabled 2>/dev/null || true
+      - name: Runtime, server, TLS, WebSocket, HTTP client and UDP tests on io_uring
+        run: >-
+          cargo test --all-features
+          -p rt-core -p rt-net -p kernway-server -p kernway-tls
+          -p kernway-ws -p kernway-http-client -p kernway-udp
+
   # The matrix lints with --all-features; a crate built with only its default
   # features (what most dependents get) can still trip on an import or helper
   # that is only used behind a feature. Lint that shape too.
