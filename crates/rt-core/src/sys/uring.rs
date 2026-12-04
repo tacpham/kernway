@@ -248,6 +248,11 @@ struct Recv {
     end: Option<i32>,
     /// The ring ran dry and ended the receive; armed again when buffers return.
     starved: bool,
+    /// The last arrival filled what it was read into (a whole ring buffer, or
+    /// the caller's buffer on a direct read): more is likely waiting in the
+    /// socket. The next read with nothing queued then reads the socket
+    /// directly instead of arming a receive and waiting a shard round for it.
+    hot: bool,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
@@ -637,6 +642,8 @@ impl UringDriver {
         }
         recv.state = RecvState::Armed;
         recv.starved = false;
+        // While the kernel holds a receive the socket is never read directly.
+        recv.hot = false;
         self.recvs_in_flight += 1;
         let entry = opcode::Recv::new(types::Fd(fd), std::ptr::null_mut(), 0)
             .buf_group(BGID)
@@ -706,11 +713,51 @@ impl UringDriver {
             return Some(Ok(n));
         }
         if arm {
+            if let Some(got) = self.recv_hot(token, buf) {
+                return Some(got);
+            }
             if let Err(e) = self.arm_recv(token) {
                 return Some(Err(e));
             }
         }
         None
+    }
+
+    /// A read with nothing queued on a stream that is streaming (see
+    /// [`Recv::hot`]): read the socket directly, as epoll would. A bulk
+    /// transfer then costs one `recv` per buffer, not a receive plus a trip
+    /// through the shard's wait for each 16 KiB. TLS uploads (rustls reads
+    /// record by record) were 37% slower without this. A read that does not
+    /// fill `buf` means the socket is drained: the next read arms a receive,
+    /// with no `recv` that would return `EAGAIN`. `None`: arm a receive.
+    fn recv_hot(&mut self, token: usize, buf: &mut [u8]) -> Option<io::Result<usize>> {
+        let armed = self.sources.get_mut(&token)?;
+        let fd = armed.fd;
+        let recv = armed.recv.as_deref_mut()?;
+        if !recv.hot || recv.state != RecvState::Idle || recv.end.is_some() || !recv.queue.is_empty() {
+            return None;
+        }
+        loop {
+            // SAFETY: `buf` is writable for its length, and no receive is in
+            // the kernel (`Idle`), so nothing else reads this socket.
+            let n = unsafe { libc::recv(fd, buf.as_mut_ptr().cast(), buf.len(), libc::MSG_DONTWAIT) };
+            if let Ok(n) = usize::try_from(n) {
+                recv.hot = n == buf.len();
+                if n == 0 {
+                    recv.end = Some(0);
+                }
+                return Some(Ok(n));
+            }
+            let e = io::Error::last_os_error();
+            match e.raw_os_error() {
+                Some(libc::EINTR) => {}
+                Some(libc::EAGAIN) => {
+                    recv.hot = false;
+                    return None;
+                }
+                _ => return Some(Err(e)),
+            }
+        }
     }
 
     /// Whether the kernel holds a receive for `token`. While it does, reading
@@ -892,6 +939,7 @@ impl UringDriver {
                 let mut closed = false;
                 match (res, bid) {
                     (n, Some(b)) if n > 0 && bufs.owns(b) => {
+                        recv.hot = n as u32 == RECV_BUFFER_SIZE;
                         recv.queue.push_back(Chunk { bid: b, start: 0, end: n as u32 });
                         wake = true;
                     }

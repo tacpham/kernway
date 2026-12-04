@@ -7,7 +7,7 @@
 //! writing still delivers everything before the FIN. A peer that is gone shows
 //! up as an error on a later write or flush.
 
-use std::io::{Read, Write};
+use std::io::Read;
 use std::net::{Shutdown, SocketAddr};
 use std::time::Duration;
 
@@ -119,7 +119,7 @@ fn send_file_goes_after_what_was_written() {
     let head = 5000;
     let file_len = 300 * 1024;
     let data: Vec<u8> = (head..head + file_len).map(byte).collect();
-    std::fs::File::create(&path).unwrap().write_all(&data).unwrap();
+    std::io::Write::write_all(&mut std::fs::File::create(&path).unwrap(), &data).unwrap();
     let (addr, peer) = reader(Duration::from_millis(50));
     Executor::new()
         .unwrap()
@@ -150,8 +150,12 @@ fn send_file_goes_after_what_was_written() {
 fn a_peer_that_reset_shows_as_an_error_on_a_later_write() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
+    let (connected, wait_connected) = std::sync::mpsc::channel::<()>();
     let peer = std::thread::spawn(move || {
         let (s, _) = listener.accept().unwrap();
+        // Reset only once the client has seen its connect finish: a RST
+        // before that fails the connect itself.
+        let _ = wait_connected.recv();
         // RST on close: linger 0.
         let s = socket2_linger_zero(s);
         drop(s);
@@ -160,6 +164,7 @@ fn a_peer_that_reset_shows_as_an_error_on_a_later_write() {
         .unwrap()
         .block_on(async move {
             let mut s = AsyncTcpStream::connect(addr).await.unwrap();
+            connected.send(()).unwrap();
             peer.join().unwrap();
             rt_core::sleep(Duration::from_millis(50)).await;
             for _ in 0..200 {

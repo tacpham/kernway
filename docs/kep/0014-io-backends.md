@@ -375,6 +375,13 @@ gate's +10%, so `auto` stays on epoll ([BENCHMARKS]). Notes:
   does not fit (a peer not reading) becomes an orphan, on a duplicated fd,
   given up after 10 s.
 - `IoDriver::completion_reads` became `completion_io`.
+- **A streaming socket is read directly.** rustls reads record by record, so
+  a TLS upload armed a receive and waited a whole shard round for every
+  16 KiB: 37% slower than epoll. When the last arrival filled its buffer,
+  the next read with nothing queued now calls `recv` itself. It stays on
+  that path while reads come back full, and arms a receive again once one
+  comes back short (the socket is drained). This is epoll's short-read rule,
+  and it brought TLS upload level.
 
 ### Not specified here
 

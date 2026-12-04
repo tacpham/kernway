@@ -748,6 +748,15 @@ binary served 879k requests in 3 s against epoll's 40k. Hosts where syscalls
 cost more (heavier speculative-execution mitigations) should gain more. The
 gate in KEP-0014 (+10%) is not met here, so `auto` stays on epoll.
 
+Over HTTPS, the same setup and 9 rounds: `plaintext` 499k → 511k, `json`
+406k → 414k, `upload` 138 → 147 req/s. `download` swings between about 250
+and 650 req/s on both drivers from round to round (median 273 vs 302 in the
+last run), with equal CPU per request. Before reads of a streaming socket
+went direct, TLS `upload` was 37% slower on io_uring (152 → 96): rustls
+reads record by record, and each 16 KiB record cost a receive and a shard
+round. After that change, plain HTTP measured `plaintext` 547k → 589k,
+`json` 476k → 465k, `upload` 719 → 728, `multipart` 466 → 467.
+
 ### macOS, natively
 
 Same three servers and driver on the Mac itself (Apple Silicon, 8 performance +
