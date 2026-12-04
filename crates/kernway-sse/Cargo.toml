@@ -9,6 +9,8 @@ license.workspace = true
 kernway-core = { workspace = true }
 # For the pub/sub → SSE bridge (a live SSE fed by a message-bus subscription).
 kernway-cache-core = { path = "../kernway-cache-core" }
+# SseHub: one bus subscription task per core, its heartbeat timer and state.
+rt-core = { workspace = true }
 
 [dev-dependencies]
 rt-core = { path = "../rt-core" }

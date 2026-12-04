@@ -929,7 +929,10 @@ dependencies = [
 name = "kernway-nats"
 version = "0.1.0"
 dependencies = [
+ "kernway-cache-core",
+ "kernway-core",
  "kernway-messaging",
+ "kernway-sse",
  "kernway-tls",
  "kernway-wire",
  "ring",
@@ -1166,7 +1169,9 @@ name = "kernway-redis"
 version = "0.1.0"
 dependencies = [
  "kernway-cache-core",
+ "kernway-core",
  "kernway-scheduler",
+ "kernway-sse",
  "kernway-tls",
  "kernway-wire",
  "rt-core",

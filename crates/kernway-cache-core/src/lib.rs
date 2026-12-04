@@ -91,7 +91,7 @@ pub mod async_cache;
 pub use async_cache::AsyncCache;
 pub use cache::{Cache, CacheEntry, CacheManager};
 pub use error::CacheError;
-pub use pubsub::{Message, PubSub, Publisher, Subscriber, Subscription};
+pub use pubsub::{MemoryBroker, Message, PubSub, Publisher, Subscriber, Subscription};
 pub use singleflight::{AsyncSingleFlight, SingleFlight};
 pub use stats::CacheStats;
 pub use ttl::Ttl;

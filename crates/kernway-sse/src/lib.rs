@@ -14,6 +14,9 @@
 //! })
 //! ```
 
+pub mod hub;
+pub use hub::{HubStream, SseHub};
+
 use kernway_core::{
     error::StatusCode,
     response::{IntoResponse, Response},
@@ -82,11 +85,14 @@ impl SseEvent {
     /// Serialize to SSE wire format.
     pub fn to_wire(&self) -> String {
         let mut out = String::new();
+        // A line break in a field would start a new field: an `event` name taken
+        // from user input could otherwise forge `data:` or `id:` lines.
+        let field = |s: &str| s.replace(['\r', '\n'], " ");
         if let Some(id) = &self.id {
-            out.push_str(&format!("id: {}\n", id));
+            out.push_str(&format!("id: {}\n", field(id)));
         }
         if let Some(event) = &self.event {
-            out.push_str(&format!("event: {}\n", event));
+            out.push_str(&format!("event: {}\n", field(event)));
         }
         for line in self.data.lines() {
             out.push_str(&format!("data: {}\n", line));

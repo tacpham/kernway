@@ -9,8 +9,9 @@
 //! The surface is **async and `!Send`**, matching the thread-per-core runtime: a
 //! subscription owns a live connection pinned to its shard, and a publisher is
 //! created per shard from cheap config. Backends live in their own crates
-//! (`kernway-redis` for Redis); this crate only defines the contract and an
-//! in-process broker is a later addition.
+//! (`kernway-redis` for Redis, `kernway-nats` for NATS); this crate defines the
+//! contract and [`MemoryBroker`], an in-process broker for one instance's cores
+//! (and tests).
 //!
 //! ```rust,ignore
 //! // fan out a check-in to every node, then on to clients
@@ -74,3 +75,174 @@ pub trait Subscriber {
 /// both a [`Publisher`] and a [`Subscriber`].
 pub trait PubSub: Publisher + Subscriber {}
 impl<T: Publisher + Subscriber> PubSub for T {}
+
+// --- In-process broker -----------------------------------------------------
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::task::{Poll, Waker};
+
+/// An in-process [`PubSub`]: every subscription in this process to a channel
+/// receives what is published to it, whichever thread (core) either side is on.
+/// For a single-instance deployment — fan-out across its cores without Redis —
+/// and for tests. Cheap to clone (clones share the broker); `Send + Sync`.
+///
+/// Like any pub/sub it is not durable: a message published while nobody is
+/// subscribed is gone. A subscriber more than [`MemoryBroker::with_capacity`]
+/// messages behind (default 4096) loses the oldest, as a slow Redis subscriber
+/// would be disconnected.
+#[derive(Clone)]
+pub struct MemoryBroker {
+    inner: Arc<Mutex<BrokerState>>,
+}
+
+struct BrokerState {
+    channels: HashMap<String, Vec<Weak<Mutex<Inbox>>>>,
+    capacity: usize,
+}
+
+struct Inbox {
+    messages: VecDeque<Message>,
+    waker: Option<Waker>,
+}
+
+impl Default for MemoryBroker {
+    fn default() -> Self {
+        Self::with_capacity(4096)
+    }
+}
+
+impl MemoryBroker {
+    /// An empty broker.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// An empty broker whose subscribers hold at most `capacity` unread messages.
+    #[must_use]
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self { inner: Arc::new(Mutex::new(BrokerState { channels: HashMap::new(), capacity: capacity.max(1) })) }
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, BrokerState> {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Publish without awaiting (the broker never blocks); returns the receivers.
+    pub fn send(&self, channel: &str, payload: &[u8]) -> u64 {
+        let mut state = self.state();
+        let capacity = state.capacity;
+        let Some(subs) = state.channels.get_mut(channel) else { return 0 };
+        let mut delivered = 0;
+        subs.retain(|inbox| {
+            let Some(inbox) = inbox.upgrade() else { return false };
+            let mut inbox = inbox.lock().unwrap_or_else(PoisonError::into_inner);
+            if inbox.messages.len() >= capacity {
+                inbox.messages.pop_front();
+            }
+            inbox.messages.push_back(Message { channel: channel.to_string(), payload: payload.to_vec() });
+            if let Some(w) = inbox.waker.take() {
+                w.wake();
+            }
+            delivered += 1;
+            true
+        });
+        delivered
+    }
+}
+
+impl Publisher for MemoryBroker {
+    fn publish<'a>(&'a self, channel: &'a str, payload: &'a [u8]) -> BoxFuture<'a, Result<u64, CacheError>> {
+        Box::pin(async move { Ok(self.send(channel, payload)) })
+    }
+}
+
+impl Subscriber for MemoryBroker {
+    fn subscribe<'a>(&'a self, channels: &'a [&'a str]) -> BoxFuture<'a, Result<Box<dyn Subscription + 'a>, CacheError>> {
+        Box::pin(async move {
+            let inbox = Arc::new(Mutex::new(Inbox { messages: VecDeque::new(), waker: None }));
+            let mut state = self.state();
+            for channel in channels {
+                state.channels.entry((*channel).to_string()).or_default().push(Arc::downgrade(&inbox));
+            }
+            Ok(Box::new(MemorySubscription { inbox }) as Box<dyn Subscription>)
+        })
+    }
+}
+
+/// A [`MemoryBroker`] subscription; dropping it unsubscribes.
+struct MemorySubscription {
+    inbox: Arc<Mutex<Inbox>>,
+}
+
+impl Subscription for MemorySubscription {
+    fn recv(&mut self) -> BoxFuture<'_, Result<Message, CacheError>> {
+        Box::pin(std::future::poll_fn(|cx| {
+            let mut inbox = self.inbox.lock().unwrap_or_else(PoisonError::into_inner);
+            match inbox.messages.pop_front() {
+                Some(m) => Poll::Ready(Ok(m)),
+                None => {
+                    inbox.waker = Some(cx.waker().clone());
+                    Poll::Pending
+                }
+            }
+        }))
+    }
+}
+
+#[cfg(test)]
+mod memory_tests {
+    use super::*;
+
+    fn block_on<F: Future>(f: F) -> F::Output {
+        let waker = Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+        let mut f = std::pin::pin!(f);
+        loop {
+            if let Poll::Ready(v) = f.as_mut().poll(&mut cx) {
+                return v;
+            }
+            std::thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn subscribers_on_other_threads_receive_what_is_published() {
+        let broker = MemoryBroker::new();
+        let b = broker.clone();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let t = std::thread::spawn(move || {
+            block_on(async {
+                let mut sub = b.subscribe(&["a", "b"]).await.unwrap();
+                ready_tx.send(()).unwrap();
+                let first = sub.recv().await.unwrap();
+                let second = sub.recv().await.unwrap();
+                (first, second)
+            })
+        });
+        ready_rx.recv().unwrap();
+        assert_eq!(broker.send("c", b"nobody"), 0);
+        assert_eq!(broker.send("a", b"1"), 1);
+        assert_eq!(block_on(broker.publish("b", b"2")).unwrap(), 1);
+        let (first, second) = t.join().unwrap();
+        assert_eq!((first.channel.as_str(), first.payload.as_slice()), ("a", &b"1"[..]));
+        assert_eq!((second.channel.as_str(), second.payload.as_slice()), ("b", &b"2"[..]));
+    }
+
+    #[test]
+    fn a_dropped_subscription_unsubscribes_and_a_slow_one_keeps_the_newest() {
+        let broker = MemoryBroker::with_capacity(2);
+        block_on(async {
+            let sub = broker.subscribe(&["x"]).await.unwrap();
+            drop(sub);
+            assert_eq!(broker.send("x", b"gone"), 0);
+            let mut slow = broker.subscribe(&["x"]).await.unwrap();
+            for p in [b"1", b"2", b"3"] {
+                broker.send("x", p);
+            }
+            assert_eq!(slow.recv().await.unwrap().payload, b"2");
+            assert_eq!(slow.recv().await.unwrap().payload, b"3");
+        });
+    }
+}

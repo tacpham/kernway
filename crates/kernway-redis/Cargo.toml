@@ -28,6 +28,11 @@ kernway-scheduler = { workspace = true, optional = true }
 # `RedisJobLock`: scheduled jobs run on one instance across a shared Redis.
 job-lock = ["kernway-scheduler"]
 
+[dev-dependencies]
+# The pub/sub tests drive an SseHub per "instance" over Redis.
+kernway-sse  = { workspace = true }
+kernway-core = { workspace = true }
+
 [lints]
 workspace = true
 

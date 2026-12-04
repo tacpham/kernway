@@ -13,9 +13,18 @@ rt-core           = { workspace = true }
 serde_json        = { workspace = true }
 # Ed25519 for NKey signatures (already in the tree as rustls's provider).
 ring              = "0.17"
+# `NatsPubSub` (feature `pubsub`): core NATS behind the cache-core pub/sub contract.
+kernway-cache-core = { path = "../kernway-cache-core", optional = true }
+
+[features]
+# Core NATS as a fire-and-forget pub/sub backend (SseHub, WebSocket fan-out).
+pubsub = ["kernway-cache-core"]
 
 [dev-dependencies]
 kernway-messaging = { workspace = true, features = ["conformance"] }
+# The pub/sub tests drive an SseHub per "instance" over NATS.
+kernway-sse       = { workspace = true }
+kernway-core      = { workspace = true }
 rt-core           = { workspace = true }
 
 [lints]

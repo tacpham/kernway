@@ -23,8 +23,12 @@
 pub mod client;
 pub mod jetstream;
 pub mod options;
+#[cfg(feature = "pubsub")]
+pub mod pubsub;
 
 pub use client::{Client, Msg, Subscriber};
 pub use jetstream::{parse_ack_subject, AckInfo, JetStream, NatsBroker, NatsConsumer, NatsProducer};
 pub use kernway_messaging::{Broker, Consumer, Delivery, MsgError, OutMessage, Producer, Subscription};
 pub use options::{Auth, Options, TlsOptions};
+#[cfg(feature = "pubsub")]
+pub use pubsub::NatsPubSub;
