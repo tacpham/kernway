@@ -39,6 +39,8 @@ kernway-tls  = { path = "../../crates/kernway-tls" }
 rustls       = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 axum-server  = { version = "0.7", features = ["tls-rustls-no-provider"] }
 rcgen        = { version = "0.13", default-features = false, features = ["ring", "pem"] }
+# The load driver dials HTTPS through tokio (one task per connection).
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
 
 [[bin]]
 name = "serve_kernway"
