@@ -16,7 +16,10 @@ kernway-codec       = { workspace = true, features = ["digest"] }
 rt-net              = { workspace = true }
 kernway-http        = { workspace = true }
 criterion           = { workspace = true }
-kernway-server      = { workspace = true }
+kernway-server      = { workspace = true, features = ["tls"] }
+# tests/wss.rs: a TLS client and certificates minted per run.
+kernway-tls         = { workspace = true }
+rcgen               = { version = "0.13", default-features = false, features = ["ring", "pem"] }
 di-core             = { workspace = true }
 serde_json          = { workspace = true }
 

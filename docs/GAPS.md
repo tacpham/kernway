@@ -17,7 +17,7 @@ hướng dẫn cuối trang.*
 | Refused with a clear error | Asking for it fails at once with an error that names it; nothing hangs or misbehaves. |
 | Built, not verified | The code exists, but the test setup has no server or platform to prove it against. |
 
-**90 gaps** across 15 drivers.
+**89 gaps** across 15 drivers.
 
 | Driver | Features | Gaps |
 |---|---:|---:|
@@ -38,7 +38,7 @@ hướng dẫn cuối trang.*
 | [SQLite](#sqlite) | 49 | — |
 | [SSH and SFTP client](#ssh) | 51 | 10 |
 | [Valkey](#valkey) | 37 | 1 |
-| [WebSocket server (kernway-ws)](#ws) | 26 | 5 |
+| [WebSocket server (kernway-ws)](#ws) | 26 | 4 |
 
 <a id="http-client"></a>
 ## HTTP client
