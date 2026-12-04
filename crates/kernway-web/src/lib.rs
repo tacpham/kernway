@@ -10,6 +10,8 @@ use kernway_core::{
 use serde::{de::DeserializeOwned, Serialize};
 use serde_json::{Map, Value};
 
+pub mod iso;
+
 // ============================================================
 // Json<T> — request extractor + response type
 // ============================================================
