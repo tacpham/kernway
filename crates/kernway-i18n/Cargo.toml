@@ -1,0 +1,20 @@
+[package]
+name        = "kernway-i18n"
+description = "Kernway i18n — message catalogs per locale, fallback chains, placeholders, CLDR plurals, Accept-Language"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+serde_json = { workspace = true }   # catalogs are JSON files, flat or nested
+
+[lints]
+workspace = true
+
+# docs.rs builds with every feature on, so feature-gated items still appear.
+[package.metadata.docs.rs]
+all-features = true

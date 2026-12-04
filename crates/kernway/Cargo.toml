@@ -24,6 +24,7 @@ di-macro       = { workspace = true }
 # Optional — off by default, code and compile cost only when the feature is on.
 kernway-htmx     = { workspace = true, optional = true }   # Htmx, HtmxResponse, Swap
 kernway-security = { workspace = true, optional = true }   # CSRF, headers, sessions, presence
+kernway-i18n     = { workspace = true, optional = true }   # Catalog, plurals, Accept-Language
 
 # Capability features. The first of them: `htmx` is the model every later
 # capability (orm, cache, openapi, a template engine) follows —
@@ -32,6 +33,9 @@ kernway-security = { workspace = true, optional = true }   # CSRF, headers, sess
 default = []
 ## Typed `HX-*` request extraction and response headers (htmx 2.0.x).
 htmx = ["dep:kernway-htmx"]
+## Messages per locale on the server: catalogs (the front end's JSON files),
+## fallback chains, placeholders, CLDR plurals, Accept-Language negotiation.
+i18n = ["dep:kernway-i18n"]
 ## Also read application.yml (in addition to .properties) for configuration.
 yaml = ["kernway-config/yaml"]
 ## Security: CSRF tokens, security headers, and sessions (KEP-0004).

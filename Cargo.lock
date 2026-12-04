@@ -764,6 +764,7 @@ dependencies = [
  "kernway-config",
  "kernway-core",
  "kernway-htmx",
+ "kernway-i18n",
  "kernway-log",
  "kernway-security",
  "kernway-server",
@@ -888,6 +889,13 @@ dependencies = [
  "rt-core",
  "rt-net",
  "rustls",
+ "serde_json",
+]
+
+[[package]]
+name = "kernway-i18n"
+version = "0.1.0"
+dependencies = [
  "serde_json",
 ]
 

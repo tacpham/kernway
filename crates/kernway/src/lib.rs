@@ -64,6 +64,10 @@ pub use kernway_validation::{self, rules as validation_rules, Validate, Validati
 #[cfg(feature = "htmx")]
 pub use kernway_htmx::{Htmx, HtmxResponse, Swap};
 
+// --- i18n: message catalogs per locale (feature = "i18n") ---
+#[cfg(feature = "i18n")]
+pub use kernway_i18n::{self, Catalog};
+
 // --- security: CSRF, headers, sessions (feature = "security") ---
 #[cfg(feature = "security")]
 pub use kernway_security::{csrf, session, SecurityContext, SecurityHeaders};
