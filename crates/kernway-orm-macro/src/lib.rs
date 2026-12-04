@@ -25,6 +25,8 @@ use syn::{
 /// # Field attributes
 /// - `#[id]` — the primary key. Exactly one field must carry it.
 /// - `#[column(name = "...")]` — override the column name.
+/// - `#[version]` — an integer optimistic-lock field (the JPA `@Version`): each
+///   update checks it is unchanged and bumps it; see `Entity::version_field`.
 ///
 /// # Generates
 /// `impl Entity for TheStruct`, supplying `table_name`, `id`, and `columns`.
@@ -61,6 +63,7 @@ pub fn entity(args: TokenStream, input: TokenStream) -> TokenStream {
     let mut id_types = Vec::new();
     let mut columns = Vec::new();
     let mut relations = Vec::new();
+    let mut version_field: Option<String> = None;
 
     for field in fields.iter_mut() {
         let field_ident = match &field.ident {
@@ -97,6 +100,13 @@ pub fn entity(args: TokenStream, input: TokenStream) -> TokenStream {
                     Ok(()) => {}
                     Err(err) => return err.to_compile_error().into(),
                 }
+            } else if attr.path().is_ident("version") {
+                if version_field.is_some() {
+                    return syn::Error::new_spanned(attr, "only one #[version] field per entity")
+                        .to_compile_error()
+                        .into();
+                }
+                version_field = Some(field_name.clone());
             } else if attr.path().is_ident("many_to_one") {
                 // The field is (and stays) the foreign-key column; record the
                 // association as metadata for relational drivers to act on.
@@ -163,6 +173,15 @@ pub fn entity(args: TokenStream, input: TokenStream) -> TokenStream {
         )
     };
 
+    let version_fn = match &version_field {
+        Some(f) => quote! {
+            fn version_field() -> ::core::option::Option<&'static str> {
+                ::core::option::Option::Some(#f)
+            }
+        },
+        None => quote! {},
+    };
+
     let expanded = quote! {
         #item
 
@@ -188,6 +207,8 @@ pub fn entity(args: TokenStream, input: TokenStream) -> TokenStream {
                     ::std::sync::OnceLock::new();
                 RELS.get_or_init(|| vec![#(#relations),*]).as_slice()
             }
+
+            #version_fn
         }
     };
 

@@ -504,14 +504,38 @@ where
     }
 
     fn save_sync(&self, entity: T) -> Result<T, OrmError> {
-        let entity = self.maybe_assign_id(entity)?;
+        let mut entity = self.maybe_assign_id(entity)?;
         let id = entity.id();
         let mut store = self
             .store
             .lock()
             .map_err(|e| OrmError::Transaction(format!("mutex poisoned: {e}")))?;
+        // Optimistic lock: an update must carry the stored version; it is bumped.
+        if let (Some(field), Some(stored)) = (T::version_field(), store.get(&id)) {
+            let (read_at, current) = (version_value(&entity, field)?, version_value(stored, field)?);
+            if read_at != current {
+                return Err(OrmError::VersionConflict { current });
+            }
+            entity = with_version(&entity, field, current + 1)?;
+        }
         store.insert(id, entity.clone());
         Ok(entity)
+    }
+
+    fn delete_versioned_sync(&self, id: &T::Id, version: i64) -> Result<(), OrmError> {
+        let Some(field) = T::version_field() else {
+            return Err(OrmError::Unsupported(format!("{} has no #[version] field", T::table_name())));
+        };
+        let mut store = self
+            .store
+            .lock()
+            .map_err(|e| OrmError::Transaction(format!("mutex poisoned: {e}")))?;
+        let current = version_value(store.get(id).ok_or(OrmError::NotFound)?, field)?;
+        if current != version {
+            return Err(OrmError::VersionConflict { current });
+        }
+        store.remove(id);
+        Ok(())
     }
 
     fn save_all_sync(&self, entities: Vec<T>) -> Result<Vec<T>, OrmError> {
@@ -593,6 +617,10 @@ where
         Box::pin(async move { self.delete_by_id_sync(&id) })
     }
 
+    fn delete_versioned<'a>(&'a self, id: &'a T::Id, version: i64) -> BoxFuture<'a, Result<(), OrmError>> {
+        Box::pin(async move { self.delete_versioned_sync(id, version) })
+    }
+
     fn delete_all_by_ids<'a>(&'a self, ids: &'a [T::Id]) -> BoxFuture<'a, Result<(), OrmError>> {
         let ids = ids.to_vec();
         Box::pin(async move { self.delete_all_by_ids_sync(&ids) })
@@ -625,6 +653,23 @@ where
         Order::Asc(_) => ordering,
         Order::Desc(_) => ordering.reverse(),
     }
+}
+
+/// The `#[version]` value of an entity.
+fn version_value<T: Serialize>(entity: &T, field: &str) -> Result<i64, OrmError> {
+    serde_json::to_value(entity)
+        .ok()
+        .and_then(|v| v.get(field).and_then(serde_json::Value::as_i64))
+        .ok_or_else(|| OrmError::TypeConversion(format!("#[version] field {field} must be an integer")))
+}
+
+/// The entity with its `#[version]` set to `version`.
+fn with_version<T: Serialize + DeserializeOwned>(entity: &T, field: &str, version: i64) -> Result<T, OrmError> {
+    let mut v = serde_json::to_value(entity).map_err(|e| OrmError::TypeConversion(e.to_string()))?;
+    if let Some(o) = v.as_object_mut() {
+        o.insert(field.to_string(), serde_json::Value::from(version));
+    }
+    serde_json::from_value(v).map_err(|e| OrmError::TypeConversion(e.to_string()))
 }
 
 /// Extract a field as its raw JSON value.
@@ -805,6 +850,29 @@ mod tests {
 
     fn metric(score: i64) -> Metric {
         Metric { id: 0, score }
+    }
+
+    #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+    #[entity(table = "docs")]
+    struct Doc {
+        #[id(strategy = "auto")]
+        id: u64,
+        title: String,
+        #[version]
+        version: i64,
+    }
+
+    #[test]
+    fn memory_a_stale_version_is_a_conflict_not_an_overwrite() {
+        let repo = InMemoryRepository::<Doc>::new();
+        let first = block_on(repo.save(Doc { id: 0, title: "a".into(), version: 0 })).unwrap();
+        let mine = block_on(repo.save(Doc { title: "mine".into(), ..first.clone() })).unwrap();
+        assert_eq!(mine.version, 1, "an update bumps the version");
+        let theirs = block_on(repo.save(Doc { title: "theirs".into(), ..first.clone() }));
+        assert!(matches!(theirs, Err(OrmError::VersionConflict { current: 1 })), "{theirs:?}");
+        assert!(matches!(block_on(repo.delete_versioned(&first.id, 0)), Err(OrmError::VersionConflict { current: 1 })));
+        block_on(repo.delete_versioned(&first.id, 1)).unwrap();
+        assert!(matches!(block_on(repo.delete_versioned(&first.id, 1)), Err(OrmError::NotFound)));
     }
 
     #[test]

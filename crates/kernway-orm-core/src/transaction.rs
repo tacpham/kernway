@@ -58,6 +58,12 @@ pub trait TxRepository<T: Entity> {
 
     /// Delete by primary key.
     fn delete_by_id<'a>(&'a self, id: &'a T::Id) -> BoxFuture<'a, Result<(), OrmError>>;
+    /// Delete only if still at `version` — see
+    /// [`Repository::delete_versioned`](crate::Repository::delete_versioned).
+    fn delete_versioned<'a>(&'a self, id: &'a T::Id, version: i64) -> BoxFuture<'a, Result<(), OrmError>> {
+        let _ = (id, version);
+        Box::pin(async { Err(OrmError::Unsupported("delete_versioned".into())) })
+    }
 }
 
 /// A live transaction handle, passed (owned) to the

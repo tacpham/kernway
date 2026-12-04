@@ -204,23 +204,95 @@ where
 
 async fn update<T, C>(c: &mut C, entity: &T) -> Result<T, OrmError>
 where
-    T: Entity + Serialize,
+    T: Entity + Serialize + DeserializeOwned,
     T::Id: Serialize,
     C: SqlConn,
 {
+    let Some(vcol) = version_col::<T>() else {
+        let set_cols: Vec<&ColumnDef> = T::columns().iter().filter(|c| !c.primary_key).collect();
+        let values = row_params(entity, &set_cols)?;
+        let mut q = Sql::new(dialect::<C>());
+        q.push("UPDATE ").ident(T::table_name()).push(" SET ");
+        for (i, (col, p)) in set_cols.iter().zip(values).enumerate() {
+            if i > 0 {
+                q.push(", ");
+            }
+            q.ident(col.name).push(" = ").param(p);
+        }
+        where_pk::<T>(&mut q, id_to_params(&entity.id())?);
+        c.execute(&q.text, &q.params).await?;
+        return Ok(entity.clone());
+    };
+    // Optimistic lock: write only over the version the entity was read at, and bump it.
+    let mut obj = entity_object(entity)?;
+    let read_at = version_of(&obj, vcol)?;
+    obj.insert(vcol.field.to_string(), serde_json::Value::from(read_at + 1));
     let set_cols: Vec<&ColumnDef> = T::columns().iter().filter(|c| !c.primary_key).collect();
-    let values = row_params(entity, &set_cols)?;
     let mut q = Sql::new(dialect::<C>());
     q.push("UPDATE ").ident(T::table_name()).push(" SET ");
-    for (i, (col, p)) in set_cols.iter().zip(values).enumerate() {
+    for (i, col) in set_cols.iter().enumerate() {
         if i > 0 {
             q.push(", ");
         }
-        q.ident(col.name).push(" = ").param(p);
+        let value = json_to_param(obj.get(col.field).unwrap_or(&serde_json::Value::Null), col);
+        q.ident(col.name).push(" = ").param(value);
     }
     where_pk::<T>(&mut q, id_to_params(&entity.id())?);
-    c.execute(&q.text, &q.params).await?;
-    Ok(entity.clone())
+    q.push(" AND ").ident(vcol.name).push(" = ").param(json_to_param(&serde_json::Value::from(read_at), vcol));
+    if c.execute(&q.text, &q.params).await? == 0 {
+        return Err(stale::<T, C>(c, &entity.id()).await);
+    }
+    serde_json::from_value(serde_json::Value::Object(obj)).map_err(|e| OrmError::TypeConversion(e.to_string()))
+}
+
+/// The `#[version]` column, if `T` has one.
+fn version_col<T: Entity>() -> Option<&'static ColumnDef> {
+    let field = T::version_field()?;
+    T::columns().iter().find(|c| c.field == field)
+}
+
+fn version_of(obj: &serde_json::Map<String, serde_json::Value>, col: &ColumnDef) -> Result<i64, OrmError> {
+    obj.get(col.field)
+        .and_then(serde_json::Value::as_i64)
+        .ok_or_else(|| OrmError::TypeConversion(format!("#[version] field {} must be an integer", col.field)))
+}
+
+/// Why a versioned write matched no row: the row changed (its version now) or is gone.
+async fn stale<T, C>(c: &mut C, id: &T::Id) -> OrmError
+where
+    T: Entity + Serialize + DeserializeOwned,
+    T::Id: Serialize,
+    C: SqlConn,
+{
+    let Some(vcol) = version_col::<T>() else { return OrmError::NotFound };
+    match find_by_id::<T, C>(c, id, false).await {
+        Ok(Some(now)) => match entity_object(&now).and_then(|o| version_of(&o, vcol)) {
+            Ok(current) => OrmError::VersionConflict { current },
+            Err(e) => e,
+        },
+        Ok(None) => OrmError::NotFound,
+        Err(e) => e,
+    }
+}
+
+/// Delete a `#[version]`ed row only if it is still at `version`.
+pub async fn delete_versioned<T, C>(c: &mut C, id: &T::Id, version: i64) -> Result<(), OrmError>
+where
+    T: Entity + Serialize + DeserializeOwned,
+    T::Id: Serialize,
+    C: SqlConn,
+{
+    let Some(vcol) = version_col::<T>() else {
+        return Err(OrmError::Unsupported(format!("{} has no #[version] field", T::table_name())));
+    };
+    let mut q = Sql::new(dialect::<C>());
+    q.push("DELETE FROM ").ident(T::table_name());
+    where_pk::<T>(&mut q, id_to_params(id)?);
+    q.push(" AND ").ident(vcol.name).push(" = ").param(json_to_param(&serde_json::Value::from(version), vcol));
+    if c.execute(&q.text, &q.params).await? == 0 {
+        return Err(stale::<T, C>(c, id).await);
+    }
+    Ok(())
 }
 
 /// Delete by primary key.

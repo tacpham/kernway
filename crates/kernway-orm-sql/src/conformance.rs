@@ -46,6 +46,16 @@ pub struct Item {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[entity(table = "conf_docs")]
+pub struct Doc {
+    #[id(strategy = "auto")]
+    pub id: i64,
+    pub title: String,
+    #[version]
+    pub version: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[entity(table = "conf_files")]
 pub struct File {
     #[id(strategy = "auto")]
@@ -133,6 +143,7 @@ pub fn run_all<H: Harness>(h: H) {
         ("binary_and_long_text", binary_and_long_text::<H>),
         ("raw_binary_values", raw_binary_values::<H>),
         ("unique_violation", unique_violation::<H>),
+        ("optimistic_versions", optimistic_versions::<H>),
         ("transactions", transactions::<H>),
         ("row_lock_no_lost_update", row_lock_no_lost_update::<H>),
         ("raw_sql", raw_sql::<H>),
@@ -149,6 +160,29 @@ pub fn run_all<H: Harness>(h: H) {
         eprintln!("conformance: {name}");
         scenario(h.clone());
     }
+}
+
+fn optimistic_versions<H: Harness>(h: H) {
+    block(async move {
+        let db = h.connect().await;
+        fresh_table::<Doc, H>(&h, &db).await;
+        let repo = db.repository::<Doc>();
+        let read = repo.save(Doc { id: 0, title: "draft".into(), version: 0 }).await.unwrap();
+        let mine = repo.save(Doc { title: "mine".into(), ..read.clone() }).await.unwrap();
+        assert_eq!(mine.version, 1, "an update bumps the version");
+        assert_eq!(repo.find_by_id(&read.id).await.unwrap().unwrap(), mine, "and stores it");
+        // A second writer still holding version 0 must not overwrite "mine".
+        let theirs = repo.save(Doc { title: "theirs".into(), ..read.clone() }).await;
+        assert!(matches!(theirs, Err(OrmError::VersionConflict { current: 1 })), "{theirs:?}");
+        assert_eq!(repo.find_by_id(&read.id).await.unwrap().unwrap().title, "mine");
+        let gone = repo.save(Doc { id: read.id + 1000, title: "x".into(), version: 0 }).await;
+        assert!(matches!(gone, Err(OrmError::NotFound)), "{gone:?}");
+        let stale = repo.delete_versioned(&read.id, 0).await;
+        assert!(matches!(stale, Err(OrmError::VersionConflict { current: 1 })), "{stale:?}");
+        repo.delete_versioned(&read.id, 1).await.unwrap();
+        assert!(repo.find_by_id(&read.id).await.unwrap().is_none());
+        assert!(matches!(repo.delete_versioned(&read.id, 1).await, Err(OrmError::NotFound)));
+    });
 }
 
 fn crud<H: Harness>(h: H) {

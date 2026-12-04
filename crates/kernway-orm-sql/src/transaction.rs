@@ -151,6 +151,9 @@ where
     fn delete_by_id<'a>(&'a self, id: &'a T::Id) -> BoxFuture<'a, Result<(), OrmError>> {
         in_tx!(&self.conn, |c| engine::delete_by_id::<T, C::Sql>(c, id))
     }
+    fn delete_versioned<'a>(&'a self, id: &'a T::Id, version: i64) -> BoxFuture<'a, Result<(), OrmError>> {
+        in_tx!(&self.conn, |c| engine::delete_versioned::<T, C::Sql>(c, id, version))
+    }
 }
 
 /// Run `work` in a transaction on one pooled connection: begin, then commit

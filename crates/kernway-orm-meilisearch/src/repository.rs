@@ -193,6 +193,10 @@ where
 
     fn save<'a>(&'a self, entity: T) -> BoxFuture<'a, Result<T, OrmError>> {
         Box::pin(async move {
+            if let Some(f) = T::version_field() {
+                // Meilisearch has no conditional write: a #[version] check cannot be made.
+                return Err(OrmError::Unsupported(format!("#[version] ({}.{f}) on Meilisearch", T::table_name())));
+            }
             let pk = pk_field::<T>();
             let index = T::table_name();
             crate::api::ensure_index(&self.config.url, &self.config.api_key, index, pk).await?;
@@ -209,6 +213,10 @@ where
 
     fn save_all<'a>(&'a self, entities: Vec<T>) -> BoxFuture<'a, Result<Vec<T>, OrmError>> {
         Box::pin(async move {
+            if let Some(f) = T::version_field() {
+                // Meilisearch has no conditional write: a #[version] check cannot be made.
+                return Err(OrmError::Unsupported(format!("#[version] ({}.{f}) on Meilisearch", T::table_name())));
+            }
             let pk = pk_field::<T>();
             let index = T::table_name();
             crate::api::ensure_index(&self.config.url, &self.config.api_key, index, pk).await?;

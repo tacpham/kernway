@@ -17,6 +17,13 @@ pub enum OrmError {
         /// The column whose constraint was violated.
         field: String,
     },
+    /// The record changed since it was read: its `#[version]` is no longer the
+    /// one the write carried. Usually a 409 to the client, who reloads.
+    #[error("version conflict: the record is at version {current}")]
+    VersionConflict {
+        /// The version stored now.
+        current: i64,
+    },
     /// A foreign key constraint rejected the write — the referenced row is
     /// missing, or still referenced by others.
     #[error("foreign key violation")]

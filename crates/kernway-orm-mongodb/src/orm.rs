@@ -274,6 +274,7 @@ impl Store {
     }
 
     async fn save<T: Entity + Serialize + DeserializeOwned>(&self, entity: T) -> Result<T, OrmError> {
+        refuse_versioned::<T>()?;
         self.ensure_indexes::<T>().await?;
         let p = pk::<T>();
         let id = serde_json::to_value(entity.id()).map_err(conv)?;
@@ -441,6 +442,7 @@ impl<T: Entity + Serialize + DeserializeOwned + 'static> Repository<T> for Mongo
 
     fn save_all<'a>(&'a self, entities: Vec<T>) -> BoxFuture<'a, Result<Vec<T>, OrmError>> {
         Box::pin(async move {
+            refuse_versioned::<T>()?;
             self.store.ensure_indexes::<T>().await?;
             let p = pk::<T>();
             let new: Vec<bool> = entities
@@ -655,6 +657,15 @@ impl<T: Entity + Serialize + DeserializeOwned + 'static> TxRepository<T> for Mon
     }
     fn delete_by_id<'a>(&'a self, id: &'a T::Id) -> BoxFuture<'a, Result<(), OrmError>> {
         Box::pin(async move { self.store.delete_by_id::<T>(id).await.map_err(tx_error) })
+    }
+}
+
+/// The optimistic `#[version]` check is not implemented on MongoDB yet: refuse
+/// such an entity rather than save it without the check.
+fn refuse_versioned<T: Entity>() -> Result<(), OrmError> {
+    match T::version_field() {
+        Some(f) => Err(OrmError::Unsupported(format!("#[version] ({}.{f}) on MongoDB", T::table_name()))),
+        None => Ok(()),
     }
 }
 

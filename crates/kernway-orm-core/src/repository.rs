@@ -114,4 +114,13 @@ pub trait Repository<T: Entity> {
             Ok(())
         })
     }
+
+    /// Delete a `#[version]`ed record only if it is still at `version`:
+    /// [`OrmError::VersionConflict`] when it changed, [`OrmError::NotFound`] when
+    /// it is gone. Backends that can make the check atomically override this;
+    /// the default refuses ([`OrmError::Unsupported`]).
+    fn delete_versioned<'a>(&'a self, id: &'a T::Id, version: i64) -> BoxFuture<'a, Result<(), OrmError>> {
+        let _ = (id, version);
+        Box::pin(async { Err(OrmError::Unsupported("delete_versioned".into())) })
+    }
 }

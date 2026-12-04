@@ -112,4 +112,17 @@ pub trait Entity: Send + Sync + Sized + Clone + Debug + 'static {
     fn relations() -> &'static [RelationDef] {
         &[]
     }
+
+    /// The optimistic-lock field (`#[version]`), if the entity has one: an integer
+    /// the database bumps on every update. A `save` of a record whose version is
+    /// no longer the stored one fails with [`OrmError::VersionConflict`]
+    /// instead of overwriting someone else's change. A backend that cannot make the
+    /// check refuses to save such an entity ([`OrmError::Unsupported`]); it never
+    /// skips the check.
+    ///
+    /// [`OrmError::VersionConflict`]: crate::OrmError::VersionConflict
+    /// [`OrmError::Unsupported`]: crate::OrmError::Unsupported
+    fn version_field() -> Option<&'static str> {
+        None
+    }
 }
