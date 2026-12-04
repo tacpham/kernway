@@ -9,7 +9,7 @@
 # Same pinning as run.sh: server on the first half of the cores, driver on the
 # second (SPLIT=0 to share).
 set -u
-BIN=target/release
+BIN=${BIN:-target/release}
 ROUNDS=${ROUNDS:-3}
 MODES=${MODES:-json plaintext}
 CONC=${CONC:-64}
