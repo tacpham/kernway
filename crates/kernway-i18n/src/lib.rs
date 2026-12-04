@@ -297,7 +297,7 @@ impl Catalog {
 
     /// `key` in `locale` with `{placeholders}` filled from `args`. A key no
     /// bundle has comes back as the key itself, so a gap shows on the page
-    /// instead of an empty string. See [`format`] for the placeholder syntax.
+    /// instead of an empty string. See [`format`](fn@format) for the placeholder syntax.
     #[must_use]
     pub fn t(&self, locale: &str, key: &str, args: &[(&str, &dyn Display)]) -> String {
         match self.get(locale, key) {
