@@ -10,7 +10,9 @@ use kernway_core::{
 use serde::{de::DeserializeOwned, Serialize};
 use serde_json::{Map, Value};
 
+pub mod etag;
 pub mod iso;
+pub mod merge;
 
 // ============================================================
 // Json<T> — request extractor + response type
@@ -212,7 +214,7 @@ const PROBLEM_JSON: &str = "application/problem+json";
 /// An RFC 9457 problem (`application/problem+json`) with extension members, in the
 /// shape kernway-ui's backend contract (section 3) uses: `type`, `title`, `status`, `detail`, and for `422` an `errors`
 /// list `{ path, code, params }`. Other members go in with [`with`](Self::with).
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Problem {
     /// A URI naming the problem type; `about:blank` when the status says it all.
     #[serde(rename = "type")]

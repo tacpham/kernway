@@ -43,6 +43,7 @@
 //! # }
 //! ```
 
+pub mod merge;
 pub mod ui;
 
 use kernway_core::fields::QueryParams;
