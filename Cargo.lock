@@ -1141,6 +1141,7 @@ dependencies = [
 name = "kernway-orm-web"
 version = "0.1.0"
 dependencies = [
+ "kernway-codec",
  "kernway-core",
  "kernway-orm-core",
  "kernway-orm-macro",

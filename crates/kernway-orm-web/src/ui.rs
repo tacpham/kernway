@@ -24,12 +24,13 @@
 //! }
 //! ```
 //!
-//! [`ListSpec::parse`] reads `page` (from 1) / `size`, or `offset` / `limit`;
+//! [`ListSpec::parse`] reads `page` (from 1) / `size`, `offset` / `limit`, or
+//! `cursor` / `limit` (a keyset seek; no `total`, `nextCursor` instead);
 //! `sort=a,-b`; `q`; `filter[f]=v` and `filter[f][op]=v` (`eq ne lt lte gt gte in
 //! contains`). Each client mistake the contract names makes it return a
 //! [`ListError`] (send it as a `400`) that lists every problem. Those mistakes
 //! are: a field not declared sortable or filterable, an unknown operator, a
-//! `page` below 1, `q` without search fields, and `cursor` or `aggregate`. A
+//! `page` below 1, `q` without search fields, `aggregate`, a foreign cursor. A
 //! filter is never dropped silently. A `size` / `limit` above the maximum is
 //! lowered to it, and the response gives the size actually used.
 //! [`ListQuery::fetch`] runs the query. The filters and the free-text search
@@ -222,6 +223,7 @@ impl ListSpec {
         let mut q = None;
         let mut filters = Vec::new();
         let mut fields = None;
+        let mut cursor: Option<String> = None;
 
         for (key, value) in params.iter() {
             let (key, value) = (key.to_string(), value.to_string());
@@ -248,7 +250,8 @@ impl ListSpec {
                         }
                     }
                 }
-                "cursor" | "aggregate" => bad.push(format!("{key} is not supported by this endpoint")),
+                "cursor" => cursor = Some(value),
+                "aggregate" => bad.push("aggregate is not supported by this endpoint".into()),
                 k if k.starts_with("filter[") => match filter(self, k, &value) {
                     Ok(spec) => filters.push(spec),
                     Err(e) => bad.push(e),
@@ -266,17 +269,32 @@ impl ListSpec {
         if (page.is_some() || size.is_some()) && (offset.is_some() || limit.is_some()) {
             bad.push("use page/size or offset/limit, not both".into());
         }
+        if cursor.is_some() && (page.is_some() || size.is_some() || offset.is_some()) {
+            bad.push("use cursor with limit only".into());
+        }
+        if !sort.iter().any(|(f, _)| *f == self.id) {
+            sort.push((self.id, true));
+        }
+        let after = match cursor.as_deref() {
+            Some(c) if !c.is_empty() => match decode_cursor(c, &sort) {
+                Ok(values) => Some(values),
+                Err(e) => {
+                    bad.push(e);
+                    None
+                }
+            },
+            _ => None,
+        };
         if !bad.is_empty() {
             return Err(ListError(bad));
         }
-        let paging = if offset.is_some() || limit.is_some() {
+        let paging = if cursor.is_some() {
+            Paging::Cursor { after, limit: limit.unwrap_or(self.default_size).clamp(1, self.max_size) }
+        } else if offset.is_some() || limit.is_some() {
             Paging::Offset { offset: offset.unwrap_or(0), limit: limit.unwrap_or(self.default_size).clamp(1, self.max_size) }
         } else {
             Paging::Pages { page: page.unwrap_or(1), size: size.unwrap_or(self.default_size).clamp(1, self.max_size) }
         };
-        if !sort.iter().any(|(f, _)| *f == self.id) {
-            sort.push((self.id, true));
-        }
         let search = q.map(|text| (self.search.clone(), text));
         Ok(ListQuery { paging, sort, filters, search, fields })
     }
@@ -391,8 +409,53 @@ pub struct Reference<I> {
     pub label: String,
 }
 
+/// A cursor: the sort it belongs to and the last row's values under it.
+#[derive(Serialize, Deserialize)]
+struct Cursor {
+    s: Vec<String>,
+    v: Vec<Value>,
+}
+
+fn encode_cursor(sort: &[(&'static str, bool)], values: Vec<Value>) -> String {
+    let fields = sort.iter().map(|(f, asc)| if *asc { (*f).to_string() } else { format!("-{f}") }).collect();
+    let json = serde_json::to_vec(&Cursor { s: fields, v: values }).unwrap_or_default();
+    kernway_codec::base64::url_encode(&json)
+}
+
+/// The sort values a cursor carries, checked against this request's sort.
+fn decode_cursor(raw: &str, sort: &[(&'static str, bool)]) -> Result<Vec<String>, String> {
+    let bytes = kernway_codec::base64::url_decode(raw).ok_or("cursor is not one this endpoint issued")?;
+    let c: Cursor = serde_json::from_slice(&bytes).map_err(|_| "cursor is not one this endpoint issued".to_string())?;
+    let fields: Vec<String> = sort.iter().map(|(f, asc)| if *asc { (*f).to_string() } else { format!("-{f}") }).collect();
+    if c.s != fields || c.v.len() != fields.len() {
+        return Err("cursor belongs to another sort: start again without one".into());
+    }
+    if c.v.iter().any(Value::is_null) {
+        return Err("cursor carries a null sort value".into());
+    }
+    Ok(c.v.iter().map(scalar).collect())
+}
+
+/// Rows after `values` in `sort` order: `(k1 > v1) OR (k1 = v1 AND k2 > v2) OR …`
+/// (`<` for descending keys) — a keyset seek every backend can run.
+fn after_spec(sort: &[(&'static str, bool)], values: &[String]) -> Option<Spec> {
+    let mut any: Option<Spec> = None;
+    for i in 0..sort.len().min(values.len()) {
+        let (field, asc) = sort[i];
+        let mut term = if asc { Spec::Gt(field, values[i].clone()) } else { Spec::Lt(field, values[i].clone()) };
+        for j in (0..i).rev() {
+            term = Spec::And(Box::new(Spec::Eq(sort[j].0, values[j].clone())), Box::new(term));
+        }
+        any = Some(match any {
+            Some(a) => Spec::Or(Box::new(a), Box::new(term)),
+            None => term,
+        });
+    }
+    any
+}
+
 /// How a request pages.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Paging {
     /// `page` (from 1) and `size`.
     Pages {
@@ -405,6 +468,14 @@ pub enum Paging {
     Offset {
         /// Rows to skip.
         offset: u64,
+        /// Rows to return, after the server's maximum.
+        limit: u64,
+    },
+    /// `cursor` (empty for the first block) and `limit`: a keyset seek, the same
+    /// cost at any depth. No `total` (counting millions of rows is what it avoids).
+    Cursor {
+        /// The last row's sort values (`None`: from the start).
+        after: Option<Vec<String>>,
         /// Rows to return, after the server's maximum.
         limit: u64,
     },
@@ -449,11 +520,26 @@ impl ListQuery {
     }
 
     /// Run the request against `repo`: the page of rows and the total matching.
-    pub async fn fetch<T: Entity>(&self, repo: &dyn Repository<T>) -> Result<ListPage<T>, OrmError> {
-        match self.paging {
+    pub async fn fetch<T: Entity + Serialize>(&self, repo: &dyn Repository<T>) -> Result<ListPage<T>, OrmError> {
+        match self.paging.clone() {
             Paging::Pages { page, size } => {
                 let found = self.apply(repo.query()).fetch_page(page - 1, size).await?;
-                Ok(ListPage { items: found.items, total: found.total, page: Some(page), size: Some(size), offset: None, limit: None })
+                Ok(ListPage { items: found.items, total: Some(found.total), page: Some(page), size: Some(size), ..ListPage::empty() })
+            }
+            Paging::Cursor { after, limit } => {
+                let mut query = self.apply(repo.query());
+                if let Some(seek) = after.as_deref().and_then(|v| after_spec(&self.sort, v)) {
+                    query = query.filter_spec(seek);
+                }
+                // One row more than asked says whether another block follows.
+                let mut items = query.limit(limit + 1).fetch_all().await?;
+                let more = items.len() as u64 > limit;
+                items.truncate(limit as usize);
+                let next = match items.last().filter(|_| more) {
+                    Some(last) => Some(self.cursor_after(last)?),
+                    None => None,
+                };
+                Ok(ListPage { items, limit: Some(limit), next_cursor: Some(next), ..ListPage::empty() })
             }
             Paging::Offset { offset, limit } => {
                 let mut counting = repo.query();
@@ -462,9 +548,22 @@ impl ListQuery {
                 }
                 let total = counting.fetch_count().await?;
                 let items = self.apply(repo.query()).offset(offset).limit(limit).fetch_all().await?;
-                Ok(ListPage { items, total, page: None, size: None, offset: Some(offset), limit: Some(limit) })
+                Ok(ListPage { items, total: Some(total), offset: Some(offset), limit: Some(limit), ..ListPage::empty() })
             }
         }
+    }
+
+    /// The cursor of the block after `row`.
+    fn cursor_after<T: Serialize>(&self, row: &T) -> Result<String, OrmError> {
+        let obj = serde_json::to_value(row).map_err(|e| OrmError::TypeConversion(e.to_string()))?;
+        let mut values = Vec::with_capacity(self.sort.len());
+        for (field, _) in &self.sort {
+            match obj.get(*field) {
+                Some(v) if !v.is_null() => values.push(v.clone()),
+                _ => return Err(OrmError::Unsupported(format!("cursor paging over {field}, which is null on a row: sort by non-null fields"))),
+            }
+        }
+        Ok(encode_cursor(&self.sort, values))
     }
 }
 
@@ -474,8 +573,9 @@ impl ListQuery {
 pub struct ListPage<T> {
     /// The rows.
     pub items: Vec<T>,
-    /// Rows matching the filters, all pages together.
-    pub total: u64,
+    /// Rows matching the filters, all pages together (not in cursor mode).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total: Option<u64>,
     /// The page number (pages mode).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub page: Option<u64>,
@@ -485,15 +585,30 @@ pub struct ListPage<T> {
     /// Rows skipped (offset mode).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub offset: Option<u64>,
-    /// The limit used (offset mode).
+    /// The limit used (offset and cursor modes).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub limit: Option<u64>,
+    /// Cursor mode: the cursor of the next block, `null` when this was the last.
+    #[serde(rename = "nextCursor", skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<Option<String>>,
 }
 
 impl<T> ListPage<T> {
+    fn empty() -> Self {
+        ListPage { items: Vec::new(), total: None, page: None, size: None, offset: None, limit: None, next_cursor: None }
+    }
+
     /// The same page with each row converted (entity → API record, `{id, label}`…).
     pub fn map<U>(self, f: impl FnMut(T) -> U) -> ListPage<U> {
-        ListPage { items: self.items.into_iter().map(f).collect(), total: self.total, page: self.page, size: self.size, offset: self.offset, limit: self.limit }
+        ListPage {
+            items: self.items.into_iter().map(f).collect(),
+            total: self.total,
+            page: self.page,
+            size: self.size,
+            offset: self.offset,
+            limit: self.limit,
+            next_cursor: self.next_cursor,
+        }
     }
 }
 
@@ -577,6 +692,29 @@ mod tests {
     }
 
     #[test]
+    fn cursor_blocks_walk_every_row_once_in_sort_order() {
+        let repo = seed();
+        let block = |sort: &str, cursor: &str| {
+            let query = spec().parse(&q(&[("sort", sort), ("limit", "4"), ("cursor", cursor), ("filter[qty][gte]", "1")])).unwrap();
+            block_on(query.fetch(&*repo)).unwrap()
+        };
+        for (sort, want) in [("count", ["E-1", "A-1", "B-1", "C-1", "F-1", "D-1"]), ("-count", ["D-1", "A-1", "B-1", "C-1", "F-1", "E-1"])] {
+            let first = block(sort, "");
+            let next = first.next_cursor.clone().flatten().expect("a second block");
+            let second = block(sort, &next);
+            assert_eq!(second.next_cursor, Some(None), "the last block says so");
+            let all: Vec<&str> = codes(&first).into_iter().chain(codes(&second)).collect();
+            assert_eq!(all, want, "sort {sort}: ties on qty broken by id, no repeat, no gap");
+            let json = serde_json::to_value(&second).unwrap();
+            assert_eq!((json.get("total"), &json["nextCursor"], &json["limit"]), (None, &serde_json::Value::Null, &serde_json::json!(4)));
+            // A cursor is bound to its sort.
+            let other = if sort == "count" { "-count" } else { "count" };
+            let refused = spec().parse(&q(&[("sort", other), ("cursor", &next)])).unwrap_err().to_string();
+            assert!(refused.contains("another sort"), "{refused}");
+        }
+    }
+
+    #[test]
     fn the_id_is_always_filterable_so_pickers_can_fetch_labels() {
         let query = spec().parse(&q(&[("filter[id][in]", "5,9"), ("fields", "id,label")])).unwrap();
         assert_eq!(query.filters, vec![Spec::In("id", vec!["5".into(), "9".into()])]);
@@ -621,7 +759,8 @@ mod tests {
             assert!(all.contains(part), "{all}");
         }
         assert!(err(&[("size", "ten")]).contains("size must be a whole number"));
-        assert!(err(&[("cursor", "abc")]).contains("cursor is not supported"));
+        assert!(err(&[("cursor", "abc")]).contains("cursor is not one this endpoint issued"));
+        assert!(err(&[("cursor", ""), ("page", "2")]).contains("cursor with limit only"));
         assert!(err(&[("page", "1"), ("limit", "5")]).contains("not both"));
         assert!(ListSpec::new().parse(&q(&[("q", "x")])).unwrap_err().to_string().contains("search"));
     }
@@ -642,7 +781,7 @@ mod tests {
         assert_eq!(codes(&one), ["E-1", "A-1"], "qty 1, then the qty-5 rows by id");
         assert_eq!(codes(&two), ["B-1", "C-1"]);
         assert_eq!(codes(&three), ["F-1", "D-1"]);
-        assert_eq!((one.total, one.page, one.size), (6, Some(1), Some(2)));
+        assert_eq!((one.total, one.page, one.size), (Some(6), Some(1), Some(2)));
         let json = serde_json::to_value(&one).unwrap();
         assert_eq!(json.as_object().unwrap().keys().collect::<Vec<_>>(), ["items", "page", "size", "total"]);
     }
@@ -652,12 +791,12 @@ mod tests {
         let repo = seed();
         let run = |pairs: &[(&str, &str)]| block_on(spec().parse(&q(pairs)).unwrap().fetch(&*repo)).unwrap();
         let active = run(&[("filter[status]", "active"), ("filter[qty][gte]", "5"), ("size", "2")]);
-        assert_eq!((codes(&active), active.total), (vec!["A-1", "B-1"], 4));
+        assert_eq!((codes(&active), active.total), (vec!["A-1", "B-1"], Some(4)));
         let searched = run(&[("q", "an")]);
         assert_eq!(codes(&searched), ["B-1", "D-1"], "Banana and Durian, by name");
         assert_eq!(codes(&run(&[("q", "C-")])), ["C-1"], "or by code");
         assert_eq!(codes(&run(&[("q", "50%")])), ["D-1"], "% is a percent sign");
         let window = run(&[("offset", "4"), ("limit", "10")]);
-        assert_eq!((codes(&window), window.total, window.offset), (vec!["E-1", "F-1"], 6, Some(4)));
+        assert_eq!((codes(&window), window.total, window.offset), (vec!["E-1", "F-1"], Some(6), Some(4)));
     }
 }
