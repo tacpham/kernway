@@ -121,7 +121,11 @@ struct Seen {
     epoch: u64,
     /// When `epoch` was first seen.
     since: Instant,
+    /// The last sample that still found `epoch`.
+    last: Instant,
     reported_hang: bool,
+    /// The executor's thread, kept to report a poll whose executor is gone.
+    thread: String,
 }
 
 fn watch(threshold: Duration, interval: Duration, report: fn(&SlowPoll)) {
@@ -139,42 +143,90 @@ fn watch(threshold: Duration, interval: Duration, report: fn(&SlowPoll)) {
                             beat: beat.clone(),
                             epoch: b.epoch.load(Ordering::Relaxed),
                             since: now,
+                            last: now,
                             reported_hang: false,
+                            thread: b.thread.clone(),
                         });
                     }
                 }
             }
         }
-        seen.retain_mut(|s| {
-            let Some(beat) = s.beat.upgrade() else {
-                return false;
-            };
-            let epoch = beat.epoch.load(Ordering::Relaxed);
-            let running = now.duration_since(s.since);
-            let was_in_poll = s.epoch % 2 == 0;
-            if epoch == s.epoch {
-                if was_in_poll && !s.reported_hang && running >= HANG_REPORT_AFTER {
-                    s.reported_hang = true;
-                    report(&SlowPoll {
-                        thread: beat.thread.clone(),
-                        duration: running,
-                        finished: false,
-                    });
-                }
-                return true;
+        check(&mut seen, now, threshold, report);
+    }
+}
+
+/// One sample: compare every counter with what was seen last time and report
+/// the polls that ran `threshold` or longer.
+fn check(seen: &mut Vec<Seen>, now: Instant, threshold: Duration, report: fn(&SlowPoll)) {
+    seen.retain_mut(|s| {
+        let Some(beat) = s.beat.upgrade() else {
+            // The executor is gone, so the poll seen last has ended. When
+            // the watchdog slept past that end (a loaded machine), report
+            // it now rather than lose it: it ran at least `last - since`.
+            let ran = s.last.duration_since(s.since);
+            if s.epoch % 2 == 0 && ran >= threshold {
+                report(&SlowPoll { thread: std::mem::take(&mut s.thread), duration: ran, finished: true });
             }
-            // The counter moved: the poll seen last time has ended.
-            if was_in_poll && running >= threshold {
+            return false;
+        };
+        let epoch = beat.epoch.load(Ordering::Relaxed);
+        let running = now.duration_since(s.since);
+        let was_in_poll = s.epoch % 2 == 0;
+        if epoch == s.epoch {
+            if was_in_poll && !s.reported_hang && running >= HANG_REPORT_AFTER {
+                s.reported_hang = true;
                 report(&SlowPoll {
                     thread: beat.thread.clone(),
                     duration: running,
-                    finished: true,
+                    finished: false,
                 });
             }
-            s.epoch = epoch;
-            s.since = now;
-            s.reported_hang = false;
-            true
-        });
+            s.last = now;
+            return true;
+        }
+        // The counter moved: the poll seen last time has ended.
+        if was_in_poll && running >= threshold {
+            report(&SlowPoll {
+                thread: beat.thread.clone(),
+                duration: running,
+                finished: true,
+            });
+        }
+        s.epoch = epoch;
+        s.since = now;
+        s.last = now;
+        s.reported_hang = false;
+        true
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    static REPORTS: Mutex<Vec<SlowPoll>> = Mutex::new(Vec::new());
+
+    fn record(p: &SlowPoll) {
+        REPORTS.lock().unwrap().push(p.clone());
+    }
+
+    #[test]
+    fn a_slow_poll_whose_executor_is_gone_before_the_next_sample_is_still_reported() {
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        let beat = Arc::new(Beat { epoch: AtomicU64::new(2), thread: "gone-shard".into() });
+        let mut seen = vec![Seen { beat: Arc::downgrade(&beat), epoch: 2, since: t0, last: t0, reported_hang: false, thread: "gone-shard".into() }];
+        // Samples while the poll runs (the counter does not move)…
+        check(&mut seen, t0 + ms(25), ms(50), record);
+        check(&mut seen, t0 + ms(180), ms(50), record);
+        assert!(REPORTS.lock().unwrap().is_empty(), "still running, under the hang limit");
+        // …then the watchdog oversleeps past the poll's end and the executor's drop.
+        drop(beat);
+        check(&mut seen, t0 + ms(900), ms(50), record);
+        assert!(seen.is_empty());
+        let reports = REPORTS.lock().unwrap().clone();
+        assert_eq!(reports.len(), 1, "{reports:?}");
+        assert!(reports[0].finished && reports[0].thread == "gone-shard");
+        assert_eq!(reports[0].duration, ms(180), "a lower bound: the last sample that saw it running");
     }
 }
