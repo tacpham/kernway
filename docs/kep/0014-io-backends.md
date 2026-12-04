@@ -322,6 +322,33 @@ a value naming no driver refuses to start), the startup log, and the
 - Measured as expected, about 2% behind epoll with the same syscalls per
   request ([BENCHMARKS]). `auto` stays on epoll.
 
+**Phase 2a status (2026-12-04): receives done.** Under io_uring a TCP stream
+is read from a per-shard provided-buffer ring (512 × 16 KiB). A read that
+finds nothing received arms a `RECV` with buffer select, and the shard's next
+`io_uring_enter` submits it. `IoDriver::completion_reads` reports it, and the
+`io-uring` CI job asserts it. `recvfrom` is gone from the request path:
+syscalls per `plaintext` request fell from 2.05 to 1.06, leaving the `writev`.
+Throughput is level with epoll on all four workloads, within this host's
+noise. The `writev` is phase 2b's to remove. Notes:
+
+- **Single-shot, not multishot** (the unresolved question below). The
+  multishot receive capped each connection at four queued buffers by
+  cancelling at the cap, and it kept receiving for about 46 more buffers
+  before the cancel landed. An upload's body, meant for `splice`, went through
+  user space instead: 15% slower on 8 MiB uploads. Single-shot holds at most
+  one buffer per connection and never needs a cancel, except to pause for
+  `splice`.
+- **Large reads bypass the ring.** A read into a buffer larger than a ring
+  buffer, with nothing queued and no receive armed, reads the socket
+  directly: one copy instead of two. Without this, multipart (8 MiB through
+  user space) ran 17% slower.
+- **`splice` drains the queue first.** Bytes already received go through the
+  pipe's write end, then the receive is paused (cancelled, its completion
+  awaited), and only then is the socket spliced. Two readers on one socket
+  would reorder bytes.
+- The ring's memory is freed only after it is unregistered with no receive in
+  flight; otherwise it is leaked, never freed under the kernel.
+
 ### Not specified here
 
 - File I/O through io_uring (reads for downloads, writes for uploads). The
@@ -420,8 +447,10 @@ we would be building on.
   2026-12-04): `ubuntu-latest` runs kernel 7.0.0-azure with
   `kernel.io_uring_disabled = 0`. The `io-uring` job's driver assertion passed,
   so the shards really ran io_uring. Buffer rings (5.19+) are well within reach.
-- Multishot receive per connection vs. single-shot with buffer select: multishot
-  saves an SQE per read but holds ring buffers longer. Measure both in phase 2.
+- ~~Multishot receive per connection vs. single-shot with buffer select~~
+  **Single-shot** (phase 2a): a cancelled multishot receive kept delivering
+  for dozens of buffers, which broke `splice` for bodies. The extra SQE per
+  read is batched into the wait's `io_uring_enter` and costs no syscall.
 - Default ring size relative to connection count: 512 × 16 KiB fits 64–256
   busy connections per shard; a server holding 10k mostly idle keep-alives per
   shard is fine (idle connections hold no buffers), a server with 10k *busy*

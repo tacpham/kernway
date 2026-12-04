@@ -60,6 +60,9 @@ pub struct AsyncTcpStream {
     /// Set when the last read drained the receive queue: the reactor's
     /// readable-edge count at that moment. See [`read`](Self::read).
     drained_at: Option<u32>,
+    /// Reads come from the shard's completion receives (io_uring with a
+    /// buffer ring, KEP-0014) instead of `recv` on readiness.
+    completion: bool,
 }
 
 impl AsyncTcpStream {
@@ -68,12 +71,13 @@ impl AsyncTcpStream {
     /// # Panics
     /// If called outside an executor — there is no reactor to register with.
     pub fn from_mio(mut inner: mio::net::TcpStream) -> io::Result<Self> {
-        let token = rt_core::with_reactor(|r| r.register(&mut inner))?;
+        let (token, completion) = rt_core::with_reactor(|r| r.register_stream(&mut inner))?;
         Ok(Self {
             inner,
             token,
             guard: None,
             drained_at: None,
+            completion,
         })
     }
 
@@ -121,6 +125,17 @@ impl AsyncTcpStream {
     /// the peer closed its side. For checking an idle connection (a pooled
     /// keep-alive the server may have closed) without parking on the reactor.
     pub fn try_read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.completion {
+            let token = self.token;
+            if let Some(got) = rt_core::with_reactor(|r| r.recv(token, buf, false)) {
+                return got;
+            }
+            // Nothing queued. With a receive in the kernel, its next completion
+            // has what arrives; without one, the socket itself is safe to read.
+            if rt_core::with_reactor(|r| r.recv_busy(token)) {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+        }
         loop {
             match self.inner.read(buf) {
                 Err(e) if would_block(&e) => return Err(io::ErrorKind::WouldBlock.into()),
@@ -142,6 +157,9 @@ impl AsyncTcpStream {
     /// moved it, and then the read goes ahead at once. A closed read side always
     /// goes ahead: end of stream can ride in on the same edge as the last data.
     pub async fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.completion {
+            return self.recv_completion(buf).await;
+        }
         // `take`: if this future is cancelled while parked (a timeout), the
         // next read goes straight to the syscall — never a wait on a stale state.
         if let Some(seen) = self.drained_at.take() {
@@ -170,6 +188,15 @@ impl AsyncTcpStream {
     /// with `WouldBlock` this waits for the socket and calls it again.
     /// Readiness is tracked as in [`read`](Self::read).
     pub async fn read_with<T>(&mut self, mut read: impl FnMut(&mut dyn io::Read) -> io::Result<T>) -> io::Result<T> {
+        if self.completion {
+            loop {
+                match read(&mut Queued { token: self.token }) {
+                    Err(e) if would_block(&e) => self.park(Direction::Read).await?,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    other => return other,
+                }
+            }
+        }
         if let Some(seen) = self.drained_at.take() {
             if !rt_core::with_reactor(|r| r.readable_since(self.token, seen)) {
                 self.park(Direction::Read).await?;
@@ -214,6 +241,33 @@ impl AsyncTcpStream {
     /// the poller still reports readable — e.g. a Cloudflare keep-alive) would wake,
     /// retry, `WouldBlock`, re-arm, wake … busy-looping a whole core. Register-once
     /// plus the remembered edge is enough and never spins.
+    /// Read from the shard's completion receives: copy what is queued, or
+    /// arm a receive and wait for it. `&self`, so the read half of a split
+    /// stream shares it.
+    ///
+    /// A large read (a body into a big buffer) with nothing queued and no
+    /// receive armed reads the socket directly instead: into `buf`, one copy,
+    /// as many bytes as are there. Through a ring buffer it would be two
+    /// copies, 16 KiB at a time, which measured 15% slower on 8 MiB bodies.
+    async fn recv_completion(&self, buf: &mut [u8]) -> io::Result<usize> {
+        let token = self.token;
+        let bulk = buf.len() > BULK_READ;
+        loop {
+            if let Some(got) = rt_core::with_reactor(|r| r.recv(token, buf, !bulk)) {
+                return got;
+            }
+            if bulk && !rt_core::with_reactor(|r| r.recv_busy(token)) {
+                // mio implements `Read` for `&TcpStream`: a shared borrow is enough.
+                match (&self.inner).read(buf) {
+                    Err(e) if would_block(&e) => rt_core::with_reactor(|r| r.arm_readable(token))?,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    other => return other,
+                }
+            }
+            Readiness::new(token, Direction::Read).await;
+        }
+    }
+
     async fn park(&mut self, direction: Direction) -> io::Result<()> {
         Readiness::new(self.token, direction).await;
         Ok(())
@@ -248,10 +302,43 @@ impl AsyncTcpStream {
     /// closed. Never ask for more than the pipe has room for.
     #[cfg(target_os = "linux")]
     pub async fn splice_into(&mut self, pipe: &rt_core::fs::SplicePipe, len: usize) -> io::Result<rt_core::fs::SpliceStep> {
+        use rt_core::fs::SpliceStep;
         use std::os::fd::AsRawFd;
+        if !self.completion {
+            loop {
+                match rt_core::fs::splice_from_socket(self.inner.as_raw_fd(), pipe, len) {
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => self.park(Direction::Read).await?,
+                    other => return other,
+                }
+            }
+        }
+        // Completion receives: bytes already received come first, through
+        // the pipe's write end. Then the receive is paused (the socket must
+        // not be read two ways at once), and the socket is spliced directly.
+        let token = self.token;
         loop {
+            let mut put = |data: &[u8]| pipe.fill_from(&data[..data.len().min(len)]);
+            match rt_core::with_reactor(|r| r.drain_queued(token, &mut put)) {
+                Some(Ok(0)) => return Ok(SpliceStep::PipeFull),
+                Some(Ok(n)) => return Ok(SpliceStep::Moved(n)),
+                Some(Err(e)) if would_block(&e) => return Ok(SpliceStep::PipeFull),
+                Some(Err(e)) => return Err(e),
+                None => {}
+            }
+            match rt_core::with_reactor(|r| r.recv_pause(token)) {
+                rt_core::RecvPause::Pending => {
+                    self.park(Direction::Read).await?;
+                    continue;
+                }
+                rt_core::RecvPause::Ended(Ok(())) => return Ok(SpliceStep::End),
+                rt_core::RecvPause::Ended(Err(e)) => return Err(e),
+                rt_core::RecvPause::Paused => {}
+            }
             match rt_core::fs::splice_from_socket(self.inner.as_raw_fd(), pipe, len) {
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => self.park(Direction::Read).await?,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    rt_core::with_reactor(|r| r.arm_readable(token))?;
+                    self.park(Direction::Read).await?;
+                }
                 other => return other,
             }
         }
@@ -394,6 +481,9 @@ pub struct TcpWriteHalf {
 impl TcpReadHalf {
     /// Read into `buf`; `Ok(0)` means the peer closed its side.
     pub async fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.stream.completion {
+            return self.stream.recv_completion(buf).await;
+        }
         loop {
             // mio implements `Read` for `&TcpStream`: a shared borrow is enough.
             match (&self.stream.inner).read(buf) {
@@ -553,6 +643,24 @@ impl io::Read for Source<'_> {
         let n = self.inner.read(buf)?;
         self.short = n > 0 && n < buf.len();
         Ok(n)
+    }
+}
+
+/// Reads larger than this skip completion receives when nothing is queued
+/// (see [`AsyncTcpStream::recv_completion`]): one ring buffer's worth.
+const BULK_READ: usize = 16 * 1024;
+
+/// The shard's completion receives as an [`io::Read`], for
+/// [`AsyncTcpStream::read_with`]: `WouldBlock` (with a receive armed) when
+/// nothing is queued yet.
+struct Queued {
+    token: Token,
+}
+
+impl io::Read for Queued {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let token = self.token;
+        rt_core::with_reactor(|r| r.recv(token, buf, true)).unwrap_or_else(|| Err(io::ErrorKind::WouldBlock.into()))
     }
 }
 

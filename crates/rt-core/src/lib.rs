@@ -51,7 +51,7 @@ pub use blocking::{spawn_blocking, Blocking};
 pub use driver::{requested_io_backend, set_io_backend, IoBackend, IoDriver, UnknownIoBackend, IO_BACKEND_ENV};
 pub use executor::{io_driver, spawn, try_handle, try_with_reactor, with_reactor, Executor, Handle};
 pub use mailbox::{mailbox, MailboxReceiver, MailboxSender, TryRecvError, TrySendError};
-pub use reactor::{Direction, Reactor};
+pub use reactor::{Direction, Reactor, RecvPause};
 pub use shutdown::{until_shutdown, Shutdown, Until, Waiting};
 pub use state::{Counter, PerShard, SharedMap, Snapshot};
 pub use sys::{IoSource, default_shard_count, on_interrupt, pin_current_thread_to_core};

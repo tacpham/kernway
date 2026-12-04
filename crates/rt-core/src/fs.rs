@@ -130,6 +130,27 @@ impl SplicePipe {
         self.capacity
     }
 
+    /// Write `data` into the pipe (bytes a socket already delivered to user
+    /// space, ahead of what is spliced after them). Non-blocking: `WouldBlock`
+    /// when the pipe is full; otherwise how much it took.
+    ///
+    /// # Errors
+    /// The write's error.
+    pub fn fill_from(&self, data: &[u8]) -> io::Result<usize> {
+        use std::os::fd::AsRawFd;
+        loop {
+            // SAFETY: `data` is readable for its length; the fd is our open pipe.
+            let n = unsafe { libc::write(self.write.as_raw_fd(), data.as_ptr().cast(), data.len()) };
+            if let Ok(n) = usize::try_from(n) {
+                return Ok(n);
+            }
+            let e = io::Error::last_os_error();
+            if e.kind() != io::ErrorKind::Interrupted {
+                return Err(e);
+            }
+        }
+    }
+
     /// The write end, for splicing a socket into the pipe.
     #[must_use]
     pub fn write_fd(&self) -> std::os::fd::RawFd {

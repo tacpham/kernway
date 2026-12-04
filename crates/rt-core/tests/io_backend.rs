@@ -29,6 +29,20 @@ fn the_requested_driver_is_the_one_running() {
     }
 }
 
+/// Under io_uring, TCP streams must be read from completion receives (phase
+/// 2). A kernel that refused the buffer ring would fall back to readiness
+/// reads, and CI's io_uring job would then not test them.
+#[test]
+fn io_uring_reads_by_completion() {
+    let ex = Executor::new().unwrap();
+    let driver = ex.block_on(async { io_driver() }).expect("block_on").expect("inside an executor");
+    if driver.running == IoBackend::Uring {
+        assert!(driver.completion_reads, "io_uring runs, but streams are read by readiness");
+    } else {
+        assert!(!driver.completion_reads);
+    }
+}
+
 #[test]
 fn outside_an_executor_there_is_no_driver() {
     assert_eq!(io_driver(), None);

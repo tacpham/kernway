@@ -706,6 +706,27 @@ gate in the KEP is measured there. The same run confirmed that the refactor
 left the default path alone: HEAD against the new build, both on epoll,
 plaintext 571k vs 588k and json 495k vs 501k (new build first both times).
 
+### io_uring completion receives (KEP-0014 phase 2a)
+
+Reads now come from a provided-buffer ring (single-shot `RECV` with buffer
+select). Large reads with nothing queued go to the socket directly. Same
+setup as above, 5 interleaved rounds. The host was loaded (load average
+around 20), so the `json` row moved between runs in both directions:
+
+| Workload | epoll | io_uring | Syscalls per request (epoll → io_uring) |
+|---|---|---|---|
+| `plaintext` | 480k req/s | 475k req/s | 2.05 → 1.06 (`recvfrom` gone) |
+| `json` | 427–445k req/s | 393–434k req/s | as plaintext |
+| `upload` (8 MiB) | 697 req/s | 694 req/s | `splice` unchanged |
+| `multipart` (8 MiB) | 448 req/s | 436 req/s | `recvfrom` 33 → direct reads |
+
+The first version used multishot receives. Cancelled at a per-connection
+cap, a receive kept delivering for about 46 more buffers before it stopped,
+so 8 MiB uploads went through user space instead of `splice`: 15% slower
+(multipart 17%, from copying twice). Single-shot receives plus the
+large-read bypass brought both back level. The `writev` per request remains;
+batching sends is phase 2b.
+
 ### macOS, natively
 
 Same three servers and driver on the Mac itself (Apple Silicon, 8 performance +

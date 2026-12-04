@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use super::IoSource;
-use crate::reactor::Ready;
+use crate::reactor::{Ready, RecvPause};
 
 pub(crate) enum UringDriver {}
 
@@ -17,6 +17,34 @@ impl UringDriver {
     }
 
     pub(crate) fn unparker(&self) -> Arc<EventFd> {
+        match *self {}
+    }
+
+    pub(crate) fn completion_reads(&self) -> bool {
+        match *self {}
+    }
+
+    pub(crate) fn register_stream<S: IoSource + ?Sized>(&mut self, _token: usize, _source: &S) -> io::Result<bool> {
+        match *self {}
+    }
+
+    pub(crate) fn recv(&mut self, _token: usize, _buf: &mut [u8], _arm: bool) -> Option<io::Result<usize>> {
+        match *self {}
+    }
+
+    pub(crate) fn recv_busy(&self, _token: usize) -> bool {
+        match *self {}
+    }
+
+    pub(crate) fn drain_queued(&mut self, _token: usize, _f: &mut dyn FnMut(&[u8]) -> io::Result<usize>) -> Option<io::Result<usize>> {
+        match *self {}
+    }
+
+    pub(crate) fn recv_pause(&mut self, _token: usize) -> RecvPause {
+        match *self {}
+    }
+
+    pub(crate) fn arm_readable(&mut self, _token: usize) -> io::Result<()> {
         match *self {}
     }
 

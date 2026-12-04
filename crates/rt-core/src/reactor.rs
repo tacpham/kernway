@@ -35,6 +35,18 @@ pub enum Direction {
     Write,
 }
 
+/// What [`Reactor::recv_pause`] found.
+#[derive(Debug)]
+pub enum RecvPause {
+    /// No receive is in the kernel: the socket may be read directly.
+    Paused,
+    /// A receive is being cancelled: park for reading and ask again (its last
+    /// completion may queue more bytes, which come first).
+    Pending,
+    /// The stream already ended: `Ok` for end of stream, else its error.
+    Ended(io::Result<()>),
+}
+
 /// One readiness report, whichever driver produced it.
 pub(crate) struct Ready {
     pub(crate) token: Token,
@@ -138,9 +150,9 @@ impl Reactor {
                 Some("the IOCP driver is not built yet (KEP-0014 phase 3)".to_owned()),
             ),
         };
-        let running = match driver {
-            Driver::Readiness { .. } => IoBackend::Readiness,
-            Driver::Uring(_) => IoBackend::Uring,
+        let (running, completion_reads) = match &driver {
+            Driver::Readiness { .. } => (IoBackend::Readiness, false),
+            Driver::Uring(uring) => (IoBackend::Uring, uring.completion_reads()),
         };
         Ok(Self {
             driver,
@@ -149,6 +161,7 @@ impl Reactor {
             report: IoDriver {
                 requested: backend,
                 running,
+                completion_reads,
                 fallback,
             },
         })
@@ -187,6 +200,75 @@ impl Reactor {
         }
         self.parked.insert(token, Parked::default());
         Ok(token)
+    }
+
+    /// Register a TCP stream. Returns its token, and whether its reads come
+    /// from completion receives ([`recv`](Self::recv) and friends) rather
+    /// than readiness. Only the io_uring driver with a buffer ring says yes.
+    pub fn register_stream<S: IoSource + ?Sized>(&mut self, source: &mut S) -> io::Result<(Token, bool)> {
+        let token = Token(self.next_token);
+        self.next_token += 1;
+        let completion = match &mut self.driver {
+            Driver::Readiness { poll, .. } => {
+                poll.registry()
+                    .register(source, token, Interest::READABLE | Interest::WRITABLE)?;
+                false
+            }
+            Driver::Uring(uring) => uring.register_stream(token.0, source)?,
+        };
+        self.parked.insert(token, Parked::default());
+        Ok((token, completion))
+    }
+
+    /// Copy what a completion-read stream has received into `buf`.
+    ///
+    /// `Some(Ok(n))`, `n > 0`: bytes read. `Some(Ok(0))` / `Some(Err)`: end of
+    /// stream or its error, once every byte before it was read. `None`:
+    /// nothing yet. With `arm`, a receive is armed if none is, and the caller
+    /// parks for [`Direction::Read`]. `None` too for a stream read by readiness.
+    pub fn recv(&mut self, token: Token, buf: &mut [u8], arm: bool) -> Option<io::Result<usize>> {
+        match &mut self.driver {
+            Driver::Readiness { .. } => None,
+            Driver::Uring(uring) => uring.recv(token.0, buf, arm),
+        }
+    }
+
+    /// Whether the kernel holds a receive for `token`. While it does, the
+    /// socket must not be read directly: bytes could come out of order.
+    pub fn recv_busy(&self, token: Token) -> bool {
+        match &self.driver {
+            Driver::Readiness { .. } => false,
+            Driver::Uring(uring) => uring.recv_busy(token.0),
+        }
+    }
+
+    /// Hand the oldest received bytes of `token` to `f`, which returns how many
+    /// it took (`splice` puts them in its pipe). `None` when nothing is queued.
+    pub fn drain_queued(&mut self, token: Token, f: &mut dyn FnMut(&[u8]) -> io::Result<usize>) -> Option<io::Result<usize>> {
+        match &mut self.driver {
+            Driver::Readiness { .. } => None,
+            Driver::Uring(uring) => uring.drain_queued(token.0, f),
+        }
+    }
+
+    /// Stop receiving on `token` so its socket can be read directly. Call once
+    /// [`drain_queued`](Self::drain_queued) finds nothing. The next
+    /// [`recv`](Self::recv) with `arm` resumes.
+    pub fn recv_pause(&mut self, token: Token) -> RecvPause {
+        match &mut self.driver {
+            Driver::Readiness { .. } => RecvPause::Paused,
+            Driver::Uring(uring) => uring.recv_pause(token.0),
+        }
+    }
+
+    /// Ask once for read readiness on a paused completion-read stream, before
+    /// parking for [`Direction::Read`]. A no-op on the readiness driver, which
+    /// always reports it.
+    pub fn arm_readable(&mut self, token: Token) -> io::Result<()> {
+        match &mut self.driver {
+            Driver::Readiness { .. } => Ok(()),
+            Driver::Uring(uring) => uring.arm_readable(token.0),
+        }
     }
 
     /// Re-arm an already-registered source's interest.
