@@ -191,8 +191,8 @@ impl SchemaConn for Conn {
         Ok(model)
     }
 
-    async fn create_scratch(&mut self) -> Result<String, OrmError> {
-        let name = format!("_kw_scratch_{}", suffix());
+    async fn create_scratch(&mut self, prefix: &str) -> Result<String, OrmError> {
+        let name = format!("{prefix}{}", suffix());
         SqlConn::execute(self, &format!("CREATE DATABASE {}", q(&name)), &[]).await?;
         Ok(name)
     }

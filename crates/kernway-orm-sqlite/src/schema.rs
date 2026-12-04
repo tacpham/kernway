@@ -715,7 +715,7 @@ impl SchemaConn for SqliteConn {
     /// The scratch is this connection's own `main`, which must be empty: give
     /// [`SchemaSync::prepare`](kernway_orm_sql::schema::SchemaSync::prepare) a
     /// connector to a fresh in-memory database.
-    async fn create_scratch(&mut self) -> Result<String, OrmError> {
+    async fn create_scratch(&mut self, _prefix: &str) -> Result<String, OrmError> {
         let used = self.rows("SELECT count(*) FROM main.sqlite_master WHERE name NOT LIKE 'sqlite\\_%' ESCAPE '\\'", &[]).await?;
         let n = used.first().and_then(|r| r.first()).and_then(Value::as_i64).unwrap_or(0);
         if n > 0 {

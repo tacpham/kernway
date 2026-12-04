@@ -20,8 +20,10 @@ pub trait SchemaConn: SqlConn {
     /// current one when `None`.
     fn introspect(&mut self, namespace: Option<&str>) -> impl Future<Output = Result<SchemaModel, OrmError>>;
 
-    /// Create an empty scratch namespace on this server; returns its name.
-    fn create_scratch(&mut self) -> impl Future<Output = Result<String, OrmError>>;
+    /// Create an empty scratch namespace on this server, its name starting with
+    /// `prefix` (already checked by [`SchemaSync`]); returns its name. A backend
+    /// whose scratch is not a named namespace (SQLite's own `main`) ignores it.
+    fn create_scratch(&mut self, prefix: &str) -> impl Future<Output = Result<String, OrmError>>;
 
     /// Run `script` with `namespace` as the default for unqualified names, then put
     /// the connection's default back.
@@ -153,14 +155,28 @@ pub struct SchemaSync {
     allow: Vec<String>,
     ignore: Vec<String>,
     lock_timeout: Duration,
+    scratch_prefix: String,
 }
+
+/// The scratch namespace's name prefix unless [`SchemaSync::scratch_prefix`] says otherwise.
+pub const DEFAULT_SCRATCH_PREFIX: &str = "_kw_scratch_";
+
+/// The longest prefix: 16 hex digits follow, and PostgreSQL names stop at 63 bytes
+/// (MySQL's at 64).
+const MAX_SCRATCH_PREFIX: usize = 63 - 16;
 
 impl SchemaSync {
     /// A sync for the schema file `sql` (`CREATE TABLE` / `CREATE INDEX`, in the
     /// database's dialect).
     #[must_use]
     pub fn new(sql: impl Into<String>) -> Self {
-        Self { sql: sql.into(), allow: Vec::new(), ignore: Vec::new(), lock_timeout: Duration::from_secs(60) }
+        Self {
+            sql: sql.into(),
+            allow: Vec::new(),
+            ignore: Vec::new(),
+            lock_timeout: Duration::from_secs(60),
+            scratch_prefix: DEFAULT_SCRATCH_PREFIX.to_string(),
+        }
     }
 
     /// Allow these held-back changes by key (`drop-column:staff.legacy`, …).
@@ -193,6 +209,22 @@ impl SchemaSync {
         self
     }
 
+    /// Name the scratch namespace [`prepare`](Self::prepare) creates
+    /// `<prefix><16 hex digits>` (default [`DEFAULT_SCRATCH_PREFIX`]).
+    ///
+    /// For a database user granted rights by name pattern: MySQL checks
+    /// `REFERENCES` on a scratch database too, so a user with
+    /// `ALL ON `app\_%`.*` resolves a schema with foreign keys only in a scratch
+    /// named `app_…`. Letters, digits and `_` only, at most 47 characters;
+    /// anything else fails [`prepare`](Self::prepare). Conventionally read from
+    /// `kernway.schema.scratch-prefix`. SQLite resolves in an in-memory `main`
+    /// and ignores it.
+    #[must_use]
+    pub fn scratch_prefix(mut self, prefix: impl Into<String>) -> Self {
+        self.scratch_prefix = prefix.into();
+        self
+    }
+
     /// Resolve the desired schema: run the file in a scratch namespace on the
     /// server behind `connect`, read it back with the same catalog queries used on
     /// real databases, drop the scratch. A syntax error in the file surfaces here.
@@ -201,8 +233,17 @@ impl SchemaSync {
         C: SqlConnect,
         C::Sql: SchemaConn,
     {
+        let prefix = &self.scratch_prefix;
+        if prefix.is_empty()
+            || prefix.len() > MAX_SCRATCH_PREFIX
+            || !prefix.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            return Err(OrmError::Query(format!(
+                "scratch prefix `{prefix}`: use 1 to {MAX_SCRATCH_PREFIX} letters, digits or `_`"
+            )));
+        }
         let mut conn = connect.connect().await?;
-        let scratch = conn.create_scratch().await?;
+        let scratch = conn.create_scratch(prefix).await?;
         let resolved = async {
             conn.run_in(&scratch, &self.sql).await?;
             conn.introspect(Some(&scratch)).await

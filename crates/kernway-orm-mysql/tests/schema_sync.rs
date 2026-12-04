@@ -213,3 +213,43 @@ fn a_destructive_change_is_classed_held_with_its_reason() {
         assert!(plan.to_string().contains("allow-destructive = alter-column:staff.name"));
     });
 }
+
+/// A user granted rights by name pattern (`ALL ON kwapp\_%.*`, plus `CREATE` and
+/// `DROP` server-wide) may create the default scratch database but not reference
+/// its tables in a foreign key. With a scratch prefix inside its pattern, the
+/// same schema resolves.
+#[test]
+fn a_user_granted_by_name_pattern_resolves_in_a_scratch_named_for_it() {
+    let _turn = serial();
+    run(async {
+        let root = MySqlConnect(MysqlConfig::from_url(&root_url()).unwrap());
+        let mut c = root.connect().await.unwrap();
+        for sql in [
+            "DROP USER IF EXISTS 'kw_prefixed'@'%'",
+            "CREATE USER 'kw_prefixed'@'%' IDENTIFIED BY 'kw-prefixed-pw'",
+            "GRANT ALL ON `kwapp\\_%`.* TO 'kw_prefixed'@'%'",
+            "GRANT CREATE, DROP ON *.* TO 'kw_prefixed'@'%'",
+        ] {
+            c.execute(sql, &[]).await.unwrap();
+        }
+        let mut cfg = MysqlConfig::from_url(&root_url()).unwrap();
+        cfg.user = "kw_prefixed".into();
+        cfg.password = "kw-prefixed-pw".into();
+        cfg.database = None;
+        let user = MySqlConnect(cfg);
+
+        let denied = SchemaSync::new(V2).prepare(&user).await;
+        assert!(denied.is_err(), "REFERENCES is denied in `_kw_scratch_…`");
+
+        let desired = SchemaSync::new(V2).scratch_prefix("kwapp_scratch_").prepare(&user).await;
+        assert!(desired.is_ok(), "{:?}", desired.err());
+
+        let left = scalar(&root, "SELECT COUNT(*) FROM information_schema.schemata WHERE schema_name LIKE 'kwapp\\_scratch\\_%' OR schema_name LIKE '\\_kw\\_scratch\\_%'").await;
+        assert_eq!(left.as_i64(), Some(0), "both scratch databases were dropped");
+
+        for bad in ["", "app-scratch", "app`; DROP", &"x".repeat(48)] {
+            assert!(SchemaSync::new(V2).scratch_prefix(bad).prepare(&user).await.is_err(), "prefix {bad:?} is refused");
+        }
+        c.execute("DROP USER 'kw_prefixed'@'%'", &[]).await.unwrap();
+    });
+}

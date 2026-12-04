@@ -4,7 +4,8 @@
 //!
 //! A namespace is a PostgreSQL schema: [`introspect(None)`](SchemaConn::introspect)
 //! reads `current_schema()`, and the schema file is resolved in a throw-away
-//! `_kw_scratch_<hex>` schema with `search_path` pointed at it.
+//! `_kw_scratch_<hex>` schema (prefix set by `SchemaSync::scratch_prefix`) with
+//! `search_path` pointed at it.
 //!
 //! What the model does not carry, and so is not managed here: expression and
 //! partial indexes, exclusion constraints, index methods / sort orders / `INCLUDE`
@@ -332,8 +333,8 @@ impl SchemaConn for Conn {
         Ok(model)
     }
 
-    async fn create_scratch(&mut self) -> Result<String, OrmError> {
-        let name = format!("_kw_scratch_{}", suffix());
+    async fn create_scratch(&mut self, prefix: &str) -> Result<String, OrmError> {
+        let name = format!("{prefix}{}", suffix());
         SqlConn::execute(self, &format!("CREATE SCHEMA {}", q(&name)), &[]).await?;
         Ok(name)
     }
