@@ -127,6 +127,13 @@ pub trait SqlDialect: Send + Sync + 'static {
         }
     }
 
+    /// The characters `LIKE` treats as wildcards here, escaped when a
+    /// pattern must match text literally. Standard SQL: `%` and `_`; SQL
+    /// Server adds `[`.
+    fn like_wildcards(&self) -> &'static [char] {
+        &['%', '_']
+    }
+
     /// How to ask the planner how many rows a `SELECT` would return without
     /// running it: the prefix that turns the statement into a JSON plan
     /// (`"EXPLAIN (FORMAT JSON) "`) and the plan keys that hold the estimate,

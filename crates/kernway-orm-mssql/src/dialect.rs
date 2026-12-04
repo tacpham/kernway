@@ -21,6 +21,11 @@ impl SqlDialect for SqlServerDialect {
         "sqlserver"
     }
 
+    /// `[a-z]` is a character class in SQL Server's `LIKE`.
+    fn like_wildcards(&self) -> &'static [char] {
+        &['%', '_', '[']
+    }
+
     fn placeholder(&self, index: usize) -> String {
         format!("@P{index}")
     }

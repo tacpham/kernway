@@ -20,6 +20,10 @@ pub(crate) enum Frag {
     /// `[qual]col IN (values)`, split and/or inlined to fit the backend's
     /// limits when rendered.
     In { qual: &'static str, col: &'static str, values: Vec<Param> },
+    /// ` LIKE '%text%' ESCAPE '!'` with `text` matched literally. The pattern
+    /// is built when rendered, because which characters are wildcards (and
+    /// so must be escaped) depends on the backend.
+    Contains(String),
 }
 
 /// Render a [`Spec`] over entity `U`'s fields into fragments, each column
@@ -45,18 +49,7 @@ pub(crate) fn spec_frags<U: Entity>(spec: &Spec, qual: &'static str, out: &mut V
         }
         Spec::Contains(f, v) => {
             if qcol::<U>(f, qual, out, error) {
-                // `!` escapes: every SQL backend takes it (a backslash means different
-                // things in MySQL string literals); `[` is a wildcard in SQL Server.
-                let mut pattern = String::with_capacity(v.len() + 2);
-                pattern.push('%');
-                for c in v.chars() {
-                    if matches!(c, '!' | '%' | '_' | '[') {
-                        pattern.push('!');
-                    }
-                    pattern.push(c);
-                }
-                pattern.push('%');
-                out.extend([Frag::Raw(" LIKE "), Frag::Param(Param::Str(pattern)), Frag::Raw(" ESCAPE '!'")]);
+                out.push(Frag::Contains(v.clone()));
             }
         }
         Spec::In(_, vs) if vs.is_empty() => out.push(Frag::Raw("1 = 0")),
@@ -135,8 +128,29 @@ pub(crate) fn push_frags(q: &mut Sql, frags: &[Frag]) {
                 q.param(p.clone());
             }
             Frag::In { qual, col, values } => push_in(q, qual, col, values),
+            Frag::Contains(text) => {
+                let pattern = contains_pattern(text, q.dialect().like_wildcards());
+                q.push(" LIKE ").param(Param::Str(pattern)).push(" ESCAPE '!'");
+            }
         }
     }
+}
+
+/// `%text%` with `text` literal: the backend's wildcards and the escape char
+/// `!` are escaped. `!`, because every SQL backend takes it (a backslash means
+/// different things in MySQL string literals). Only real wildcards are
+/// escaped: Oracle refuses an escape before any other character (ORA-01424).
+fn contains_pattern(text: &str, wildcards: &[char]) -> String {
+    let mut pattern = String::with_capacity(text.len() + 2);
+    pattern.push('%');
+    for c in text.chars() {
+        if c == '!' || wildcards.contains(&c) {
+            pattern.push('!');
+        }
+        pattern.push(c);
+    }
+    pattern.push('%');
+    pattern
 }
 
 /// `col IN (…)` within the backend's limits: lists longer than its `IN`
@@ -388,7 +402,9 @@ where
                 }
                 let f = match agg {
                     AggregateFn::Sum => "SUM(",
-                    AggregateFn::Avg => "AVG(",
+                    // `1.0 *`: SQL Server averages an integer column in integer
+                    // arithmetic (AVG(11, 20) = 15), the others do not.
+                    AggregateFn::Avg => "AVG(1.0 * ",
                     AggregateFn::Min => "MIN(",
                     AggregateFn::Max => "MAX(",
                     AggregateFn::Count => "COUNT(",
@@ -532,5 +548,20 @@ fn number(v: &crate::Value) -> Option<f64> {
         crate::Value::Float(f) => Some(*f),
         crate::Value::Decimal(t) | crate::Value::Text(t) => t.trim().parse().ok(),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod contains_tests {
+    use super::contains_pattern;
+
+    #[test]
+    fn only_the_backends_wildcards_and_the_escape_char_are_escaped() {
+        let standard = ['%', '_'];
+        assert_eq!(contains_pattern("50% off", &standard), "%50!% off%");
+        assert_eq!(contains_pattern("a_b", &standard), "%a!_b%");
+        // Oracle refuses `!` before anything but a wildcard or `!` (ORA-01424).
+        assert_eq!(contains_pattern("say! [now]", &standard), "%say!! [now]%");
+        assert_eq!(contains_pattern("say! [now]", &['%', '_', '[']), "%say!! ![now]%");
     }
 }
