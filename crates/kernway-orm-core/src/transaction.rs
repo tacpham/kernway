@@ -64,6 +64,11 @@ pub trait TxRepository<T: Entity> {
         let _ = (id, version);
         Box::pin(async { Err(OrmError::Unsupported("delete_versioned".into())) })
     }
+    /// Insert only — see [`Repository::insert`](crate::Repository::insert).
+    fn insert<'a>(&'a self, entity: T) -> BoxFuture<'a, Result<T, OrmError>> {
+        let _ = entity;
+        Box::pin(async { Err(OrmError::Unsupported("insert".into())) })
+    }
 }
 
 /// A live transaction handle, passed (owned) to the

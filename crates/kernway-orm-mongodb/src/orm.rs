@@ -280,12 +280,7 @@ impl Store {
         let is_new = p.auto && (id.as_i64() == Some(0) || id.as_u64() == Some(0) || id.as_str() == Some(""));
         let coll = self.coll::<T>();
         if is_new {
-            let mut j = serde_json::to_value(&entity).map_err(conv)?;
-            let new_id = if id.is_string() { J::String(ObjectId::new().to_hex()) } else { J::from(self.next_ids(T::table_name(), 1).await?) };
-            j[p.field] = new_id;
-            let e: T = serde_json::from_value(j).map_err(conv)?;
-            coll.insert_many_documents(vec![entity_to_doc(&e)?], true).await.map_err(OrmError::from)?;
-            return Ok(e);
+            return self.insert(entity).await;
         }
         if let Some(vc) = version_col::<T>() {
             return self.save_versioned(entity, vc).await;
@@ -303,6 +298,27 @@ impl Store {
             return Err(OrmError::NotFound);
         }
         Ok(entity)
+    }
+
+    /// Insert as a new document — a generated key assigned when the entity has
+    /// none yet; an existing `_id` is a duplicate-key error (`UniqueViolation`).
+    async fn insert<T: Entity + Serialize + DeserializeOwned>(&self, entity: T) -> Result<T, OrmError> {
+        self.ensure_indexes::<T>().await?;
+        let p = pk::<T>();
+        let id = serde_json::to_value(entity.id()).map_err(conv)?;
+        let fresh = p.auto && (id.as_i64() == Some(0) || id.as_u64() == Some(0) || id.as_str() == Some(""));
+        if p.auto && !fresh {
+            return Err(OrmError::Query("insert: the entity already has a generated key, so it was stored before; use save".into()));
+        }
+        let e = if fresh {
+            let mut j = serde_json::to_value(&entity).map_err(conv)?;
+            j[p.field] = if id.is_string() { J::String(ObjectId::new().to_hex()) } else { J::from(self.next_ids(T::table_name(), 1).await?) };
+            serde_json::from_value(j).map_err(conv)?
+        } else {
+            entity
+        };
+        self.coll::<T>().insert_many_documents(vec![entity_to_doc(&e)?], true).await.map_err(OrmError::from)?;
+        Ok(e)
     }
 
     async fn delete_by_id<T: Entity>(&self, id: &T::Id) -> Result<(), OrmError> {
@@ -476,6 +492,10 @@ impl<T: Entity + Serialize + DeserializeOwned + 'static> Repository<T> for Mongo
 
     fn delete_versioned<'a>(&'a self, id: &'a T::Id, version: i64) -> BoxFuture<'a, Result<(), OrmError>> {
         Box::pin(self.store.delete_versioned::<T>(id, version))
+    }
+
+    fn insert<'a>(&'a self, entity: T) -> BoxFuture<'a, Result<T, OrmError>> {
+        Box::pin(self.store.insert(entity))
     }
 
     fn query(&self) -> Box<dyn QueryBuilder<T>> {
@@ -765,6 +785,9 @@ impl<T: Entity + Serialize + DeserializeOwned + 'static> TxRepository<T> for Mon
     }
     fn delete_versioned<'a>(&'a self, id: &'a T::Id, version: i64) -> BoxFuture<'a, Result<(), OrmError>> {
         Box::pin(async move { self.store.delete_versioned::<T>(id, version).await.map_err(tx_error) })
+    }
+    fn insert<'a>(&'a self, entity: T) -> BoxFuture<'a, Result<T, OrmError>> {
+        Box::pin(async move { self.store.insert(entity).await.map_err(tx_error) })
     }
 }
 

@@ -1130,6 +1130,7 @@ dependencies = [
  "kernway-orm-core",
  "kernway-orm-macro",
  "kernway-orm-sql",
+ "kernway-orm-web",
  "kernway-scheduler",
  "kernway-wire",
  "rt-core",

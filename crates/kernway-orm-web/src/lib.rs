@@ -43,6 +43,7 @@
 //! # }
 //! ```
 
+pub mod lease;
 pub mod merge;
 pub mod ui;
 

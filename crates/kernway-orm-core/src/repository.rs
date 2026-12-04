@@ -123,4 +123,15 @@ pub trait Repository<T: Entity> {
         let _ = (id, version);
         Box::pin(async { Err(OrmError::Unsupported("delete_versioned".into())) })
     }
+
+    /// Insert `entity` as a **new** record — never an update. A generated key is
+    /// assigned as by [`save`](Self::save); a record already stored under the
+    /// entity's key is [`OrmError::UniqueViolation`], and nothing changes. Where
+    /// `save` would overwrite, this lets exactly one of several concurrent
+    /// writers of the same key win (a `POST` that must not replace, a lease).
+    /// The default refuses ([`OrmError::Unsupported`]).
+    fn insert<'a>(&'a self, entity: T) -> BoxFuture<'a, Result<T, OrmError>> {
+        let _ = entity;
+        Box::pin(async { Err(OrmError::Unsupported("insert".into())) })
+    }
 }

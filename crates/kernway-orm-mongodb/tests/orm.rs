@@ -447,6 +447,15 @@ fn optimistic_versions() {
         codes2.query().update_all(vec![kernway_orm_core::Assign::Add("ver", 1)]).await.unwrap_err();
         assert_eq!(codes2.find_by_id(&"VN".to_string()).await.unwrap().unwrap(), before, "the version is the ORM's");
 
+        // insert: new only — an existing key is a duplicate, the stored one untouched.
+        let dup = codes2.insert(VCode { label: "overwrite?".into(), ..before.clone() }).await;
+        assert!(matches!(dup, Err(OrmError::UniqueViolation { .. })), "{dup:?}");
+        assert_eq!(codes2.find_by_id(&"VN".to_string()).await.unwrap().unwrap(), before);
+        let new_doc = repo.insert(VDoc { id: 0, title: "inserted".into(), ver: 0 }).await.unwrap();
+        assert!(new_doc.id > 0);
+        assert!(matches!(repo.insert(new_doc.clone()).await, Err(OrmError::Query(_))));
+        repo.delete_by_id(&new_doc.id).await.unwrap();
+
         // Row estimates: the collection's metadata count, unfiltered only.
         assert_eq!(repo.query().fetch_count_estimate().await.unwrap(), repo.count().await.unwrap());
         assert!(matches!(repo.query().filter_eq("title", "moved").fetch_count_estimate().await, Err(OrmError::Unsupported(_))));

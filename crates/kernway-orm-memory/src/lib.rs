@@ -572,6 +572,25 @@ where
         Ok(store.contains_key(id))
     }
 
+    fn insert_sync(&self, entity: T) -> Result<T, OrmError> {
+        let auto = T::columns().iter().any(|c| c.primary_key && c.auto);
+        if auto && entity.id() != T::Id::default() {
+            return Err(OrmError::Query("insert: the entity already has a generated key, so it was stored before; use save".into()));
+        }
+        let entity = self.maybe_assign_id(entity)?;
+        let mut store = self
+            .store
+            .lock()
+            .map_err(|e| OrmError::Transaction(format!("mutex poisoned: {e}")))?;
+        let id = entity.id();
+        if store.contains_key(&id) {
+            let pk = T::columns().iter().find(|c| c.primary_key).map_or("id", |c| c.field);
+            return Err(OrmError::UniqueViolation { field: pk.to_string() });
+        }
+        store.insert(id, entity.clone());
+        Ok(entity)
+    }
+
     fn save_sync(&self, entity: T) -> Result<T, OrmError> {
         let mut entity = self.maybe_assign_id(entity)?;
         let id = entity.id();
@@ -688,6 +707,10 @@ where
 
     fn delete_versioned<'a>(&'a self, id: &'a T::Id, version: i64) -> BoxFuture<'a, Result<(), OrmError>> {
         Box::pin(async move { self.delete_versioned_sync(id, version) })
+    }
+
+    fn insert<'a>(&'a self, entity: T) -> BoxFuture<'a, Result<T, OrmError>> {
+        Box::pin(async move { self.insert_sync(entity) })
     }
 
     fn delete_all_by_ids<'a>(&'a self, ids: &'a [T::Id]) -> BoxFuture<'a, Result<(), OrmError>> {
@@ -972,6 +995,19 @@ mod tests {
         for bad in [vec![Assign::Set("version", "9".into())], vec![Assign::Set("id", "9".into())], vec![Assign::Add("title", 1)], vec![]] {
             assert!(block_on(repo.query().update_all(bad.clone())).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn memory_insert_never_overwrites() {
+        let repo = InMemoryRepository::<Doc>::new();
+        let a = block_on(repo.insert(Doc { id: 0, title: "a".into(), version: 0 })).unwrap();
+        assert!(a.id > 0);
+        assert!(matches!(block_on(repo.insert(a.clone())), Err(OrmError::Query(_))), "stored already: save it");
+        let stock = InMemoryRepository::<Stock>::new();
+        let s = block_on(stock.insert(Stock { warehouse: "HCM".into(), sku: "gel".into(), quantity: 5 })).unwrap();
+        let dup = block_on(stock.insert(Stock { quantity: 99, ..s.clone() }));
+        assert!(matches!(dup, Err(OrmError::UniqueViolation { .. })), "{dup:?}");
+        assert_eq!(block_on(stock.find_by_id(&s.id())).unwrap(), Some(s));
     }
 
     #[test]

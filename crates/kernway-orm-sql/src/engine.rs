@@ -182,6 +182,22 @@ fn row_params<T: Serialize>(entity: &T, cols: &[&ColumnDef]) -> Result<Vec<Param
         .collect())
 }
 
+/// Insert `entity` as a new row — never an update ([`Repository::insert`]):
+/// an existing key is the database's unique violation.
+///
+/// [`Repository::insert`]: kernway_orm_core::Repository::insert
+pub async fn insert_new<T, C>(c: &mut C, entity: T) -> Result<T, OrmError>
+where
+    T: Entity + Serialize + DeserializeOwned,
+    T::Id: Serialize,
+    C: SqlConn,
+{
+    if is_auto_pk::<T>() && !is_new_auto_entity(&entity)? {
+        return Err(OrmError::Query("insert: the entity already has a generated key, so it was stored before; use save".into()));
+    }
+    insert(c, &entity).await
+}
+
 async fn insert<T, C>(c: &mut C, entity: &T) -> Result<T, OrmError>
 where
     T: Entity + Serialize + DeserializeOwned,

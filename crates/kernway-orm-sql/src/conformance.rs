@@ -198,6 +198,19 @@ fn atomic_updates<H: Harness>(h: H) {
         assert_eq!(repo.query().update_all(vec![Assign::Add("qty", 10)]).await.unwrap(), 2);
         assert_eq!(repo.find_by_id(&other.id).await.unwrap().unwrap().qty, 15);
 
+        // insert: a new record, never an update.
+        let fresh = repo.insert(item("inserted", 1, 0.0, true, None)).await.unwrap();
+        assert!(fresh.id > 0, "a generated key, as save gives");
+        assert!(matches!(repo.insert(fresh.clone()).await, Err(OrmError::Query(_))), "a stored record (it has its key) is saved, not inserted");
+        repo.delete_by_id(&fresh.id).await.unwrap();
+        fresh_table::<Member, H>(&h, &db).await;
+        let members = db.repository::<Member>();
+        let ann = Member { code: "A1".into(), email: "ann@x".into(), level: 1 };
+        members.insert(ann.clone()).await.unwrap();
+        let dup = members.insert(Member { email: "other@x".into(), level: 9, ..ann.clone() }).await;
+        assert!(matches!(dup, Err(OrmError::UniqueViolation { .. })), "{dup:?}");
+        assert_eq!(members.find_by_id(&"A1".to_string()).await.unwrap(), Some(ann), "the existing record is untouched");
+
         // Refusals: the key, an unknown field, nothing to do.
         for bad in [vec![Assign::Set("id", "9".into())], vec![Assign::Add("no_such", 1)], vec![]] {
             assert!(repo.query().update_all(bad.clone()).await.is_err(), "{bad:?}");
