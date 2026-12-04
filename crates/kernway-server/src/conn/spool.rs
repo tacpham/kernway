@@ -80,6 +80,9 @@ struct OpenPart {
     writer: PoolWriter,
     /// Bytes gathered for the next write (written when it reaches `chunk`).
     pending: Vec<u8>,
+    /// A buffer to read into next, when the last read buffer went to the
+    /// writer whole (see `Step::Data` in [`spool_form`]).
+    spare: Vec<u8>,
 }
 
 /// The part the splitter is inside.
@@ -147,6 +150,7 @@ pub(crate) async fn spool_form<T: Transport>(
                         spool,
                         writer: PoolWriter::new(file),
                         pending: Vec::with_capacity(chunk),
+                        spare: Vec::with_capacity(chunk),
                     }))
                 } else {
                     Current::Field(meta, Vec::new())
@@ -166,6 +170,18 @@ pub(crate) async fn spool_form<T: Transport>(
                             return Err(spool_full());
                         }
                         part.spool.len += n as u64;
+                        if part.pending.is_empty() && n >= chunk / 2 {
+                            // Most of the read buffer is file data: write it from
+                            // where it was read instead of copying it into
+                            // `pending`. Only the unsplit tail (shorter than the
+                            // delimiter, unless a part ends here) moves.
+                            let mut next = std::mem::take(&mut part.spare);
+                            next.clear();
+                            next.extend_from_slice(&input[n..]);
+                            let full = std::mem::replace(&mut input, next);
+                            part.spare = part.writer.write(full, n).await.map_err(|e| spool_failed(&e))?;
+                            continue;
+                        }
                         part.pending.extend_from_slice(&input[..n]);
                         if part.pending.len() >= chunk {
                             let full = std::mem::take(&mut part.pending);
@@ -187,7 +203,7 @@ pub(crate) async fn spool_form<T: Transport>(
                     body: FormPartBody::Memory(body),
                 }),
                 Current::File(part) => {
-                    let OpenPart { meta, spool, mut writer, pending } = *part;
+                    let OpenPart { meta, spool, mut writer, pending, .. } = *part;
                     if !pending.is_empty() {
                         let len = pending.len();
                         writer.write(pending, len).await.map_err(|e| spool_failed(&e))?;
