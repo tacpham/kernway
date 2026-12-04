@@ -266,6 +266,19 @@ fn query_builder<H: Harness>(h: H) {
         assert!(repo.query().filter_eq("no_such_field", "1").fetch_all().await.is_err(), "unknown field is an error");
         // A filter value is a bound parameter, never SQL.
         assert_eq!(repo.query().filter_eq("name", "x' OR '1'='1").fetch_count().await.unwrap(), 0);
+        // `contains` is literal text: the LIKE wildcards and the escape char are characters.
+        for name in ["50% off", "a_b", "say! [now]"] {
+            repo.save(Item { id: 0, name: name.into(), qty: 100, price: 0.0, active: false, note: None }).await.unwrap();
+        }
+        let containing = |v: &'static str| {
+            let repo = &repo;
+            async move { repo.query().filter_spec(Spec::contains("name", v)).fetch_count().await.unwrap() }
+        };
+        assert_eq!(containing("item-1").await, 10);
+        assert_eq!(containing("%").await, 1, "a % in the value is a percent sign");
+        assert_eq!(containing("_").await, 1, "an _ is an underscore");
+        assert_eq!(containing("! [").await, 1, "the escape char and SQL Server's [");
+        assert_eq!(containing("nowhere").await, 0);
     });
 }
 

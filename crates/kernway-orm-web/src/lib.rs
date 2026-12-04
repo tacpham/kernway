@@ -16,6 +16,9 @@
 //! (comma-separated values). Filter terms combine with `AND`; for `OR` build a
 //! [`Spec`] directly. A leading `-` on a sort field means descending.
 //!
+//! For kernway-ui data tables (1-based `page`/`size` or `offset`/`limit`, `q`
+//! search, `contains`, a stable sort that ends on the id) use the [`ui`] profile.
+//!
 //! ## Whitelist (why validation matters)
 //!
 //! [`QueryConfig`] lists the fields that may be filtered and sorted. It doubles
@@ -39,6 +42,8 @@
 //! # let _ = qs; Ok(())
 //! # }
 //! ```
+
+pub mod ui;
 
 use kernway_core::fields::QueryParams;
 use kernway_orm_core::{

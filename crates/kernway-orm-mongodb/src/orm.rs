@@ -204,6 +204,11 @@ pub fn spec_filter<T: Entity>(s: &Spec) -> Document {
             let (k, _) = field(f);
             doc! { k => crate::bson::Regex::new(&like_regex(v), "s") }
         }
+        Spec::Contains(f, v) => {
+            let (k, _) = field(f);
+            let literal: String = v.chars().map(regex_escape).collect();
+            doc! { k => crate::bson::Regex::new(&literal, "s") }
+        }
         Spec::In(f, vs) => {
             let (k, c) = field(f);
             doc! { k => doc! { "$in" => vs.iter().map(|v| spec_value(c, v)).collect::<Vec<_>>() } }

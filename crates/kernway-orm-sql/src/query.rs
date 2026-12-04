@@ -43,6 +43,22 @@ pub(crate) fn spec_frags<U: Entity>(spec: &Spec, qual: &'static str, out: &mut V
                 out.extend([Frag::Raw(" LIKE "), Frag::Param(Param::Str(v.clone()))]);
             }
         }
+        Spec::Contains(f, v) => {
+            if qcol::<U>(f, qual, out, error) {
+                // `!` escapes: every SQL backend takes it (a backslash means different
+                // things in MySQL string literals); `[` is a wildcard in SQL Server.
+                let mut pattern = String::with_capacity(v.len() + 2);
+                pattern.push('%');
+                for c in v.chars() {
+                    if matches!(c, '!' | '%' | '_' | '[') {
+                        pattern.push('!');
+                    }
+                    pattern.push(c);
+                }
+                pattern.push('%');
+                out.extend([Frag::Raw(" LIKE "), Frag::Param(Param::Str(pattern)), Frag::Raw(" ESCAPE '!'")]);
+            }
+        }
         Spec::In(_, vs) if vs.is_empty() => out.push(Frag::Raw("1 = 0")),
         Spec::In(f, vs) => match column_for_field::<U>(f) {
             Some(c) => out.push(Frag::In { qual, col: c.name, values: vs.iter().map(|v| filter_param::<U>(f, v)).collect() }),

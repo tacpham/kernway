@@ -8,6 +8,7 @@ use kernway_core::{
     response::{IntoResponse, Response},
 };
 use serde::{de::DeserializeOwned, Serialize};
+use serde_json::{Map, Value};
 
 // ============================================================
 // Json<T> — request extractor + response type
@@ -206,6 +207,94 @@ impl ProblemDetail {
 const PROBLEM_JSON: &str = "application/problem+json";
 
 /// A problem body as a response with `status` and the problem media type.
+/// An RFC 9457 problem (`application/problem+json`) with extension members, in the
+/// shape kernway-ui's backend contract (section 3) uses: `type`, `title`, `status`, `detail`, and for `422` an `errors`
+/// list `{ path, code, params }`. Other members go in with [`with`](Self::with).
+#[derive(Debug, Clone, Serialize)]
+pub struct Problem {
+    /// A URI naming the problem type; `about:blank` when the status says it all.
+    #[serde(rename = "type")]
+    pub kind: String,
+    /// Short summary, the same for every occurrence of the type.
+    pub title: String,
+    /// The HTTP status.
+    pub status: u16,
+    /// This occurrence, for a person.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    /// Extension members (`errors`, `version`…).
+    #[serde(flatten)]
+    pub extensions: Map<String, Value>,
+}
+
+impl Problem {
+    /// A problem with `status` and `title`, type `about:blank`.
+    #[must_use]
+    pub fn new(status: u16, title: &str) -> Self {
+        Self { kind: "about:blank".into(), title: title.into(), status, detail: None, extensions: Map::new() }
+    }
+
+    /// Set the occurrence detail.
+    #[must_use]
+    pub fn detail(mut self, detail: impl Into<String>) -> Self {
+        self.detail = Some(detail.into());
+        self
+    }
+
+    /// Set the type URI.
+    #[must_use]
+    pub fn kind(mut self, uri: impl Into<String>) -> Self {
+        self.kind = uri.into();
+        self
+    }
+
+    /// Add an extension member.
+    #[must_use]
+    pub fn with(mut self, key: &str, value: impl Serialize) -> Self {
+        self.extensions.insert(key.into(), serde_json::to_value(value).unwrap_or(Value::Null));
+        self
+    }
+
+    /// `400`: parameters the endpoint does not accept.
+    #[must_use]
+    pub fn bad_request(detail: impl Into<String>) -> Self {
+        Self::new(400, "Bad Request").detail(detail)
+    }
+
+    /// `404`: no such record.
+    #[must_use]
+    pub fn not_found(detail: impl Into<String>) -> Self {
+        Self::new(404, "Not Found").detail(detail)
+    }
+
+    /// `409`: the record changed since the client read it — its `version` is now
+    /// `current`. kernway-ui keeps what the user typed and offers a reload.
+    #[must_use]
+    pub fn version_conflict(current: i64) -> Self {
+        Self::new(409, "Conflict").detail("the record was changed by someone else").with("version", current)
+    }
+
+    /// `422`: the data breaks the rules; `errors` are `{ path, code, params }`
+    /// (kernway-validation's `ui_schema::UiError` serializes to exactly that).
+    #[must_use]
+    pub fn validation<E: Serialize>(errors: &[E]) -> Self {
+        Self::new(422, "Validation failed").with("errors", errors)
+    }
+
+    /// `500`, with a detail that must not leak internals.
+    #[must_use]
+    pub fn internal(detail: impl Into<String>) -> Self {
+        Self::new(500, "Internal Server Error").detail(detail)
+    }
+}
+
+impl IntoResponse for Problem {
+    fn into_response(self) -> Response {
+        problem(StatusCode(self.status), &self)
+    }
+}
+
+
 fn problem<T: Serialize>(status: StatusCode, body: &T) -> Response {
     let r = json(status, body);
     if r.status == status {
@@ -297,6 +386,18 @@ fn validation_response(errors: &ValidationErrors) -> Response {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn problems_serialize_as_rfc_9457_with_extensions() {
+        let r = crate::Problem::validation(&[serde_json::json!({ "path": "/email", "code": "format", "params": { "format": "email" } })]).into_response();
+        assert_eq!(r.status.0, 422);
+        assert_eq!(r.headers.get("content-type").unwrap(), "application/problem+json");
+        let body: serde_json::Value = serde_json::from_slice(r.body_bytes()).unwrap();
+        assert_eq!(body["type"], "about:blank");
+        assert_eq!(body["errors"][0]["path"], "/email");
+        let c: serde_json::Value = serde_json::from_slice(crate::Problem::version_conflict(8).into_response().body_bytes()).unwrap();
+        assert_eq!((c["status"].as_u64(), c["version"].as_i64()), (Some(409), Some(8)));
+    }
+
     use super::*;
     use kernway_core::request::Request;
     use serde::Deserialize;

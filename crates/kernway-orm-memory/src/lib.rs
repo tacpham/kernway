@@ -77,7 +77,8 @@ where
     store: Arc<Mutex<HashMap<T::Id, T>>>,
     filters: Vec<Filter>,
     spec: Option<kernway_orm_core::spec::Spec>,
-    order: Option<Order>,
+    /// Sort keys in priority order: each `order_by_*` call adds one, as in SQL.
+    order: Vec<Order>,
     limit: Option<u64>,
     offset: u64,
 }
@@ -92,7 +93,7 @@ where
             store,
             filters: Vec::new(),
             spec: None,
-            order: None,
+            order: Vec::new(),
             limit: None,
             offset: 0,
         }
@@ -108,8 +109,10 @@ where
 
         items.retain(|entity| self.matches_filters(entity));
 
-        if let Some(order) = &self.order {
-            items.sort_by(|left, right| compare_entities(left, right, order));
+        if !self.order.is_empty() {
+            items.sort_by(|left, right| {
+                self.order.iter().map(|o| compare_entities(left, right, o)).find(|c| c.is_ne()).unwrap_or(CmpOrdering::Equal)
+            });
         }
 
         Ok(items)
@@ -357,12 +360,12 @@ where
     }
 
     fn order_by_asc(mut self: Box<Self>, field: &'static str) -> Box<dyn QueryBuilder<T>> {
-        self.order = Some(Order::Asc(field));
+        self.order.push(Order::Asc(field));
         self
     }
 
     fn order_by_desc(mut self: Box<Self>, field: &'static str) -> Box<dyn QueryBuilder<T>> {
-        self.order = Some(Order::Desc(field));
+        self.order.push(Order::Desc(field));
         self
     }
 
@@ -802,6 +805,17 @@ mod tests {
 
     fn metric(score: i64) -> Metric {
         Metric { id: 0, score }
+    }
+
+    #[test]
+    fn memory_later_sort_keys_break_ties_of_earlier_ones() {
+        let repo = InMemoryRepository::<Metric>::new();
+        for s in [2, 1, 2, 2] {
+            block_on(repo.save(metric(s))).unwrap();
+        }
+        let items = block_on(repo.query().order_by_desc("score").order_by_desc("id").fetch_all()).unwrap();
+        let keys: Vec<(i64, u64)> = items.iter().map(|m| (m.score, m.id)).collect();
+        assert_eq!(keys, vec![(2, 4), (2, 3), (2, 1), (1, 2)]);
     }
 
     #[test]

@@ -48,7 +48,7 @@ fn spec_to_meili(spec: &Spec) -> String {
         Spec::Lt(f, v) => format!("{} < {}", f, q(v)),
         Spec::Gte(f, v) => format!("{} >= {}", f, q(v)),
         Spec::Lte(f, v) => format!("{} <= {}", f, q(v)),
-        Spec::Like(f, v) => format!("{} CONTAINS {}", f, q(v)),
+        Spec::Like(f, v) | Spec::Contains(f, v) => format!("{} CONTAINS {}", f, q(v)),
         Spec::In(f, vs) => {
             let list = vs.iter().map(|v| q(v)).collect::<Vec<_>>().join(", ");
             format!("{} IN [{}]", f, list)

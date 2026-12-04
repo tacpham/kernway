@@ -41,6 +41,9 @@ pub enum Spec {
     Lte(&'static str, String),
     /// Substring / full-text match on `field`.
     Like(&'static str, String),
+    /// `field` contains `value` as literal text — no wildcards, on every backend
+    /// (`%` and `_` in the value are just characters).
+    Contains(&'static str, String),
     /// `field` is one of the values.
     In(&'static str, Vec<String>),
     /// `from <= field <= to`
@@ -85,6 +88,10 @@ impl Spec {
     /// Substring / full-text match.
     pub fn like(field: &'static str, value: impl Into<String>) -> Self {
         Spec::Like(field, value.into())
+    }
+    /// `field` contains `value` literally ([`Spec::Contains`]).
+    pub fn contains(field: &'static str, value: impl Into<String>) -> Self {
+        Spec::Contains(field, value.into())
     }
     /// `field` in the given set.
     pub fn in_(field: &'static str, values: impl IntoIterator<Item = String>) -> Self {
@@ -138,7 +145,7 @@ impl Spec {
             Spec::Lt(f, v) => cmp(get(f), v) == Some(Ordering::Less),
             Spec::Gte(f, v) => matches!(cmp(get(f), v), Some(Ordering::Greater | Ordering::Equal)),
             Spec::Lte(f, v) => matches!(cmp(get(f), v), Some(Ordering::Less | Ordering::Equal)),
-            Spec::Like(f, v) => get(f).is_some_and(|c| c.contains(v.as_str())),
+            Spec::Like(f, v) | Spec::Contains(f, v) => get(f).is_some_and(|c| c.contains(v.as_str())),
             Spec::In(f, vs) => {
                 let got = get(f);
                 vs.iter().any(|v| cmp(got.clone(), v) == Some(Ordering::Equal))
