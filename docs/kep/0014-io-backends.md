@@ -416,9 +416,10 @@ we would be building on.
 
 ## Unresolved questions
 
-- Do GitHub's hosted Linux runners allow io_uring with the features phase 2
-  needs (6.1+, buffer rings)? If not, the `uring` CI axis needs a self-hosted
-  runner or a VM step. Phase 1 settles this.
+- ~~Do GitHub's hosted Linux runners allow io_uring?~~ **Yes** (phase 1,
+  2026-12-04): `ubuntu-latest` runs kernel 7.0.0-azure with
+  `kernel.io_uring_disabled = 0`. The `io-uring` job's driver assertion passed,
+  so the shards really ran io_uring. Buffer rings (5.19+) are well within reach.
 - Multishot receive per connection vs. single-shot with buffer select: multishot
   saves an SQE per read but holds ring buffers longer. Measure both in phase 2.
 - Default ring size relative to connection count: 512 × 16 KiB fits 64–256
