@@ -20,6 +20,10 @@ impl UringDriver {
         match *self {}
     }
 
+    pub(crate) fn tuning(&self) -> crate::UringConfig {
+        match *self {}
+    }
+
     pub(crate) fn completion_io(&self) -> bool {
         match *self {}
     }

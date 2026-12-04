@@ -562,7 +562,17 @@ fn log_io_driver() {
         None if driver.requested == rt_core::IoBackend::Auto => {
             kernway_log::debug!(target: "rt_net", "I/O driver: {} (auto)", driver.running)
         }
-        None => kernway_log::info!(target: "rt_net", "I/O driver: {}", driver.running),
+        None => match (driver.uring, driver.completion_io) {
+            (Some(t), true) => kernway_log::info!(
+                target: "rt_net",
+                "I/O driver: {} (completion I/O, {} × {} B receive buffers per shard, {} B send budget)",
+                driver.running,
+                t.recv_buffers,
+                t.recv_buffer_size,
+                t.send_budget
+            ),
+            _ => kernway_log::info!(target: "rt_net", "I/O driver: {}", driver.running),
+        },
     }
 }
 

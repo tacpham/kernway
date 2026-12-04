@@ -106,6 +106,8 @@ pub struct AppBuilder {
     pin_shards: Option<bool>,
     /// Set with `io_backend`; otherwise read from `server.io_backend` at `build`.
     io_backend: Option<rt_core::IoBackend>,
+    /// Set with `uring`; otherwise read from `server.uring.*` at `build`.
+    uring: Option<rt_core::UringConfig>,
     /// Set with `access_log`; otherwise read from `server.access-log` at `build`.
     access_log: Option<crate::access_log::AccessLog>,
     /// Set with `tls_files` / `tls_config`; otherwise read from `server.tls.*` at `build`.
@@ -163,6 +165,7 @@ impl AppBuilder {
             shards: None,
             pin_shards: None,
             io_backend: None,
+            uring: None,
             access_log: None,
             #[cfg(feature = "tls")]
             tls: None,
@@ -338,6 +341,16 @@ impl AppBuilder {
     /// why at startup; the server still starts.
     pub fn io_backend(mut self, backend: rt_core::IoBackend) -> Self {
         self.io_backend = Some(backend);
+        self
+    }
+
+    /// Tune the io_uring driver (config keys `server.uring.recv_buffers`,
+    /// `server.uring.recv_buffer_size`, `server.uring.send_budget`; see
+    /// [`rt_core::UringConfig`]). Code wins over config. A value out of range
+    /// refuses to start. Ignored by the readiness driver.
+    #[must_use]
+    pub fn uring(mut self, config: rt_core::UringConfig) -> Self {
+        self.uring = Some(config);
         self
     }
 
@@ -608,6 +621,10 @@ impl AppBuilder {
                 .map(|v| v.parse::<rt_core::IoBackend>())
                 .transpose(),
         };
+        let uring = match self.uring {
+            Some(c) => Ok(Some(c)),
+            None => uring_from_config(&config),
+        };
         let access_log = self.access_log.take().or_else(|| access_log_from_config(&config));
         #[cfg(feature = "tls")]
         let tls = self.tls.take().or_else(|| crate::tls::TlsSource::from_config(&config));
@@ -664,6 +681,7 @@ impl AppBuilder {
             shards: self.shards,
             pin_shards,
             io_backend,
+            uring,
             drain: self.drain,
             shutdown,
             router: Arc::new(self.router),
@@ -680,6 +698,25 @@ impl AppBuilder {
             tls,
         }
     }
+}
+
+/// `server.uring.*`, if any key is set. Unset keys keep their defaults.
+/// `Err` names the key whose value is not a number or is out of range.
+fn uring_from_config(config: &Config) -> Result<Option<rt_core::UringConfig>, String> {
+    fn key<T: std::str::FromStr>(config: &Config, name: &str, into: &mut T) -> Result<bool, String> {
+        let Some(text) = config.get_str(&format!("server.uring.{name}")) else { return Ok(false) };
+        *into = text.trim().parse().map_err(|_| format!("server.uring.{name}: {text:?} is not a number in range"))?;
+        Ok(true)
+    }
+    let mut tuning = rt_core::UringConfig::default();
+    let set = key(config, "recv_buffers", &mut tuning.recv_buffers)?
+        | key(config, "recv_buffer_size", &mut tuning.recv_buffer_size)?
+        | key(config, "send_budget", &mut tuning.send_budget)?;
+    if !set {
+        return Ok(None);
+    }
+    tuning.check().map_err(|e| e.to_string())?;
+    Ok(Some(tuning))
 }
 
 /// `server.access-log` = `stdout` | `stderr` | a file path, and
@@ -847,6 +884,8 @@ pub struct KernwayApp {
     /// `None`: not configured, so rt-core's default (`KW_SERVER_IO_BACKEND`,
     /// else `auto`) applies.
     io_backend: Result<Option<rt_core::IoBackend>, rt_core::UnknownIoBackend>,
+    /// `Err` holds why `server.uring.*` cannot be used; refused at start.
+    uring: Result<Option<rt_core::UringConfig>, String>,
     drain: Duration,
     shutdown: Shutdown,
     pub(crate) router: Arc<Router>,
@@ -946,6 +985,12 @@ impl KernwayApp {
                     format!("server.io_backend: {e}"),
                 ))
             }
+        }
+        match &self.uring {
+            Ok(Some(tuning)) => rt_core::set_uring_config(*tuning)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?,
+            Ok(None) => {}
+            Err(e) => return Err(io::Error::new(io::ErrorKind::InvalidInput, e.clone())),
         }
 
         // Before the shards start: only executors created after this are watched.
@@ -1120,6 +1165,30 @@ mod tests {
             app.addr, "127.0.0.1:2222",
             "explicit bind is not overridden by config"
         );
+    }
+
+    /// `server.uring.*` is read at build: unset keys keep their defaults, a
+    /// value that is not a number or is out of range refuses to start.
+    #[test]
+    fn uring_tuning_comes_from_config_and_bad_values_refuse_to_start() {
+        let config = |text: &str| Config::builder().parse(text).build();
+        let app = KernwayApp::builder().config(config("server.port = 1")).build();
+        assert_eq!(app.uring, Ok(None));
+        let app = KernwayApp::builder()
+            .config(config("server.uring.recv_buffers = 1024\nserver.uring.send_budget = 65536"))
+            .build();
+        let want = rt_core::UringConfig { recv_buffers: 1024, send_budget: 65536, ..Default::default() };
+        assert_eq!(app.uring, Ok(Some(want)));
+
+        for (text, key) in [
+            ("server.uring.recv_buffers = lots", "recv_buffers"),
+            ("server.uring.recv_buffers = 500", "recv_buffers"),
+            ("server.uring.recv_buffer_size = 100", "recv_buffer_size"),
+        ] {
+            let err = KernwayApp::builder().bind("127.0.0.1:0").config(config(text)).build().run_until_shutdown().unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{text}");
+            assert!(err.to_string().contains(key), "{text}: {err}");
+        }
     }
 
     /// `server.io_backend` is read at build; code wins over config; a value

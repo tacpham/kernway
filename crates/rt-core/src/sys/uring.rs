@@ -36,7 +36,8 @@
 //! waits in. The `writev` syscall per response is gone too, so a keep-alive
 //! request costs no syscall of its own. While a send is in the kernel, later
 //! writes collect behind it and go out when it completes, so order holds. A
-//! connection may have [`SEND_LIMIT`] bytes queued; past that, writers wait.
+//! connection may have `send_budget` bytes queued
+//! ([`UringConfig`](crate::UringConfig)); past that, writers wait.
 //! A send error is sticky: the next write or flush reports it. Large writes
 //! with nothing queued go to the socket directly (one copy, no buffer), and so
 //! does everything else that writes the socket itself (`sendfile`, a write
@@ -104,12 +105,6 @@ const MAX_ARM_FAILURES: u8 = 3;
 
 /// The provided-buffer group every receive selects from.
 const BGID: u16 = 0;
-/// Buffers in a shard's receive ring (KEP-0014's default: 512 × 16 KiB).
-const RECV_BUFFERS: u16 = 512;
-/// Bytes per receive buffer.
-const RECV_BUFFER_SIZE: u32 = 16 * 1024;
-/// Bytes one connection may have queued to send before writers wait.
-pub(crate) const SEND_LIMIT: usize = 256 * 1024;
 /// A send buffer larger than this is not kept for reuse.
 const SEND_BUFFER_KEEP: usize = 64 * 1024;
 /// How long bytes a dropped stream left queued may take to go out before they
@@ -295,6 +290,9 @@ pub(crate) struct UringDriver {
     to_send: Vec<usize>,
     /// Sends the kernel holds.
     sends_in_flight: usize,
+    /// Bytes one connection may have queued to send before writers wait.
+    send_budget: usize,
+    tuning: crate::UringConfig,
     /// Dropped streams whose queued bytes are still going out.
     orphans: HashMap<usize, Orphan, BuildIdHasher>,
     /// Completions taken off the queue outside [`wait`](Self::wait) (by a
@@ -309,6 +307,7 @@ impl UringDriver {
     /// Set up a ring of `entries` submissions and probe what the driver
     /// needs. `Err` carries the reason the shard falls back to `epoll`.
     pub(crate) fn new(entries: u32, unpark_token: usize) -> Result<Self, String> {
+        let tuning = crate::uring_config();
         let ring = IoUring::builder()
             .setup_single_issuer()
             .setup_defer_taskrun()
@@ -337,7 +336,7 @@ impl UringDriver {
         // by readiness, which is still correct. Buffer rings need 5.19, so
         // well within the 6.1 that DEFER_TASKRUN already requires.
         let bufs = if probe.is_supported(opcode::Recv::CODE) {
-            BufRing::new(&ring, RECV_BUFFERS, RECV_BUFFER_SIZE).ok()
+            BufRing::new(&ring, tuning.recv_buffers, tuning.recv_buffer_size).ok()
         } else {
             None
         };
@@ -352,6 +351,8 @@ impl UringDriver {
             recvs_in_flight: 0,
             to_send: Vec::new(),
             sends_in_flight: 0,
+            send_budget: tuning.send_budget,
+            tuning,
             orphans: HashMap::default(),
             orphans_checked: None,
             backlog: Vec::new(),
@@ -364,6 +365,11 @@ impl UringDriver {
             .register_fd(unpark_token, fd, INTEREST, false)
             .map_err(|e| format!("arming the unparker: {e}"))?;
         Ok(driver)
+    }
+
+    /// The tuning this ring was built with.
+    pub(crate) fn tuning(&self) -> crate::UringConfig {
+        self.tuning
     }
 
     /// Whether streams get completion receives and sends on this ring.
@@ -500,7 +506,7 @@ impl UringDriver {
         self.push(&poll)
     }
 
-    /// Queue `parts` to send on `token`, up to [`SEND_LIMIT`] queued bytes.
+    /// Queue `parts` to send on `token`, up to `send_budget` queued bytes.
     ///
     /// `Some(Ok(n))`: `n` bytes taken (short when the queue is near its
     /// limit). `Some(Err)` of kind `WouldBlock`: the queue is full; the
@@ -515,7 +521,7 @@ impl UringDriver {
         if matches!(s.shutdown_after, Some(std::net::Shutdown::Write | std::net::Shutdown::Both)) {
             return Some(Err(io::Error::from_raw_os_error(libc::EPIPE)));
         }
-        let room = SEND_LIMIT.saturating_sub(s.queued());
+        let room = self.send_budget.saturating_sub(s.queued());
         let total: usize = parts.iter().map(|p| p.len()).sum();
         if room == 0 && total > 0 {
             return Some(Err(io::ErrorKind::WouldBlock.into()));
@@ -939,7 +945,7 @@ impl UringDriver {
                 let mut closed = false;
                 match (res, bid) {
                     (n, Some(b)) if n > 0 && bufs.owns(b) => {
-                        recv.hot = n as u32 == RECV_BUFFER_SIZE;
+                        recv.hot = n as u32 == bufs.size;
                         recv.queue.push_back(Chunk { bid: b, start: 0, end: n as u32 });
                         wake = true;
                     }

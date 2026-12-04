@@ -150,9 +150,9 @@ impl Reactor {
                 Some("the IOCP driver is not built yet (KEP-0014 phase 3)".to_owned()),
             ),
         };
-        let (running, completion_io) = match &driver {
-            Driver::Readiness { .. } => (IoBackend::Readiness, false),
-            Driver::Uring(uring) => (IoBackend::Uring, uring.completion_io()),
+        let (running, completion_io, uring) = match &driver {
+            Driver::Readiness { .. } => (IoBackend::Readiness, false, None),
+            Driver::Uring(uring) => (IoBackend::Uring, uring.completion_io(), Some(uring.tuning())),
         };
         Ok(Self {
             driver,
@@ -162,6 +162,7 @@ impl Reactor {
                 requested: backend,
                 running,
                 completion_io,
+                uring,
                 fallback,
             },
         })

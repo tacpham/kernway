@@ -48,7 +48,10 @@ pub mod time;
 pub mod watchdog;
 
 pub use blocking::{spawn_blocking, Blocking};
-pub use driver::{requested_io_backend, set_io_backend, IoBackend, IoDriver, UnknownIoBackend, IO_BACKEND_ENV};
+pub use driver::{
+    requested_io_backend, set_io_backend, set_uring_config, uring_config, InvalidUringConfig, IoBackend, IoDriver,
+    UnknownIoBackend, UringConfig, IO_BACKEND_ENV,
+};
 pub use executor::{io_driver, spawn, try_handle, try_with_reactor, with_reactor, Executor, Handle};
 pub use mailbox::{mailbox, MailboxReceiver, MailboxSender, TryRecvError, TrySendError};
 pub use reactor::{Direction, Reactor, RecvPause};

@@ -13,6 +13,7 @@
 use std::fmt;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::Mutex;
 
 /// An I/O driver choice.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -119,9 +120,86 @@ pub struct IoDriver {
     /// ring): reads from completion receives, writes as batched completion
     /// sends, rather than readiness with `recv` and `writev`.
     pub completion_io: bool,
+    /// The io_uring tuning the shard's ring was built with, when io_uring runs.
+    pub uring: Option<UringConfig>,
     /// Why the request could not be met, when `running` is not what was asked
     /// (`auto` resolving to the readiness driver is not a fallback).
     pub fallback: Option<String>,
+}
+
+/// Tuning for the io_uring driver: the server's `server.uring.*` keys.
+///
+/// Each shard holds `recv_buffers × recv_buffer_size` bytes of receive
+/// buffers (8 MiB by default). A connection holds at most one of them, and
+/// only between an arrival and the read it wakes. So the ring bounds how many
+/// connections can have data waiting at the same moment, not how many are
+/// open. Past it, receives wait for buffers to come back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UringConfig {
+    /// Receive buffers per shard: a power of two, at most 32768.
+    pub recv_buffers: u16,
+    /// Bytes per receive buffer: 1 KiB to 1 MiB.
+    pub recv_buffer_size: u32,
+    /// Bytes one connection may have queued to send before its writers wait:
+    /// at least 16 KiB.
+    pub send_budget: usize,
+}
+
+impl Default for UringConfig {
+    fn default() -> Self {
+        Self { recv_buffers: 512, recv_buffer_size: 16 * 1024, send_budget: 256 * 1024 }
+    }
+}
+
+impl UringConfig {
+    /// Why this cannot be used, if it cannot.
+    ///
+    /// # Errors
+    /// The first field out of range, named as its configuration key.
+    pub fn check(&self) -> Result<(), InvalidUringConfig> {
+        let bad = |key: &str, why: &str| Err(InvalidUringConfig(format!("server.uring.{key}: {why}")));
+        if !self.recv_buffers.is_power_of_two() || self.recv_buffers > 32768 {
+            return bad("recv_buffers", "must be a power of two from 1 to 32768");
+        }
+        if !(1024..=1024 * 1024).contains(&self.recv_buffer_size) {
+            return bad("recv_buffer_size", "must be from 1024 to 1048576 bytes");
+        }
+        if self.send_budget < 16 * 1024 {
+            return bad("send_budget", "must be at least 16384 bytes");
+        }
+        Ok(())
+    }
+}
+
+/// A [`UringConfig`] with a field out of range.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InvalidUringConfig(pub String);
+
+impl fmt::Display for InvalidUringConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for InvalidUringConfig {}
+
+static URING: Mutex<Option<UringConfig>> = Mutex::new(None);
+
+/// Set the io_uring tuning for reactors created from now on (call before the
+/// shards start).
+///
+/// # Errors
+/// A field out of range ([`UringConfig::check`]); nothing changes then.
+pub fn set_uring_config(config: UringConfig) -> Result<(), InvalidUringConfig> {
+    config.check()?;
+    *URING.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(config);
+    Ok(())
+}
+
+/// The io_uring tuning new reactors use: the last [`set_uring_config`], else
+/// the defaults.
+pub fn uring_config() -> UringConfig {
+    URING.lock().unwrap_or_else(std::sync::PoisonError::into_inner).unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -142,6 +220,21 @@ mod tests {
         }
         let bad = "epol".parse::<IoBackend>().unwrap_err();
         assert!(bad.to_string().contains("epol"));
+    }
+
+    #[test]
+    fn uring_limits_are_checked() {
+        assert!(UringConfig::default().check().is_ok());
+        let with = |f: fn(&mut UringConfig)| {
+            let mut c = UringConfig::default();
+            f(&mut c);
+            c.check().unwrap_err().to_string()
+        };
+        assert!(with(|c| c.recv_buffers = 500).contains("recv_buffers"));
+        assert!(with(|c| c.recv_buffers = 0).contains("recv_buffers"));
+        assert!(with(|c| c.recv_buffer_size = 512).contains("recv_buffer_size"));
+        assert!(with(|c| c.send_budget = 1000).contains("send_budget"));
+        assert!(set_uring_config(UringConfig { recv_buffers: 3, ..UringConfig::default() }).is_err());
     }
 
     #[test]

@@ -245,12 +245,17 @@ readiness path is the one the code is already tuned on. Nothing changes.
 io_backend = "auto"            # auto | epoll | readiness | uring | iocp
 
 [server.uring]
-recv_buffers      = 512        # per shard, power of two
-recv_buffer_size  = 16384
-max_queued        = 4          # filled buffers one connection may hold
-send_budget       = 262144     # bytes in flight per connection before write waits
-direct_descriptors = false     # io_uring fixed files; sockets then have no AsRawFd
+recv_buffers      = 512        # per shard, power of two, at most 32768
+recv_buffer_size  = 16384      # 1 KiB to 1 MiB
+send_budget       = 262144     # bytes queued per connection before writes wait
 ```
+
+Built as above in phase 2 (`rt_core::UringConfig`, `set_uring_config`,
+`AppBuilder::uring`). A value that is not a number or is out of range
+refuses to start, like a bad `io_backend`. `max_queued` was dropped: with
+single-shot receives a connection holds at most one buffer.
+`direct_descriptors` (fixed files) stays a phase 4 option. `io_driver()`
+reports the tuning a ring was built with, and the startup log prints it.
 
 `rt_core::io_driver()` reports the running driver and its features for
 metrics and the startup log.
