@@ -21,14 +21,17 @@ json         0    axum   1.22   1.35      CI 042ffbb
 json         0    actix  0.98   1.09      CI 042ffbb
 plaintext    0    axum   1.00   1.11      CI 042ffbb
 plaintext    0    actix  0.89   0.99      CI 042ffbb
-# HTTPS (TLS=1). Provisional: from a 12-vCPU container (local), lowered a
-# further 10 % until the runner has measured them; the first CI run's
-# RATCHET suggestions replace these.
-download     1    axum   1.29   1.59      local cb0e7de
-download     1    actix  0.96   1.19      local cb0e7de
-upload       1    axum   0.94   1.16      local cb0e7de
-upload       1    actix  0.83   1.03      local cb0e7de
-plaintext    1    axum   1.21   1.49      local cb0e7de
-plaintext    1    actix  0.77   0.95      local cb0e7de
-json         1    axum   1.19   1.47      local cb0e7de
-json         1    actix  0.77   0.96      local cb0e7de
+# HTTPS (TLS=1). The first floors were provisional, from a 12-vCPU container
+# (local cb0e7de); the runner then measured three times (a19418a, 41a9380,
+# d1cbc62) and these are the medians of those runs less the 10 % margin. On
+# 4 vCPU small requests over TLS are only level with axum and actix
+# (plaintext 0.95-1.04x axum), not ahead as on plain HTTP. Why is not measured
+# yet (all three use rustls); it is a lead still to win, not a regression.
+download     1    axum   1.16   1.29      CI median a19418a 41a9380 d1cbc62
+download     1    actix  1.22   1.35      CI median a19418a 41a9380 d1cbc62
+upload       1    axum   0.95   1.06      CI median a19418a 41a9380 d1cbc62
+upload       1    actix  1.10   1.22      CI median a19418a 41a9380 d1cbc62
+plaintext    1    axum   0.87   0.97      CI median a19418a 41a9380 d1cbc62
+plaintext    1    actix  0.83   0.92      CI median a19418a 41a9380 d1cbc62
+json         1    axum   1.07   1.19      CI median a19418a 41a9380 d1cbc62
+json         1    actix  0.90   1.00      CI median a19418a 41a9380 d1cbc62
