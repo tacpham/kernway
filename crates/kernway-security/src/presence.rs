@@ -14,7 +14,6 @@
 //! by last-beat timestamp — shared across instances. Errors reuse the session
 //! [`StoreError`](crate::session::StoreError).
 
-use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -45,6 +44,22 @@ const RETIRED: u64 = u64::MAX;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Run a heartbeat's locked path until it lands on an entry that is not retired.
+///
+/// The map hands out the entry under its stripe lock but runs the beat after
+/// releasing it. A sweep can retire that entry in between, and the beat then
+/// finds it retired. That is how a fresh heartbeat was lost (1 in 20 000 on a
+/// macOS runner). Each retry sees what replaced the entry, or makes one that
+/// already holds the beat. A beat stale enough for a concurrent sweep could
+/// in theory keep losing; that one may be dropped, so the retries are bounded.
+fn retry_retired(mut attempt: impl FnMut() -> bool) {
+    for _ in 0..16 {
+        if attempt() {
+            return;
+        }
+    }
 }
 
 /// In-memory presence: `user -> last-beat`. For a single instance. The map is a
@@ -109,8 +124,9 @@ impl Presence for InMemoryPresence {
                 }
                 false
             };
-            if !self.beats.with_or_insert(user.clone(), || AtomicU64::new(now), set) {
-                self.beats.with_or_insert_locked(user, || AtomicU64::new(now), set);
+            let fresh = || AtomicU64::new(now);
+            if !self.beats.with_or_insert(user.clone(), fresh, set) {
+                retry_retired(|| self.beats.with_or_insert_locked(user.clone(), fresh, set));
             }
             Ok(())
         })
@@ -258,19 +274,23 @@ impl UserPresence for InMemoryUserPresence {
     fn heartbeat(&self, user: &str, device: &str, meta: &str, now: u64) -> BoxFuture<'_, Result<(), StoreError>> {
         let (user, device, meta) = (user.to_string(), device.to_string(), meta.to_string());
         Box::pin(async move {
-            let pending = Cell::new(Some((device, meta)));
             let beat = |user: &Mutex<UserDevices>| {
                 let mut user = lock(user);
                 if user.retired {
                     return false;
                 }
-                if let Some((device, meta)) = pending.take() {
-                    user.devices.insert(device, (now, meta));
-                }
+                user.devices.insert(device.clone(), (now, meta.clone()));
                 true
             };
-            if !self.users.with_or_insert(user.clone(), Mutex::default, beat) {
-                self.users.with_or_insert_locked(user, Mutex::default, beat);
+            // A new entry already holds this beat. Made empty, a sweep could
+            // retire it before the beat lands, for it looks like a user whose
+            // devices all expired.
+            let fresh = || {
+                let devices = Devices::from([(device.clone(), (now, meta.clone()))]);
+                Mutex::new(UserDevices { retired: false, devices })
+            };
+            if !self.users.with_or_insert(user.clone(), fresh, beat) {
+                retry_retired(|| self.users.with_or_insert_locked(user.clone(), fresh, beat));
             }
             Ok(())
         })
