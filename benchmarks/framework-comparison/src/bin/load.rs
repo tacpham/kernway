@@ -94,7 +94,12 @@ fn main() {
                 let mut rd = Reader::new();
                 while !stop.load(Ordering::Relaxed) {
                     let sent_at = Instant::now();
-                    if io.write_all(&request).await.is_err() {
+                    let sent = match io.write_all(&request).await {
+                        Ok(()) => io.flush().await,
+                        Err(e) => Err(e),
+                    };
+                    if let Err(e) = sent {
+                        eprintln!("load: request write failed after {:?} ({} done on this connection): {e}", start.elapsed(), t.reqs);
                         t.errors += 1;
                         break;
                     }
@@ -117,7 +122,8 @@ fn main() {
                                 }
                             }
                         }
-                        Err(_) => {
+                        Err(e) => {
+                            eprintln!("load: response failed after {:?} ({} done on this connection, sent {:?} ago): {e}", start.elapsed(), t.reqs, sent_at.elapsed());
                             t.errors += 1;
                             break;
                         }
