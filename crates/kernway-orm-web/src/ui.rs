@@ -73,6 +73,7 @@ pub struct ListSpec {
     id: &'static str,
     default_size: u64,
     max_size: u64,
+    estimate_above: Option<u64>,
 }
 
 impl Default for ListSpec {
@@ -85,7 +86,7 @@ impl ListSpec {
     /// Nothing sortable or filterable yet; id field `id`; size 20 by default, at most 500.
     #[must_use]
     pub fn new() -> Self {
-        Self { fields: Vec::new(), search: Vec::new(), id: "id", default_size: 20, max_size: 500 }
+        Self { fields: Vec::new(), search: Vec::new(), id: "id", default_size: 20, max_size: 500, estimate_above: None }
     }
 
     fn mark(mut self, api: &'static str, field: &'static str, sortable: bool, filterable: bool) -> Self {
@@ -164,6 +165,18 @@ impl ListSpec {
     #[must_use]
     pub fn max_size(mut self, n: u64) -> Self {
         self.max_size = n.max(1);
+        self
+    }
+
+    /// For a very large table in `offset`/`limit` mode: when the backend's
+    /// estimate of the matching rows ([`QueryBuilder::fetch_count_estimate`])
+    /// is above `rows`, return the estimate as `total` with `"totalExact": false`
+    /// instead of counting. At or below it — or where the backend gives no
+    /// estimate — the total is counted exactly. Off by default: every total is
+    /// exact. `pages` mode always counts (a page count must be right).
+    #[must_use]
+    pub fn estimate_total_above(mut self, rows: u64) -> Self {
+        self.estimate_above = Some(rows);
         self
     }
 
@@ -324,7 +337,7 @@ impl ListSpec {
             Paging::Pages { page: page.unwrap_or(1), size: size.unwrap_or(self.default_size).clamp(1, self.max_size) }
         };
         let search = q.map(|text| (self.search.clone(), text));
-        Ok(ListQuery { paging, sort, filters, search, fields, aggregates })
+        Ok(ListQuery { paging, sort, filters, search, fields, aggregates, estimate_above: self.estimate_above })
     }
 }
 
@@ -524,6 +537,8 @@ pub struct ListQuery {
     pub fields: Option<Vec<String>>,
     /// `aggregate=total:sum,…`: `(API name, entity field, function)`.
     pub aggregates: Vec<(&'static str, &'static str, AggregateFn)>,
+    /// [`ListSpec::estimate_total_above`]: estimate the offset-mode total above this many rows.
+    pub estimate_above: Option<u64>,
 }
 
 impl ListQuery {
@@ -593,15 +608,29 @@ impl ListQuery {
                 Ok(ListPage { items, limit: Some(limit), next_cursor: Some(next), ..ListPage::empty() })
             }
             Paging::Offset { offset, limit } => {
-                let mut counting = repo.query();
-                if let Some(spec) = self.spec() {
-                    counting = counting.filter_spec(spec);
-                }
-                let total = counting.fetch_count().await?;
+                let (total, exact) = self.total(repo).await?;
                 let items = self.apply(repo.query()).offset(offset).limit(limit).fetch_all().await?;
-                Ok(ListPage { items, total: Some(total), offset: Some(offset), limit: Some(limit), ..ListPage::empty() })
+                let total_exact = if exact { None } else { Some(false) };
+                Ok(ListPage { items, total: Some(total), total_exact, offset: Some(offset), limit: Some(limit), ..ListPage::empty() })
             }
         }
+    }
+
+    /// The matching rows: the backend's estimate when it is above
+    /// [`estimate_above`](Self::estimate_above) (`false`: not exact), else counted.
+    async fn total<T: Entity>(&self, repo: &dyn Repository<T>) -> Result<(u64, bool), OrmError> {
+        let matching = || match self.spec() {
+            Some(spec) => repo.query().filter_spec(spec),
+            None => repo.query(),
+        };
+        if let Some(above) = self.estimate_above {
+            match matching().fetch_count_estimate().await {
+                Ok(n) if n > above => return Ok((n, false)),
+                Ok(_) | Err(OrmError::Unsupported(_)) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok((matching().fetch_count().await?, true))
     }
 
     /// The cursor of the block after `row`.
@@ -627,6 +656,10 @@ pub struct ListPage<T> {
     /// Rows matching the filters, all pages together (not in cursor mode).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub total: Option<u64>,
+    /// `Some(false)` when `total` is an estimate ([`ListSpec::estimate_total_above`]);
+    /// absent when it was counted.
+    #[serde(rename = "totalExact", skip_serializing_if = "Option::is_none")]
+    pub total_exact: Option<bool>,
     /// The page number (pages mode).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub page: Option<u64>,
@@ -649,7 +682,7 @@ pub struct ListPage<T> {
 
 impl<T> ListPage<T> {
     fn empty() -> Self {
-        ListPage { items: Vec::new(), total: None, page: None, size: None, offset: None, limit: None, next_cursor: None, aggregates: None }
+        ListPage { items: Vec::new(), total: None, total_exact: None, page: None, size: None, offset: None, limit: None, next_cursor: None, aggregates: None }
     }
 
     /// The same page with each row converted (entity → API record, `{id, label}`…).
@@ -657,6 +690,7 @@ impl<T> ListPage<T> {
         ListPage {
             items: self.items.into_iter().map(f).collect(),
             total: self.total,
+            total_exact: self.total_exact,
             page: self.page,
             size: self.size,
             offset: self.offset,
@@ -839,6 +873,22 @@ mod tests {
         assert_eq!(query.paging, Paging::Offset { offset: 40, limit: 10 });
         assert_eq!(query.sort, vec![("id", true)], "no second id when the client sorted by it");
         assert_eq!(spec().parse(&q(&[])).unwrap().paging, Paging::Pages { page: 1, size: 20 });
+    }
+
+    #[test]
+    fn a_large_estimate_stands_in_for_the_total_only_when_asked() {
+        let repo = seed();
+        let window = |spec: ListSpec, pairs: &[(&str, &str)]| block_on(spec.parse(&q(pairs)).unwrap().fetch(&*repo)).unwrap();
+        let counted = window(spec(), &[("offset", "0"), ("limit", "2")]);
+        assert_eq!((counted.total, counted.total_exact), (Some(6), None), "off by default: counted");
+        let estimated = window(spec().estimate_total_above(5), &[("offset", "0"), ("limit", "2")]);
+        assert_eq!((estimated.total, estimated.total_exact), (Some(6), Some(false)));
+        assert_eq!(serde_json::to_value(&estimated).unwrap()["totalExact"], serde_json::json!(false));
+        let small = window(spec().estimate_total_above(5), &[("offset", "0"), ("limit", "2"), ("filter[status]", "active")]);
+        assert_eq!((small.total, small.total_exact), (Some(5), None), "at the threshold it is counted");
+        assert!(serde_json::to_value(&small).unwrap().get("totalExact").is_none());
+        let pages = window(spec().estimate_total_above(1), &[("page", "1"), ("size", "2")]);
+        assert_eq!((pages.total, pages.total_exact), (Some(6), None), "pages mode always counts");
     }
 
     #[test]

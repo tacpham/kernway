@@ -662,6 +662,16 @@ impl<T: Entity + DeserializeOwned + 'static> QueryBuilder<T> for MongoQuery<T> {
     fn fetch_count(self: Box<Self>) -> BoxFuture<'static, Result<u64, OrmError>> {
         Box::pin(async move { self.store.coll::<T>().count_documents(self.filter()).await.map_err(OrmError::from) })
     }
+    /// The collection's metadata count (`estimatedDocumentCount`) — only for
+    /// an unfiltered query: MongoDB has no estimate for a filter.
+    fn fetch_count_estimate(self: Box<Self>) -> BoxFuture<'static, Result<u64, OrmError>> {
+        Box::pin(async move {
+            if !self.filters.is_empty() {
+                return Err(OrmError::Unsupported("a row estimate for a filtered MongoDB query: count it".into()));
+            }
+            self.store.coll::<T>().estimated_document_count().await.map_err(OrmError::from)
+        })
+    }
     fn fetch_page(mut self: Box<Self>, page: u64, size: u64) -> BoxFuture<'static, Result<Page<T>, OrmError>> {
         Box::pin(async move {
             let total = self.store.coll::<T>().count_documents(self.filter()).await.map_err(OrmError::from)?;

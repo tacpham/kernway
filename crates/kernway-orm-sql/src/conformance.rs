@@ -313,6 +313,12 @@ fn query_builder<H: Harness>(h: H) {
         let none = repo.query().filter_gt("qty", "999").fetch_aggregates(vec![("qty", AggregateFn::Sum), ("qty", AggregateFn::Count)]).await.unwrap();
         assert_eq!(none, [None, Some(0.0)], "no rows: SUM is NULL, COUNT is 0");
         assert!(repo.query().fetch_aggregates(vec![("no_such_field", AggregateFn::Sum)]).await.is_err());
+        // Row estimates: a number where the planner gives one, a refusal elsewhere — never an error.
+        let estimate = repo.query().filter_gt("qty", "10").fetch_count_estimate().await;
+        match (h.dialect().explain_rows(), estimate) {
+            (Some(_), Ok(_)) | (None, Err(OrmError::Unsupported(_))) => {}
+            (_, other) => panic!("{}: row estimate {other:?}", h.dialect().name()),
+        }
         // `contains` is literal text: the LIKE wildcards and the escape char are characters.
         for name in ["50% off", "a_b", "say! [now]"] {
             repo.save(Item { id: 0, name: name.into(), qty: 100, price: 0.0, active: false, note: None }).await.unwrap();

@@ -109,6 +109,17 @@ pub trait QueryBuilder<T: Entity> {
         let _ = requests;
         Box::pin(async { Err(OrmError::Unsupported("fetch_aggregates".into())) })
     }
+
+    /// How many records match, **estimated** — from the planner's statistics or
+    /// the collection's metadata, without counting. Much cheaper than
+    /// [`fetch_count`](Self::fetch_count) on a very large table, and as accurate
+    /// as the statistics are (it can be far off right after a bulk load). For a
+    /// "≈ 12 million rows" total, never for a decision that needs the exact
+    /// number. Backends that cannot estimate refuse ([`OrmError::Unsupported`]):
+    /// count instead.
+    fn fetch_count_estimate(self: Box<Self>) -> BoxFuture<'static, Result<u64, OrmError>> {
+        Box::pin(async { Err(OrmError::Unsupported("fetch_count_estimate".into())) })
+    }
 }
 
 /// An aggregate over one field ([`QueryBuilder::fetch_aggregates`]).

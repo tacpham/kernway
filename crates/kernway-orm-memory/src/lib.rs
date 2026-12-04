@@ -395,6 +395,11 @@ where
         Box::pin(async move { self.fetch_count_sync() })
     }
 
+    /// The store holds every record in memory: the estimate is the count.
+    fn fetch_count_estimate(self: Box<Self>) -> BoxFuture<'static, Result<u64, OrmError>> {
+        Box::pin(async move { self.fetch_count_sync() })
+    }
+
     fn fetch_page(
         self: Box<Self>,
         page: u64,

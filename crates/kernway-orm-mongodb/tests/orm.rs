@@ -431,6 +431,10 @@ fn optimistic_versions() {
             .await;
         assert!(matches!(r, Err(OrmError::VersionConflict { current: 1 })), "got {r:?}");
         assert_eq!(repo.find_by_id(&saved.id).await.unwrap().unwrap().title, "moved");
+
+        // Row estimates: the collection's metadata count, unfiltered only.
+        assert_eq!(repo.query().fetch_count_estimate().await.unwrap(), repo.count().await.unwrap());
+        assert!(matches!(repo.query().filter_eq("title", "moved").fetch_count_estimate().await, Err(OrmError::Unsupported(_))));
         db.database().drop().await.unwrap();
     });
 }

@@ -59,6 +59,12 @@ impl SqlDialect for MySqlDialect {
         "FOR UPDATE"
     }
 
+    /// `rows_produced_per_join` (JSON plan format 1, the default);
+    /// `estimated_rows` (format 2, MySQL 9).
+    fn explain_rows(&self) -> Option<(&'static str, &'static [&'static str])> {
+        Some(("EXPLAIN FORMAT=JSON ", &["rows_produced_per_join", "estimated_rows"]))
+    }
+
     /// MySQL has no `OFFSET` without `LIMIT`; the documented idiom is the
     /// largest row count.
     fn limit_offset(&self, limit: Option<u64>, offset: u64) -> String {

@@ -48,6 +48,12 @@ impl SqlDialect for PostgresDialect {
         "FOR UPDATE"
     }
 
+    /// The top plan node's `Plan Rows`: the planner's estimate after the
+    /// `WHERE`, from the statistics `ANALYZE` (or autovacuum) keeps.
+    fn explain_rows(&self) -> Option<(&'static str, &'static [&'static str])> {
+        Some(("EXPLAIN (FORMAT JSON) ", &["Plan Rows"]))
+    }
+
     fn col_type_ddl(&self, col_type: &ColumnType) -> &'static str {
         match col_type {
             ColumnType::Integer => "INTEGER",

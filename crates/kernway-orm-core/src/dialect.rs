@@ -127,6 +127,14 @@ pub trait SqlDialect: Send + Sync + 'static {
         }
     }
 
+    /// How to ask the planner how many rows a `SELECT` would return without
+    /// running it: the prefix that turns the statement into a JSON plan
+    /// (`"EXPLAIN (FORMAT JSON) "`) and the plan keys that hold the estimate,
+    /// tried in order. `None` (the default): this database gives no estimates.
+    fn explain_rows(&self) -> Option<(&'static str, &'static [&'static str])> {
+        None
+    }
+
     /// Build a `CREATE TABLE IF NOT EXISTS` statement.
     ///
     /// Default implementation uses [`Self::quote_identifier`],

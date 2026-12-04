@@ -411,6 +411,39 @@ where
             Ok(out)
         })
     }
+    fn fetch_count_estimate(mut self: Box<Self>) -> BoxFuture<'static, Result<u64, OrmError>> {
+        Box::pin(async move {
+            self.take_error()?;
+            let d = <C::Sql as SqlConn>::dialect();
+            let Some((prefix, keys)) = d.explain_rows() else {
+                return Err(OrmError::Unsupported(format!("row estimates on {}", d.name())));
+            };
+            let mut q = Sql::new(d);
+            q.push(prefix).push("SELECT * FROM ").ident(T::table_name());
+            self.where_into(&mut q);
+            let mut plan: Option<String> = None;
+            let mut g = crate::db::checkout(&self.pool).await?;
+            let r = g
+                .query_each(&q.text, &q.params, |row| {
+                    if plan.is_none() {
+                        plan = row.into_iter().next().and_then(|v| match v {
+                            crate::Value::Json(t) | crate::Value::Text(t) => Some(t),
+                            crate::Value::Bytes(b) => String::from_utf8(b).ok(),
+                            _ => None,
+                        });
+                    }
+                    Ok(())
+                })
+                .await;
+            crate::db::settle(&mut g, r)?;
+            let plan = plan.ok_or_else(|| OrmError::Query("EXPLAIN returned no plan".into()))?;
+            let json: serde_json::Value = serde_json::from_str(&plan).map_err(|e| OrmError::Query(format!("EXPLAIN plan: {e}")))?;
+            keys.iter()
+                .find_map(|k| plan_number(&json, k))
+                .map(|n| n.max(0.0).round() as u64)
+                .ok_or_else(|| OrmError::Query(format!("EXPLAIN plan has none of {keys:?}")))
+        })
+    }
     fn fetch_page(mut self: Box<Self>, page: u64, size: u64) -> BoxFuture<'static, Result<Page<T>, OrmError>> {
         Box::pin(async move {
             self.take_error()?;
@@ -427,6 +460,23 @@ where
 }
 
 /// An aggregate's value as a number (`None` for NULL). Decimals come as text.
+/// The first `key` in a JSON plan (depth first), as a number — plans give it
+/// as a number or as numeric text.
+fn plan_number(plan: &serde_json::Value, key: &str) -> Option<f64> {
+    match plan {
+        serde_json::Value::Object(m) => {
+            if let Some(v) = m.get(key) {
+                if let Some(n) = v.as_f64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok())) {
+                    return Some(n);
+                }
+            }
+            m.values().find_map(|v| plan_number(v, key))
+        }
+        serde_json::Value::Array(a) => a.iter().find_map(|v| plan_number(v, key)),
+        _ => None,
+    }
+}
+
 fn number(v: &crate::Value) -> Option<f64> {
     match v {
         crate::Value::Int(i) => Some(*i as f64),
