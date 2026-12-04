@@ -1,0 +1,458 @@
+[
+  {
+    "description": "required",
+    "schema": {
+      "type": "object",
+      "required": [
+        "name"
+      ],
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "age": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "tests": [
+      {
+        "description": "present",
+        "data": {
+          "name": "An"
+        },
+        "errors": []
+      },
+      {
+        "description": "missing",
+        "data": {},
+        "errors": [
+          {
+            "path": "/name",
+            "code": "required"
+          }
+        ]
+      },
+      {
+        "description": "null counts as missing",
+        "data": {
+          "name": null
+        },
+        "errors": [
+          {
+            "path": "/name",
+            "code": "required"
+          }
+        ]
+      },
+      {
+        "description": "empty string counts as missing",
+        "data": {
+          "name": ""
+        },
+        "errors": [
+          {
+            "path": "/name",
+            "code": "required"
+          }
+        ]
+      },
+      {
+        "description": "a space is a value",
+        "data": {
+          "name": " "
+        },
+        "errors": []
+      },
+      {
+        "description": "an optional field may be absent",
+        "data": {
+          "name": "An"
+        },
+        "errors": []
+      },
+      {
+        "description": "errors of other fields too",
+        "data": {
+          "age": -1
+        },
+        "errors": [
+          {
+            "path": "/name",
+            "code": "required"
+          },
+          {
+            "path": "/age",
+            "code": "minimum",
+            "params": {
+              "minimum": 0
+            }
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "description": "required zero and false are values",
+    "schema": {
+      "type": "object",
+      "required": [
+        "n",
+        "b"
+      ],
+      "properties": {
+        "n": {
+          "type": "number"
+        },
+        "b": {
+          "type": "boolean"
+        }
+      }
+    },
+    "tests": [
+      {
+        "description": "0 and false",
+        "data": {
+          "n": 0,
+          "b": false
+        },
+        "errors": []
+      },
+      {
+        "description": "both missing",
+        "data": {},
+        "errors": [
+          {
+            "path": "/n",
+            "code": "required"
+          },
+          {
+            "path": "/b",
+            "code": "required"
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "description": "required without a property schema",
+    "schema": {
+      "type": "object",
+      "required": [
+        "x"
+      ]
+    },
+    "tests": [
+      {
+        "description": "present",
+        "data": {
+          "x": 1
+        },
+        "errors": []
+      },
+      {
+        "description": "missing",
+        "data": {},
+        "errors": [
+          {
+            "path": "/x",
+            "code": "required"
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "description": "additionalProperties false",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "a": {}
+      },
+      "additionalProperties": false
+    },
+    "tests": [
+      {
+        "description": "known only",
+        "data": {
+          "a": 1
+        },
+        "errors": []
+      },
+      {
+        "description": "an extra key",
+        "data": {
+          "a": 1,
+          "b": 2
+        },
+        "errors": [
+          {
+            "path": "/b",
+            "code": "additionalProperties",
+            "params": {
+              "additionalProperties": false
+            }
+          }
+        ]
+      },
+      {
+        "description": "two extra keys",
+        "data": {
+          "x": 1,
+          "y": 2
+        },
+        "errors": [
+          {
+            "path": "/x",
+            "code": "additionalProperties",
+            "params": {
+              "additionalProperties": false
+            }
+          },
+          {
+            "path": "/y",
+            "code": "additionalProperties",
+            "params": {
+              "additionalProperties": false
+            }
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "description": "additionalProperties as a schema",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "integer"
+        }
+      },
+      "additionalProperties": {
+        "type": "string"
+      }
+    },
+    "tests": [
+      {
+        "description": "extra strings",
+        "data": {
+          "id": 1,
+          "note": "x"
+        },
+        "errors": []
+      },
+      {
+        "description": "extra number",
+        "data": {
+          "id": 1,
+          "n": 5
+        },
+        "errors": [
+          {
+            "path": "/n",
+            "code": "type",
+            "params": {
+              "type": "string"
+            }
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "description": "additionalProperties absent allows anything",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "a": {}
+      }
+    },
+    "tests": [
+      {
+        "description": "extra keys",
+        "data": {
+          "a": 1,
+          "b": [
+            1
+          ],
+          "c": null
+        },
+        "errors": []
+      }
+    ]
+  },
+  {
+    "description": "minProperties and maxProperties",
+    "schema": {
+      "type": "object",
+      "minProperties": 1,
+      "maxProperties": 2
+    },
+    "tests": [
+      {
+        "description": "one",
+        "data": {
+          "a": 1
+        },
+        "errors": []
+      },
+      {
+        "description": "none",
+        "data": {},
+        "errors": [
+          {
+            "path": "",
+            "code": "minProperties",
+            "params": {
+              "minProperties": 1
+            }
+          }
+        ]
+      },
+      {
+        "description": "three",
+        "data": {
+          "a": 1,
+          "b": 2,
+          "c": 3
+        },
+        "errors": [
+          {
+            "path": "",
+            "code": "maxProperties",
+            "params": {
+              "maxProperties": 2
+            }
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "description": "nested paths",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "address": {
+          "type": "object",
+          "required": [
+            "city"
+          ],
+          "properties": {
+            "city": {
+              "type": "string",
+              "minLength": 2
+            },
+            "zip": {
+              "type": "string",
+              "pattern": "^\\d{5}$"
+            }
+          }
+        }
+      }
+    },
+    "tests": [
+      {
+        "description": "valid",
+        "data": {
+          "address": {
+            "city": "Zürich",
+            "zip": "53000"
+          }
+        },
+        "errors": []
+      },
+      {
+        "description": "missing city",
+        "data": {
+          "address": {}
+        },
+        "errors": [
+          {
+            "path": "/address/city",
+            "code": "required"
+          }
+        ]
+      },
+      {
+        "description": "two errors deep",
+        "data": {
+          "address": {
+            "city": "H",
+            "zip": "x"
+          }
+        },
+        "errors": [
+          {
+            "path": "/address/city",
+            "code": "minLength",
+            "params": {
+              "minLength": 2
+            }
+          },
+          {
+            "path": "/address/zip",
+            "code": "pattern",
+            "params": {
+              "pattern": "^\\d{5}$"
+            }
+          }
+        ]
+      },
+      {
+        "description": "no address at all is fine",
+        "data": {},
+        "errors": []
+      }
+    ]
+  },
+  {
+    "description": "keys with / and ~ are escaped in paths",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "a/b": {
+          "type": "integer"
+        },
+        "m~n": {
+          "type": "integer"
+        }
+      }
+    },
+    "tests": [
+      {
+        "description": "valid",
+        "data": {
+          "a/b": 1,
+          "m~n": 2
+        },
+        "errors": []
+      },
+      {
+        "description": "both wrong",
+        "data": {
+          "a/b": "x",
+          "m~n": "y"
+        },
+        "errors": [
+          {
+            "path": "/a~1b",
+            "code": "type",
+            "params": {
+              "type": "integer"
+            }
+          },
+          {
+            "path": "/m~0n",
+            "code": "type",
+            "params": {
+              "type": "integer"
+            }
+          }
+        ]
+      }
+    ]
+  }
+]

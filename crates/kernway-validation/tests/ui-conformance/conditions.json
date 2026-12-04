@@ -1,0 +1,736 @@
+[
+  {
+    "description": "x-ui-requiredWhen eq \"company\"",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "type": {},
+        "taxId": {
+          "type": "string",
+          "x-ui-requiredWhen": {
+            "$field": "/type",
+            "eq": "company"
+          }
+        }
+      }
+    },
+    "tests": [
+      {
+        "description": "company needs taxId",
+        "data": {
+          "type": "company"
+        },
+        "errors": [
+          {
+            "path": "/taxId",
+            "code": "required"
+          }
+        ]
+      },
+      {
+        "description": "person does not",
+        "data": {
+          "type": "person"
+        },
+        "errors": []
+      },
+      {
+        "description": "given",
+        "data": {
+          "type": "company",
+          "taxId": "01"
+        },
+        "errors": []
+      },
+      {
+        "description": "type missing",
+        "data": {},
+        "errors": []
+      }
+    ]
+  },
+  {
+    "description": "x-ui-requiredWhen ne \"person\"",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "type": {},
+        "taxId": {
+          "type": "string",
+          "x-ui-requiredWhen": {
+            "$field": "/type",
+            "ne": "person"
+          }
+        }
+      }
+    },
+    "tests": [
+      {
+        "description": "company needs it",
+        "data": {
+          "type": "company"
+        },
+        "errors": [
+          {
+            "path": "/taxId",
+            "code": "required"
+          }
+        ]
+      },
+      {
+        "description": "person not",
+        "data": {
+          "type": "person"
+        },
+        "errors": []
+      },
+      {
+        "description": "type missing is ne",
+        "data": {},
+        "errors": [
+          {
+            "path": "/taxId",
+            "code": "required"
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "description": "x-ui-requiredWhen in [\"company\", \"ngo\"]",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "type": {},
+        "taxId": {
+          "type": "string",
+          "x-ui-requiredWhen": {
+            "$field": "/type",
+            "in": [
+              "company",
+              "ngo"
+            ]
+          }
+        }
+      }
+    },
+    "tests": [
+      {
+        "description": "ngo",
+        "data": {
+          "type": "ngo"
+        },
+        "errors": [
+          {
+            "path": "/taxId",
+            "code": "required"
+          }
+        ]
+      },
+      {
+        "description": "person",
+        "data": {
+          "type": "person"
+        },
+        "errors": []
+      },
+      {
+        "description": "missing",
+        "data": {},
+        "errors": []
+      }
+    ]
+  },
+  {
+    "description": "x-ui-requiredWhen notIn [\"person\"]",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "type": {},
+        "taxId": {
+          "type": "string",
+          "x-ui-requiredWhen": {
+            "$field": "/type",
+            "notIn": [
+              "person"
+            ]
+          }
+        }
+      }
+    },
+    "tests": [
+      {
+        "description": "company",
+        "data": {
+          "type": "company"
+        },
+        "errors": [
+          {
+            "path": "/taxId",
+            "code": "required"
+          }
+        ]
+      },
+      {
+        "description": "person",
+        "data": {
+          "type": "person"
+        },
+        "errors": []
+      },
+      {
+        "description": "missing is not in",
+        "data": {},
+        "errors": [
+          {
+            "path": "/taxId",
+            "code": "required"
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "description": "x-ui-requiredWhen empty true",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "type": {},
+        "taxId": {
+          "type": "string",
+          "x-ui-requiredWhen": {
+            "$field": "/type",
+            "empty": true
+          }
+        }
+      }
+    },
+    "tests": [
+      {
+        "description": "missing",
+        "data": {},
+        "errors": [
+          {
+            "path": "/taxId",
+            "code": "required"
+          }
+        ]
+      },
+      {
+        "description": "empty string",
+        "data": {
+          "type": ""
+        },
+        "errors": [
+          {
+            "path": "/taxId",
+            "code": "required"
+          }
+        ]
+      },
+      {
+        "description": "null",
+        "data": {
+          "type": null
+        },
+        "errors": [
+          {
+            "path": "/taxId",
+            "code": "required"
+          }
+        ]
+      },
+      {
+        "description": "empty list",
+        "data": {
+          "type": []
+        },
+        "errors": [
+          {
+            "path": "/taxId",
+            "code": "required"
+          }
+        ]
+      },
+      {
+        "description": "set",
+        "data": {
+          "type": "x"
+        },
+        "errors": []
+      },
+      {
+        "description": "zero is a value",
+        "data": {
+          "type": 0
+        },
+        "errors": []
+      }
+    ]
+  },
+  {
+    "description": "x-ui-requiredWhen notEmpty true",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "type": {},
+        "taxId": {
+          "type": "string",
+          "x-ui-requiredWhen": {
+            "$field": "/type",
+            "notEmpty": true
+          }
+        }
+      }
+    },
+    "tests": [
+      {
+        "description": "set",
+        "data": {
+          "type": "x"
+        },
+        "errors": [
+          {
+            "path": "/taxId",
+            "code": "required"
+          }
+        ]
+      },
+      {
+        "description": "missing",
+        "data": {},
+        "errors": []
+      },
+      {
+        "description": "false is a value",
+        "data": {
+          "type": false
+        },
+        "errors": [
+          {
+            "path": "/taxId",
+            "code": "required"
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "description": "x-ui-requiredWhen gt 100",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "type": {},
+        "taxId": {
+          "type": "string",
+          "x-ui-requiredWhen": {
+            "$field": "/type",
+            "gt": 100
+          }
+        }
+      }
+    },
+    "tests": [
+      {
+        "description": "150",
+        "data": {
+          "type": 150
+        },
+        "errors": [
+          {
+            "path": "/taxId",
+            "code": "required"
+          }
+        ]
+      },
+      {
+        "description": "100",
+        "data": {
+          "type": 100
+        },
+        "errors": []
+      },
+      {
+        "description": "a string is not compared with a number",
+        "data": {
+          "type": "150"
+        },
+        "errors": []
+      },
+      {
+        "description": "missing",
+        "data": {},
+        "errors": []
+      }
+    ]
+  },
+  {
+    "description": "x-ui-requiredWhen gte 100",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "type": {},
+        "taxId": {
+          "type": "string",
+          "x-ui-requiredWhen": {
+            "$field": "/type",
+            "gte": 100
+          }
+        }
+      }
+    },
+    "tests": [
+      {
+        "description": "100",
+        "data": {
+          "type": 100
+        },
+        "errors": [
+          {
+            "path": "/taxId",
+            "code": "required"
+          }
+        ]
+      },
+      {
+        "description": "99",
+        "data": {
+          "type": 99
+        },
+        "errors": []
+      }
+    ]
+  },
+  {
+    "description": "x-ui-requiredWhen lt \"2026-01-01\"",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "type": {},
+        "taxId": {
+          "type": "string",
+          "x-ui-requiredWhen": {
+            "$field": "/type",
+            "lt": "2026-01-01"
+          }
+        }
+      }
+    },
+    "tests": [
+      {
+        "description": "an earlier date",
+        "data": {
+          "type": "2025-12-31"
+        },
+        "errors": [
+          {
+            "path": "/taxId",
+            "code": "required"
+          }
+        ]
+      },
+      {
+        "description": "same date",
+        "data": {
+          "type": "2026-01-01"
+        },
+        "errors": []
+      }
+    ]
+  },
+  {
+    "description": "x-ui-requiredWhen lte \"2026-01-01\"",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "type": {},
+        "taxId": {
+          "type": "string",
+          "x-ui-requiredWhen": {
+            "$field": "/type",
+            "lte": "2026-01-01"
+          }
+        }
+      }
+    },
+    "tests": [
+      {
+        "description": "same date",
+        "data": {
+          "type": "2026-01-01"
+        },
+        "errors": [
+          {
+            "path": "/taxId",
+            "code": "required"
+          }
+        ]
+      },
+      {
+        "description": "later",
+        "data": {
+          "type": "2026-01-02"
+        },
+        "errors": []
+      }
+    ]
+  },
+  {
+    "description": "x-ui-requiredWhen eq {\"a\": 1}",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "type": {},
+        "taxId": {
+          "type": "string",
+          "x-ui-requiredWhen": {
+            "$field": "/type",
+            "eq": {
+              "a": 1
+            }
+          }
+        }
+      }
+    },
+    "tests": [
+      {
+        "description": "deep equal object",
+        "data": {
+          "type": {
+            "a": 1
+          }
+        },
+        "errors": [
+          {
+            "path": "/taxId",
+            "code": "required"
+          }
+        ]
+      },
+      {
+        "description": "different",
+        "data": {
+          "type": {
+            "a": 2
+          }
+        },
+        "errors": []
+      }
+    ]
+  },
+  {
+    "description": "x-ui-visibleWhen: a hidden field is not validated",
+    "schema": {
+      "type": "object",
+      "required": [
+        "kind"
+      ],
+      "properties": {
+        "kind": {
+          "enum": [
+            "person",
+            "company"
+          ]
+        },
+        "company": {
+          "type": "object",
+          "required": [
+            "taxId"
+          ],
+          "x-ui-visibleWhen": {
+            "$field": "/kind",
+            "eq": "company"
+          },
+          "properties": {
+            "taxId": {
+              "type": "string",
+              "pattern": "^\\d{10}$"
+            }
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "tests": [
+      {
+        "description": "person with no company block",
+        "data": {
+          "kind": "person"
+        },
+        "errors": []
+      },
+      {
+        "description": "person with a stale, invalid company block: hidden, ignored, not an extra key",
+        "data": {
+          "kind": "person",
+          "company": {
+            "taxId": "x"
+          }
+        },
+        "errors": []
+      },
+      {
+        "description": "company validated",
+        "data": {
+          "kind": "company",
+          "company": {
+            "taxId": "x"
+          }
+        },
+        "errors": [
+          {
+            "path": "/company/taxId",
+            "code": "pattern",
+            "params": {
+              "pattern": "^\\d{10}$"
+            }
+          }
+        ]
+      },
+      {
+        "description": "company missing taxId",
+        "data": {
+          "kind": "company",
+          "company": {}
+        },
+        "errors": [
+          {
+            "path": "/company/taxId",
+            "code": "required"
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "description": "x-ui-visibleWhen wins over required",
+    "schema": {
+      "type": "object",
+      "required": [
+        "reason"
+      ],
+      "properties": {
+        "status": {},
+        "reason": {
+          "type": "string",
+          "x-ui-visibleWhen": {
+            "$field": "/status",
+            "eq": "rejected"
+          }
+        }
+      }
+    },
+    "tests": [
+      {
+        "description": "hidden: not required",
+        "data": {
+          "status": "ok"
+        },
+        "errors": []
+      },
+      {
+        "description": "shown: required",
+        "data": {
+          "status": "rejected"
+        },
+        "errors": [
+          {
+            "path": "/reason",
+            "code": "required"
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "description": "conditions read absolute paths from the root",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "settings": {
+          "type": "object",
+          "properties": {
+            "vip": {
+              "type": "boolean"
+            }
+          }
+        },
+        "order": {
+          "type": "object",
+          "properties": {
+            "discount": {
+              "type": "number",
+              "x-ui-requiredWhen": {
+                "$field": "/settings/vip",
+                "eq": true
+              }
+            }
+          }
+        }
+      }
+    },
+    "tests": [
+      {
+        "description": "vip needs discount",
+        "data": {
+          "settings": {
+            "vip": true
+          },
+          "order": {}
+        },
+        "errors": [
+          {
+            "path": "/order/discount",
+            "code": "required"
+          }
+        ]
+      },
+      {
+        "description": "not vip",
+        "data": {
+          "settings": {
+            "vip": false
+          },
+          "order": {}
+        },
+        "errors": []
+      }
+    ]
+  },
+  {
+    "description": "named condition (fn: isCompany = /type equals \"company\")",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "type": {},
+        "taxId": {
+          "type": "string",
+          "x-ui-requiredWhen": {
+            "fn": "isCompany"
+          }
+        }
+      }
+    },
+    "tests": [
+      {
+        "description": "company",
+        "data": {
+          "type": "company"
+        },
+        "errors": [
+          {
+            "path": "/taxId",
+            "code": "required"
+          }
+        ]
+      },
+      {
+        "description": "person",
+        "data": {
+          "type": "person"
+        },
+        "errors": []
+      }
+    ]
+  }
+]

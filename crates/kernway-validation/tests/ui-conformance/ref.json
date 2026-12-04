@@ -1,0 +1,140 @@
+[
+  {
+    "description": "$ref to $defs",
+    "schema": {
+      "$defs": {
+        "code": {
+          "type": "string",
+          "pattern": "^C-"
+        }
+      },
+      "type": "object",
+      "properties": {
+        "a": {
+          "$ref": "#/$defs/code"
+        },
+        "b": {
+          "$ref": "#/$defs/code"
+        }
+      }
+    },
+    "tests": [
+      {
+        "description": "valid",
+        "data": {
+          "a": "C-1",
+          "b": "C-2"
+        },
+        "errors": []
+      },
+      {
+        "description": "one wrong",
+        "data": {
+          "a": "C-1",
+          "b": "X"
+        },
+        "errors": [
+          {
+            "path": "/b",
+            "code": "pattern",
+            "params": {
+              "pattern": "^C-"
+            }
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "description": "recursive tree",
+    "schema": {
+      "$defs": {
+        "node": {
+          "type": "object",
+          "required": [
+            "name"
+          ],
+          "properties": {
+            "name": {
+              "type": "string"
+            },
+            "children": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/node"
+              }
+            }
+          }
+        }
+      },
+      "$ref": "#/$defs/node"
+    },
+    "tests": [
+      {
+        "description": "two levels",
+        "data": {
+          "name": "a",
+          "children": [
+            {
+              "name": "b",
+              "children": []
+            }
+          ]
+        },
+        "errors": []
+      },
+      {
+        "description": "unnamed grandchild",
+        "data": {
+          "name": "a",
+          "children": [
+            {
+              "name": "b",
+              "children": [
+                {}
+              ]
+            }
+          ]
+        },
+        "errors": [
+          {
+            "path": "/children/0/children/0/name",
+            "code": "required"
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "description": "$ref plus siblings",
+    "schema": {
+      "$defs": {
+        "n": {
+          "type": "integer"
+        }
+      },
+      "$ref": "#/$defs/n",
+      "minimum": 10
+    },
+    "tests": [
+      {
+        "description": "valid",
+        "data": 12,
+        "errors": []
+      },
+      {
+        "description": "below",
+        "data": 3,
+        "errors": [
+          {
+            "path": "",
+            "code": "minimum",
+            "params": {
+              "minimum": 10
+            }
+          }
+        ]
+      }
+    ]
+  }
+]

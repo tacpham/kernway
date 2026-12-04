@@ -1,0 +1,156 @@
+[
+  {
+    "description": "enum",
+    "schema": {
+      "enum": [
+        "active",
+        "archived",
+        null,
+        1
+      ]
+    },
+    "tests": [
+      {
+        "description": "active",
+        "data": "active",
+        "errors": []
+      },
+      {
+        "description": "null listed",
+        "data": null,
+        "errors": []
+      },
+      {
+        "description": "1",
+        "data": 1,
+        "errors": []
+      },
+      {
+        "description": "not listed",
+        "data": "draft",
+        "errors": [
+          {
+            "path": "",
+            "code": "enum",
+            "params": {
+              "enum": [
+                "active",
+                "archived",
+                null,
+                1
+              ]
+            }
+          }
+        ]
+      },
+      {
+        "description": "case matters",
+        "data": "Active",
+        "errors": [
+          {
+            "path": "",
+            "code": "enum",
+            "params": {
+              "enum": [
+                "active",
+                "archived",
+                null,
+                1
+              ]
+            }
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "description": "enum of objects",
+    "schema": {
+      "enum": [
+        {
+          "a": 1
+        }
+      ]
+    },
+    "tests": [
+      {
+        "description": "equal object",
+        "data": {
+          "a": 1
+        },
+        "errors": []
+      },
+      {
+        "description": "other object",
+        "data": {
+          "a": 2
+        },
+        "errors": [
+          {
+            "path": "",
+            "code": "enum",
+            "params": {
+              "enum": [
+                {
+                  "a": 1
+                }
+              ]
+            }
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "description": "const",
+    "schema": {
+      "const": "yes"
+    },
+    "tests": [
+      {
+        "description": "same",
+        "data": "yes",
+        "errors": []
+      },
+      {
+        "description": "other",
+        "data": "no",
+        "errors": [
+          {
+            "path": "",
+            "code": "const",
+            "params": {
+              "const": "yes"
+            }
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "description": "const null",
+    "schema": {
+      "const": null
+    },
+    "tests": [
+      {
+        "description": "null",
+        "data": null,
+        "errors": []
+      },
+      {
+        "description": "zero",
+        "data": 0,
+        "errors": [
+          {
+            "path": "",
+            "code": "const",
+            "params": {
+              "const": null
+            }
+          }
+        ]
+      }
+    ]
+  }
+]

@@ -13,9 +13,19 @@ rust-version.workspace = true
 # deserialized — no I/O, no DB (KEP-0000 §1). The `#[derive(Validate)]` proc-macro
 # lives in di-macro; the `Validated<T>` extractor in kernway-web.
 [dependencies]
+# The kernway-ui schema validator (feature `ui-schema`): schemas and data are JSON,
+# patterns are regular expressions.
+serde      = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+regex      = { version = "1.13", optional = true }
+
+[features]
+# `ui_schema`: re-run kernway-ui form schemas on the server (backend-contract.md 4).
+ui-schema = ["serde", "serde_json", "regex"]
 
 [dev-dependencies]
 di-macro = { workspace = true } # exercises #[derive(Validate)]
+serde_json = { workspace = true }
 
 [lints]
 workspace = true

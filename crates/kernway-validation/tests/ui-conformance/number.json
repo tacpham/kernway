@@ -1,0 +1,311 @@
+[
+  {
+    "description": "minimum",
+    "schema": {
+      "type": "number",
+      "minimum": 1
+    },
+    "tests": [
+      {
+        "description": "above",
+        "data": 2,
+        "errors": []
+      },
+      {
+        "description": "equal",
+        "data": 1,
+        "errors": []
+      },
+      {
+        "description": "below",
+        "data": 0.5,
+        "errors": [
+          {
+            "path": "",
+            "code": "minimum",
+            "params": {
+              "minimum": 1
+            }
+          }
+        ]
+      },
+      {
+        "description": "negative",
+        "data": -1,
+        "errors": [
+          {
+            "path": "",
+            "code": "minimum",
+            "params": {
+              "minimum": 1
+            }
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "description": "maximum",
+    "schema": {
+      "type": "number",
+      "maximum": 10
+    },
+    "tests": [
+      {
+        "description": "below",
+        "data": 9.99,
+        "errors": []
+      },
+      {
+        "description": "equal",
+        "data": 10,
+        "errors": []
+      },
+      {
+        "description": "above",
+        "data": 10.01,
+        "errors": [
+          {
+            "path": "",
+            "code": "maximum",
+            "params": {
+              "maximum": 10
+            }
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "description": "exclusiveMinimum",
+    "schema": {
+      "type": "number",
+      "exclusiveMinimum": 0
+    },
+    "tests": [
+      {
+        "description": "above",
+        "data": 0.001,
+        "errors": []
+      },
+      {
+        "description": "equal",
+        "data": 0,
+        "errors": [
+          {
+            "path": "",
+            "code": "exclusiveMinimum",
+            "params": {
+              "exclusiveMinimum": 0
+            }
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "description": "exclusiveMaximum",
+    "schema": {
+      "type": "number",
+      "exclusiveMaximum": 100
+    },
+    "tests": [
+      {
+        "description": "below",
+        "data": 99,
+        "errors": []
+      },
+      {
+        "description": "equal",
+        "data": 100,
+        "errors": [
+          {
+            "path": "",
+            "code": "exclusiveMaximum",
+            "params": {
+              "exclusiveMaximum": 100
+            }
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "description": "minimum and maximum together",
+    "schema": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 5
+    },
+    "tests": [
+      {
+        "description": "inside",
+        "data": 3,
+        "errors": []
+      },
+      {
+        "description": "both ends",
+        "data": 0,
+        "errors": []
+      },
+      {
+        "description": "too high",
+        "data": 6,
+        "errors": [
+          {
+            "path": "",
+            "code": "maximum",
+            "params": {
+              "maximum": 5
+            }
+          }
+        ]
+      },
+      {
+        "description": "too low",
+        "data": -1,
+        "errors": [
+          {
+            "path": "",
+            "code": "minimum",
+            "params": {
+              "minimum": 0
+            }
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "description": "multipleOf an integer",
+    "schema": {
+      "type": "number",
+      "multipleOf": 5
+    },
+    "tests": [
+      {
+        "description": "10",
+        "data": 10,
+        "errors": []
+      },
+      {
+        "description": "0",
+        "data": 0,
+        "errors": []
+      },
+      {
+        "description": "-15",
+        "data": -15,
+        "errors": []
+      },
+      {
+        "description": "12",
+        "data": 12,
+        "errors": [
+          {
+            "path": "",
+            "code": "multipleOf",
+            "params": {
+              "multipleOf": 5
+            }
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "description": "multipleOf a decimal (money in steps of 0.01)",
+    "schema": {
+      "type": "number",
+      "multipleOf": 0.01
+    },
+    "tests": [
+      {
+        "description": "19.99",
+        "data": 19.99,
+        "errors": []
+      },
+      {
+        "description": "0.3",
+        "data": 0.3,
+        "errors": []
+      },
+      {
+        "description": "1234567.89",
+        "data": 1234567.89,
+        "errors": []
+      },
+      {
+        "description": "0.001",
+        "data": 0.001,
+        "errors": [
+          {
+            "path": "",
+            "code": "multipleOf",
+            "params": {
+              "multipleOf": 0.01
+            }
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "description": "multipleOf 0.1",
+    "schema": {
+      "type": "number",
+      "multipleOf": 0.1
+    },
+    "tests": [
+      {
+        "description": "0.3 (binary rounding)",
+        "data": 0.3,
+        "errors": []
+      },
+      {
+        "description": "0.7",
+        "data": 0.7,
+        "errors": []
+      },
+      {
+        "description": "0.75",
+        "data": 0.75,
+        "errors": [
+          {
+            "path": "",
+            "code": "multipleOf",
+            "params": {
+              "multipleOf": 0.1
+            }
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "description": "integer",
+    "schema": {
+      "type": "integer"
+    },
+    "tests": [
+      {
+        "description": "1.0 is an integer",
+        "data": 1.0,
+        "errors": []
+      },
+      {
+        "description": "1.5 is not",
+        "data": 1.5,
+        "errors": [
+          {
+            "path": "",
+            "code": "type",
+            "params": {
+              "type": "integer"
+            }
+          }
+        ]
+      }
+    ]
+  }
+]

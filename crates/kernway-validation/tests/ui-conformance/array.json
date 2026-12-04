@@ -1,0 +1,270 @@
+[
+  {
+    "description": "minItems and maxItems",
+    "schema": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 3
+    },
+    "tests": [
+      {
+        "description": "one",
+        "data": [
+          1
+        ],
+        "errors": []
+      },
+      {
+        "description": "three",
+        "data": [
+          1,
+          2,
+          3
+        ],
+        "errors": []
+      },
+      {
+        "description": "none",
+        "data": [],
+        "errors": [
+          {
+            "path": "",
+            "code": "minItems",
+            "params": {
+              "minItems": 1
+            }
+          }
+        ]
+      },
+      {
+        "description": "four",
+        "data": [
+          1,
+          2,
+          3,
+          4
+        ],
+        "errors": [
+          {
+            "path": "",
+            "code": "maxItems",
+            "params": {
+              "maxItems": 3
+            }
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "description": "items with paths",
+    "schema": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "qty"
+        ],
+        "properties": {
+          "qty": {
+            "type": "integer",
+            "minimum": 1
+          }
+        }
+      }
+    },
+    "tests": [
+      {
+        "description": "valid lines",
+        "data": [
+          {
+            "qty": 1
+          },
+          {
+            "qty": 9
+          }
+        ],
+        "errors": []
+      },
+      {
+        "description": "third line bad",
+        "data": [
+          {
+            "qty": 1
+          },
+          {
+            "qty": 2
+          },
+          {
+            "qty": 0
+          }
+        ],
+        "errors": [
+          {
+            "path": "/2/qty",
+            "code": "minimum",
+            "params": {
+              "minimum": 1
+            }
+          }
+        ]
+      },
+      {
+        "description": "missing qty",
+        "data": [
+          {}
+        ],
+        "errors": [
+          {
+            "path": "/0/qty",
+            "code": "required"
+          }
+        ]
+      },
+      {
+        "description": "an empty list",
+        "data": [],
+        "errors": []
+      }
+    ]
+  },
+  {
+    "description": "uniqueItems",
+    "schema": {
+      "type": "array",
+      "uniqueItems": true
+    },
+    "tests": [
+      {
+        "description": "distinct",
+        "data": [
+          1,
+          2,
+          "1"
+        ],
+        "errors": []
+      },
+      {
+        "description": "a repeat",
+        "data": [
+          1,
+          2,
+          1
+        ],
+        "errors": [
+          {
+            "path": "/2",
+            "code": "uniqueItems",
+            "params": {
+              "uniqueItems": true
+            }
+          }
+        ]
+      },
+      {
+        "description": "objects equal whatever the key order",
+        "data": [
+          {
+            "a": 1,
+            "b": 2
+          },
+          {
+            "b": 2,
+            "a": 1
+          }
+        ],
+        "errors": [
+          {
+            "path": "/1",
+            "code": "uniqueItems",
+            "params": {
+              "uniqueItems": true
+            }
+          }
+        ]
+      },
+      {
+        "description": "1 and 1.0 are the same number",
+        "data": [
+          1,
+          1.0
+        ],
+        "errors": [
+          {
+            "path": "/1",
+            "code": "uniqueItems",
+            "params": {
+              "uniqueItems": true
+            }
+          }
+        ]
+      },
+      {
+        "description": "false and 0 differ",
+        "data": [
+          false,
+          0
+        ],
+        "errors": []
+      }
+    ]
+  },
+  {
+    "description": "lines inside an order",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "lines": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "qty"
+            ],
+            "properties": {
+              "qty": {
+                "type": "integer",
+                "minimum": 1
+              }
+            }
+          }
+        }
+      }
+    },
+    "tests": [
+      {
+        "description": "valid",
+        "data": {
+          "lines": [
+            {
+              "qty": 2
+            }
+          ]
+        },
+        "errors": []
+      },
+      {
+        "description": "second line wrong type",
+        "data": {
+          "lines": [
+            {
+              "qty": 2
+            },
+            {
+              "qty": "x"
+            }
+          ]
+        },
+        "errors": [
+          {
+            "path": "/lines/1/qty",
+            "code": "type",
+            "params": {
+              "type": "integer"
+            }
+          }
+        ]
+      }
+    ]
+  }
+]

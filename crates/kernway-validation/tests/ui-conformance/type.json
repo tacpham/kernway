@@ -1,0 +1,1225 @@
+[
+  {
+    "description": "type string",
+    "schema": {
+      "type": "string"
+    },
+    "tests": [
+      {
+        "description": "a string is a string",
+        "data": "x",
+        "errors": []
+      },
+      {
+        "description": "an empty string is a string",
+        "data": "",
+        "errors": []
+      },
+      {
+        "description": "an integer is not a string",
+        "data": 3,
+        "errors": [
+          {
+            "path": "",
+            "code": "type",
+            "params": {
+              "type": "string"
+            }
+          }
+        ]
+      },
+      {
+        "description": "zero is not a string",
+        "data": 0,
+        "errors": [
+          {
+            "path": "",
+            "code": "type",
+            "params": {
+              "type": "string"
+            }
+          }
+        ]
+      },
+      {
+        "description": "a fraction is not a string",
+        "data": 1.5,
+        "errors": [
+          {
+            "path": "",
+            "code": "type",
+            "params": {
+              "type": "string"
+            }
+          }
+        ]
+      },
+      {
+        "description": "a negative is not a string",
+        "data": -2,
+        "errors": [
+          {
+            "path": "",
+            "code": "type",
+            "params": {
+              "type": "string"
+            }
+          }
+        ]
+      },
+      {
+        "description": "true is not a string",
+        "data": true,
+        "errors": [
+          {
+            "path": "",
+            "code": "type",
+            "params": {
+              "type": "string"
+            }
+          }
+        ]
+      },
+      {
+        "description": "false is not a string",
+        "data": false,
+        "errors": [
+          {
+            "path": "",
+            "code": "type",
+            "params": {
+              "type": "string"
+            }
+          }
+        ]
+      },
+      {
+        "description": "null is not a string",
+        "data": null,
+        "errors": [
+          {
+            "path": "",
+            "code": "type",
+            "params": {
+              "type": "string"
+            }
+          }
+        ]
+      },
+      {
+        "description": "an object is not a string",
+        "data": {
+          "a": 1
+        },
+        "errors": [
+          {
+            "path": "",
+            "code": "type",
+            "params": {
+              "type": "string"
+            }
+          }
+        ]
+      },
+      {
+        "description": "an empty object is not a string",
+        "data": {},
+        "errors": [
+          {
+            "path": "",
+            "code": "type",
+            "params": {
+              "type": "string"
+            }
+          }
+        ]
+      },
+      {
+        "description": "an array is not a string",
+        "data": [
+          1
+        ],
+        "errors": [
+          {
+            "path": "",
+            "code": "type",
+            "params": {
+              "type": "string"
+            }
+          }
+        ]
+      },
+      {
+        "description": "an empty array is not a string",
+        "data": [],
+        "errors": [
+          {
+            "path": "",
+            "code": "type",
+            "params": {
+              "type": "string"
+            }
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "description": "type number",
+    "schema": {
+      "type": "number"
+    },
+    "tests": [
+      {
+        "description": "a string is not a number",
+        "data": "x",
+        "errors": [
+          {
+            "path": "",
+            "code": "type",
+            "params": {
+              "type": "number"
+            }
+          }
+        ]
+      },
+      {
+        "description": "an empty string is not a number",
+        "data": "",
+        "errors": [
+          {
+            "path": "",
+            "code": "type",
+            "params": {
+              "type": "number"
+            }
+          }
+        ]
+      },
+      {
+        "description": "an integer is a number",
+        "data": 3,
+        "errors": []
+      },
+      {
+        "description": "zero is a number",
+        "data": 0,
+        "errors": []
+      },
+      {
+        "description": "a fraction is a number",
+        "data": 1.5,
+        "errors": []
+      },
+      {
+        "description": "a negative is a number",
+        "data": -2,
+        "errors": []
+      },
+      {
+        "description": "true is not a number",
+        "data": true,
+        "errors": [
+          {
+            "path": "",
+            "code": "type",
+            "params": {
+              "type": "number"
+            }
+          }
+        ]
+      },
+      {
+        "description": "false is not a number",
+        "data": false,
+        "errors": [
+          {
+            "path": "",
+            "code": "type",
+            "params": {
+              "type": "number"
+            }
+          }
+        ]
+      },
+      {
+        "description": "null is not a number",
+        "data": null,
+        "errors": [
+          {
+            "path": "",
+            "code": "type",
+            "params": {
+              "type": "number"
+            }
+          }
+        ]
+      },
+      {
+        "description": "an object is not a number",
+        "data": {
+          "a": 1
+        },
+        "errors": [
+          {
+            "path": "",
+            "code": "type",
+            "params": {
+              "type": "number"
+            }
+          }
+        ]
+      },
+      {
+        "description": "an empty object is not a number",
+        "data": {},
+        "errors": [
+          {
+            "path": "",
+            "code": "type",
+            "params": {
+              "type": "number"
+            }
+          }
+        ]
+      },
+      {
+        "description": "an array is not a number",
+        "data": [
+          1
+        ],
+        "errors": [
+          {
+            "path": "",
+            "code": "type",
+            "params": {
+              "type": "number"
+            }
+          }
+        ]
+      },
+      {
+        "description": "an empty array is not a number",
+        "data": [],
+        "errors": [
+          {
+            "path": "",
+            "code": "type",
+            "params": {
+              "type": "number"
+            }
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "description": "type integer",
+    "schema": {
+      "type": "integer"
+    },
+    "tests": [
+      {
+        "description": "a string is not a integer",
+        "data": "x",
+        "errors": [
+          {
+            "path": "",
+            "code": "type",
+            "params": {
+              "type": "integer"
+            }
+          }
+        ]
+      },
+      {
+        "description": "an empty string is not a integer",
+        "data": "",
+        "errors": [
+          {
+            "path": "",
+            "code": "type",
+            "params": {
+              "type": "integer"
+            }
+          }
+        ]
+      },
+      {
+        "description": "an integer is a integer",
+        "data": 3,
+        "errors": []
+      },
+      {
+        "description": "zero is a integer",
+        "data": 0,
+        "errors": []
+      },
+      {
+        "description": "a fraction is not a integer",
+        "data": 1.5,
+        "errors": [
+          {
+            "path": "",
+            "code": "type",
+            "params": {
+              "type": "integer"
+            }
+          }
+        ]
+      },
+      {
+        "description": "a negative is a integer",
+        "data": -2,
+        "errors": []
+      },
+      {
+        "description": "true is not a integer",
+        "data": true,
+        "errors": [
+          {
+            "path": "",
+            "code": "type",
+            "params": {
+              "type": "integer"
+            }
+          }
+        ]
+      },
+      {
+        "description": "false is not a integer",
+        "data": false,
+        "errors": [
+          {
+            "path": "",
+            "code": "type",
+            "params": {
+              "type": "integer"
+            }
+          }
+        ]
+      },
+      {
+        "description": "null is not a integer",
+        "data": null,
+        "errors": [
+          {
+            "path": "",
+            "code": "type",
+            "params": {
+              "type": "integer"
+            }
+          }
+        ]
+      },
+      {
+        "description": "an object is not a integer",
+        "data": {
+          "a": 1
+        },
+        "errors": [
+          {
+            "path": "",
+            "code": "type",
+            "params": {
+              "type": "integer"
+            }
+          }
+        ]
+      },
+      {
+        "description": "an empty object is not a integer",
+        "data": {},
+        "errors": [
+          {
+            "path": "",
+            "code": "type",
+            "params": {
+              "type": "integer"
+            }
+          }
+        ]
+      },
+      {
+        "description": "an array is not a integer",
+        "data": [
+          1
+        ],
+        "errors": [
+          {
+            "path": "",
+            "code": "type",
+            "params": {
+              "type": "integer"
+            }
+          }
+        ]
+      },
+      {
+        "description": "an empty array is not a integer",
+        "data": [],
+        "errors": [
+          {
+            "path": "",
+            "code": "type",
+            "params": {
+              "type": "integer"
+            }
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "description": "type boolean",
+    "schema": {
+      "type": "boolean"
+    },
+    "tests": [
+      {
+        "description": "a string is not a boolean",
+        "data": "x",
+        "errors": [
+          {
+            "path": "",
+            "code": "type",
+            "params": {
+              "type": "boolean"
+            }
+          }
+        ]
+      },
+      {
+        "description": "an empty string is not a boolean",
+        "data": "",
+        "errors": [
+          {
+            "path": "",
+            "code": "type",
+            "params": {
+              "type": "boolean"
+            }
+          }
+        ]
+      },
+      {
+        "description": "an integer is not a boolean",
+        "data": 3,
+        "errors": [
+          {
+            "path": "",
+            "code": "type",
+            "params": {
+              "type": "boolean"
+            }
+          }
+        ]
+      },
+      {
+        "description": "zero is not a boolean",
+        "data": 0,
+        "errors": [
+          {
+            "path": "",
+            "code": "type",
+            "params": {
+              "type": "boolean"
+            }
+          }
+        ]
+      },
+      {
+        "description": "a fraction is not a boolean",
+        "data": 1.5,
+        "errors": [
+          {
+            "path": "",
+            "code": "type",
+            "params": {
+              "type": "boolean"
+            }
+          }
+        ]
+      },
+      {
+        "description": "a negative is not a boolean",
+        "data": -2,
+        "errors": [
+          {
+            "path": "",
+            "code": "type",
+            "params": {
+              "type": "boolean"
+            }
+          }
+        ]
+      },
+      {
+        "description": "true is a boolean",
+        "data": true,
+        "errors": []
+      },
+      {
+        "description": "false is a boolean",
+        "data": false,
+        "errors": []
+      },
+      {
+        "description": "null is not a boolean",
+        "data": null,
+        "errors": [
+          {
+            "path": "",
+            "code": "type",
+            "params": {
+              "type": "boolean"
+            }
+          }
+        ]
+      },
+      {
+        "description": "an object is not a boolean",
+        "data": {
+          "a": 1
+        },
+        "errors": [
+          {
+            "path": "",
+            "code": "type",
+            "params": {
+              "type": "boolean"
+            }
+          }
+        ]
+      },
+      {
+        "description": "an empty object is not a boolean",
+        "data": {},
+        "errors": [
+          {
+            "path": "",
+            "code": "type",
+            "params": {
+              "type": "boolean"
+            }
+          }
+        ]
+      },
+      {
+        "description": "an array is not a boolean",
+        "data": [
+          1
+        ],
+        "errors": [
+          {
+            "path": "",
+            "code": "type",
+            "params": {
+              "type": "boolean"
+            }
+          }
+        ]
+      },
+      {
+        "description": "an empty array is not a boolean",
+        "data": [],
+        "errors": [
+          {
+            "path": "",
+            "code": "type",
+            "params": {
+              "type": "boolean"
+            }
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "description": "type object",
+    "schema": {
+      "type": "object"
+    },
+    "tests": [
+      {
+        "description": "a string is not a object",
+        "data": "x",
+        "errors": [
+          {
+            "path": "",
+            "code": "type",
+            "params": {
+              "type": "object"
+            }
+          }
+        ]
+      },
+      {
+        "description": "an empty string is not a object",
+        "data": "",
+        "errors": [
+          {
+            "path": "",
+            "code": "type",
+            "params": {
+              "type": "object"
+            }
+          }
+        ]
+      },
+      {
+        "description": "an integer is not a object",
+        "data": 3,
+        "errors": [
+          {
+            "path": "",
+            "code": "type",
+            "params": {
+              "type": "object"
+            }
+          }
+        ]
+      },
+      {
+        "description": "zero is not a object",
+        "data": 0,
+        "errors": [
+          {
+            "path": "",
+            "code": "type",
+            "params": {
+              "type": "object"
+            }
+          }
+        ]
+      },
+      {
+        "description": "a fraction is not a object",
+        "data": 1.5,
+        "errors": [
+          {
+            "path": "",
+            "code": "type",
+            "params": {
+              "type": "object"
+            }
+          }
+        ]
+      },
+      {
+        "description": "a negative is not a object",
+        "data": -2,
+        "errors": [
+          {
+            "path": "",
+            "code": "type",
+            "params": {
+              "type": "object"
+            }
+          }
+        ]
+      },
+      {
+        "description": "true is not a object",
+        "data": true,
+        "errors": [
+          {
+            "path": "",
+            "code": "type",
+            "params": {
+              "type": "object"
+            }
+          }
+        ]
+      },
+      {
+        "description": "false is not a object",
+        "data": false,
+        "errors": [
+          {
+            "path": "",
+            "code": "type",
+            "params": {
+              "type": "object"
+            }
+          }
+        ]
+      },
+      {
+        "description": "null is not a object",
+        "data": null,
+        "errors": [
+          {
+            "path": "",
+            "code": "type",
+            "params": {
+              "type": "object"
+            }
+          }
+        ]
+      },
+      {
+        "description": "an object is a object",
+        "data": {
+          "a": 1
+        },
+        "errors": []
+      },
+      {
+        "description": "an empty object is a object",
+        "data": {},
+        "errors": []
+      },
+      {
+        "description": "an array is not a object",
+        "data": [
+          1
+        ],
+        "errors": [
+          {
+            "path": "",
+            "code": "type",
+            "params": {
+              "type": "object"
+            }
+          }
+        ]
+      },
+      {
+        "description": "an empty array is not a object",
+        "data": [],
+        "errors": [
+          {
+            "path": "",
+            "code": "type",
+            "params": {
+              "type": "object"
+            }
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "description": "type array",
+    "schema": {
+      "type": "array"
+    },
+    "tests": [
+      {
+        "description": "a string is not a array",
+        "data": "x",
+        "errors": [
+          {
+            "path": "",
+            "code": "type",
+            "params": {
+              "type": "array"
+            }
+          }
+        ]
+      },
+      {
+        "description": "an empty string is not a array",
+        "data": "",
+        "errors": [
+          {
+            "path": "",
+            "code": "type",
+            "params": {
+              "type": "array"
+            }
+          }
+        ]
+      },
+      {
+        "description": "an integer is not a array",
+        "data": 3,
+        "errors": [
+          {
+            "path": "",
+            "code": "type",
+            "params": {
+              "type": "array"
+            }
+          }
+        ]
+      },
+      {
+        "description": "zero is not a array",
+        "data": 0,
+        "errors": [
+          {
+            "path": "",
+            "code": "type",
+            "params": {
+              "type": "array"
+            }
+          }
+        ]
+      },
+      {
+        "description": "a fraction is not a array",
+        "data": 1.5,
+        "errors": [
+          {
+            "path": "",
+            "code": "type",
+            "params": {
+              "type": "array"
+            }
+          }
+        ]
+      },
+      {
+        "description": "a negative is not a array",
+        "data": -2,
+        "errors": [
+          {
+            "path": "",
+            "code": "type",
+            "params": {
+              "type": "array"
+            }
+          }
+        ]
+      },
+      {
+        "description": "true is not a array",
+        "data": true,
+        "errors": [
+          {
+            "path": "",
+            "code": "type",
+            "params": {
+              "type": "array"
+            }
+          }
+        ]
+      },
+      {
+        "description": "false is not a array",
+        "data": false,
+        "errors": [
+          {
+            "path": "",
+            "code": "type",
+            "params": {
+              "type": "array"
+            }
+          }
+        ]
+      },
+      {
+        "description": "null is not a array",
+        "data": null,
+        "errors": [
+          {
+            "path": "",
+            "code": "type",
+            "params": {
+              "type": "array"
+            }
+          }
+        ]
+      },
+      {
+        "description": "an object is not a array",
+        "data": {
+          "a": 1
+        },
+        "errors": [
+          {
+            "path": "",
+            "code": "type",
+            "params": {
+              "type": "array"
+            }
+          }
+        ]
+      },
+      {
+        "description": "an empty object is not a array",
+        "data": {},
+        "errors": [
+          {
+            "path": "",
+            "code": "type",
+            "params": {
+              "type": "array"
+            }
+          }
+        ]
+      },
+      {
+        "description": "an array is a array",
+        "data": [
+          1
+        ],
+        "errors": []
+      },
+      {
+        "description": "an empty array is a array",
+        "data": [],
+        "errors": []
+      }
+    ]
+  },
+  {
+    "description": "type null",
+    "schema": {
+      "type": "null"
+    },
+    "tests": [
+      {
+        "description": "a string is not a null",
+        "data": "x",
+        "errors": [
+          {
+            "path": "",
+            "code": "type",
+            "params": {
+              "type": "null"
+            }
+          }
+        ]
+      },
+      {
+        "description": "an empty string is not a null",
+        "data": "",
+        "errors": [
+          {
+            "path": "",
+            "code": "type",
+            "params": {
+              "type": "null"
+            }
+          }
+        ]
+      },
+      {
+        "description": "an integer is not a null",
+        "data": 3,
+        "errors": [
+          {
+            "path": "",
+            "code": "type",
+            "params": {
+              "type": "null"
+            }
+          }
+        ]
+      },
+      {
+        "description": "zero is not a null",
+        "data": 0,
+        "errors": [
+          {
+            "path": "",
+            "code": "type",
+            "params": {
+              "type": "null"
+            }
+          }
+        ]
+      },
+      {
+        "description": "a fraction is not a null",
+        "data": 1.5,
+        "errors": [
+          {
+            "path": "",
+            "code": "type",
+            "params": {
+              "type": "null"
+            }
+          }
+        ]
+      },
+      {
+        "description": "a negative is not a null",
+        "data": -2,
+        "errors": [
+          {
+            "path": "",
+            "code": "type",
+            "params": {
+              "type": "null"
+            }
+          }
+        ]
+      },
+      {
+        "description": "true is not a null",
+        "data": true,
+        "errors": [
+          {
+            "path": "",
+            "code": "type",
+            "params": {
+              "type": "null"
+            }
+          }
+        ]
+      },
+      {
+        "description": "false is not a null",
+        "data": false,
+        "errors": [
+          {
+            "path": "",
+            "code": "type",
+            "params": {
+              "type": "null"
+            }
+          }
+        ]
+      },
+      {
+        "description": "null is a null",
+        "data": null,
+        "errors": []
+      },
+      {
+        "description": "an object is not a null",
+        "data": {
+          "a": 1
+        },
+        "errors": [
+          {
+            "path": "",
+            "code": "type",
+            "params": {
+              "type": "null"
+            }
+          }
+        ]
+      },
+      {
+        "description": "an empty object is not a null",
+        "data": {},
+        "errors": [
+          {
+            "path": "",
+            "code": "type",
+            "params": {
+              "type": "null"
+            }
+          }
+        ]
+      },
+      {
+        "description": "an array is not a null",
+        "data": [
+          1
+        ],
+        "errors": [
+          {
+            "path": "",
+            "code": "type",
+            "params": {
+              "type": "null"
+            }
+          }
+        ]
+      },
+      {
+        "description": "an empty array is not a null",
+        "data": [],
+        "errors": [
+          {
+            "path": "",
+            "code": "type",
+            "params": {
+              "type": "null"
+            }
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "description": "a list of types",
+    "schema": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "tests": [
+      {
+        "description": "a string passes",
+        "data": "a",
+        "errors": []
+      },
+      {
+        "description": "null passes",
+        "data": null,
+        "errors": []
+      },
+      {
+        "description": "a number fails",
+        "data": 1,
+        "errors": [
+          {
+            "path": "",
+            "code": "type",
+            "params": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "description": "a wrong type reports only type",
+    "schema": {
+      "type": "string",
+      "minLength": 3,
+      "enum": [
+        "abc"
+      ]
+    },
+    "tests": [
+      {
+        "description": "a number: type alone, no minLength/enum",
+        "data": 5,
+        "errors": [
+          {
+            "path": "",
+            "code": "type",
+            "params": {
+              "type": "string"
+            }
+          }
+        ]
+      },
+      {
+        "description": "a short string: enum and minLength",
+        "data": "x",
+        "errors": [
+          {
+            "path": "",
+            "code": "enum",
+            "params": {
+              "enum": [
+                "abc"
+              ]
+            }
+          },
+          {
+            "path": "",
+            "code": "minLength",
+            "params": {
+              "minLength": 3
+            }
+          }
+        ]
+      }
+    ]
+  }
+]

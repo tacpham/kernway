@@ -1,0 +1,93 @@
+[
+  {
+    "description": "x-ui-steps: a skipped step's fields are neither required nor validated",
+    "schema": {
+      "type": "object",
+      "required": ["kind", "company", "email"],
+      "properties": {
+        "kind": { "enum": ["person", "company"] },
+        "email": { "type": "string", "format": "email" },
+        "company": { "type": "string", "minLength": 2 },
+        "taxId": { "type": "string", "pattern": "^[0-9]+$" }
+      },
+      "x-ui-steps": [
+        { "title": "Who", "fields": ["kind"] },
+        { "title": "Company", "fields": ["company", "taxId"], "visibleWhen": { "$field": "/kind", "eq": "company" } },
+        { "title": "Contact", "fields": ["email"] }
+      ]
+    },
+    "tests": [
+      {
+        "description": "a person skips the company step",
+        "data": { "kind": "person", "email": "a@example.com" },
+        "errors": []
+      },
+      {
+        "description": "a person's stray company values are not checked",
+        "data": { "kind": "person", "email": "a@example.com", "company": "X", "taxId": "abc" },
+        "errors": []
+      },
+      {
+        "description": "a company takes the step: required",
+        "data": { "kind": "company", "email": "a@example.com" },
+        "errors": [{ "path": "/company", "code": "required" }]
+      },
+      {
+        "description": "a company takes the step: validated",
+        "data": { "kind": "company", "email": "a@example.com", "company": "X", "taxId": "abc" },
+        "errors": [
+          { "path": "/company", "code": "minLength", "params": { "minLength": 2 } },
+          { "path": "/taxId", "code": "pattern", "params": { "pattern": "^[0-9]+$" } }
+        ]
+      },
+      {
+        "description": "steps without a condition are always taken",
+        "data": { "kind": "person" },
+        "errors": [{ "path": "/email", "code": "required" }]
+      },
+      {
+        "description": "no kind yet: the condition is false, the step is skipped",
+        "data": { "email": "a@example.com" },
+        "errors": [{ "path": "/kind", "code": "required" }]
+      }
+    ]
+  },
+  {
+    "description": "x-ui-steps inside a nested object, with a condition on a root field",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "delivery": { "type": "boolean" },
+        "order": {
+          "type": "object",
+          "required": ["address"],
+          "properties": {
+            "note": { "type": "string" },
+            "address": { "type": "string", "minLength": 5 }
+          },
+          "x-ui-steps": [
+            { "title": "Order", "fields": ["note"] },
+            { "title": "Delivery", "fields": ["address"], "visibleWhen": { "$field": "/delivery", "eq": true } }
+          ]
+        }
+      }
+    },
+    "tests": [
+      {
+        "description": "pick-up: no address needed",
+        "data": { "delivery": false, "order": {} },
+        "errors": []
+      },
+      {
+        "description": "delivery: address needed",
+        "data": { "delivery": true, "order": {} },
+        "errors": [{ "path": "/order/address", "code": "required" }]
+      },
+      {
+        "description": "delivery: address checked",
+        "data": { "delivery": true, "order": { "address": "x" } },
+        "errors": [{ "path": "/order/address", "code": "minLength", "params": { "minLength": 5 } }]
+      }
+    ]
+  }
+]

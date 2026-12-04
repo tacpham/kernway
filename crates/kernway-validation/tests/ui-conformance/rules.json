@@ -1,0 +1,177 @@
+[
+  {
+    "description": "named rule on a field (even: numbers that are not even fail)",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "n": {
+          "type": "integer",
+          "x-ui-validate": "even"
+        }
+      }
+    },
+    "tests": [
+      {
+        "description": "even",
+        "data": {
+          "n": 4
+        },
+        "errors": []
+      },
+      {
+        "description": "odd",
+        "data": {
+          "n": 3
+        },
+        "errors": [
+          {
+            "path": "/n",
+            "code": "x-ui-validate",
+            "params": {
+              "rule": "even"
+            }
+          }
+        ]
+      },
+      {
+        "description": "absent: not run",
+        "data": {},
+        "errors": []
+      },
+      {
+        "description": "wrong type: the rule does not run",
+        "data": {
+          "n": "x"
+        },
+        "errors": [
+          {
+            "path": "/n",
+            "code": "type",
+            "params": {
+              "type": "integer"
+            }
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "description": "rule over several fields (dateOrder: /from ≤ /to; the error goes to the first field)",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "from": {
+          "type": "string",
+          "format": "date"
+        },
+        "to": {
+          "type": "string",
+          "format": "date"
+        }
+      },
+      "x-ui-validate": {
+        "fn": "dateOrder",
+        "fields": [
+          "/to",
+          "/from"
+        ]
+      }
+    },
+    "tests": [
+      {
+        "description": "ordered",
+        "data": {
+          "from": "2026-01-01",
+          "to": "2026-01-02"
+        },
+        "errors": []
+      },
+      {
+        "description": "reversed",
+        "data": {
+          "from": "2026-01-02",
+          "to": "2026-01-01"
+        },
+        "errors": [
+          {
+            "path": "/to",
+            "code": "x-ui-validate",
+            "params": {
+              "rule": "dateOrder"
+            }
+          }
+        ]
+      },
+      {
+        "description": "one missing: the rule passes",
+        "data": {
+          "from": "2026-01-02"
+        },
+        "errors": []
+      }
+    ]
+  },
+  {
+    "description": "rule with its own code and params (vnPhone: 10 digits starting 0)",
+    "schema": {
+      "type": "string",
+      "x-ui-validate": "vnPhone"
+    },
+    "tests": [
+      {
+        "description": "valid",
+        "data": "0912345678",
+        "errors": []
+      },
+      {
+        "description": "short",
+        "data": "09123",
+        "errors": [
+          {
+            "path": "",
+            "code": "phone",
+            "params": {
+              "rule": "vnPhone",
+              "digits": 10
+            }
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "description": "rules and keywords both report",
+    "schema": {
+      "type": "integer",
+      "minimum": 10,
+      "x-ui-validate": "even"
+    },
+    "tests": [
+      {
+        "description": "odd and small",
+        "data": 3,
+        "errors": [
+          {
+            "path": "",
+            "code": "minimum",
+            "params": {
+              "minimum": 10
+            }
+          },
+          {
+            "path": "",
+            "code": "x-ui-validate",
+            "params": {
+              "rule": "even"
+            }
+          }
+        ]
+      },
+      {
+        "description": "even and big",
+        "data": 12,
+        "errors": []
+      }
+    ]
+  }
+]

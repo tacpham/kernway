@@ -1304,6 +1304,9 @@ name = "kernway-validation"
 version = "0.1.0"
 dependencies = [
  "di-macro",
+ "regex",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

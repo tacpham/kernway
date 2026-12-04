@@ -47,6 +47,9 @@ extern crate self as kernway_validation;
 
 use std::fmt;
 
+#[cfg(feature = "ui-schema")]
+pub mod ui_schema;
+
 /// A validation type: checks its fields and returns every failure at once.
 pub trait Validate {
     /// Validate `self`; `Ok(())` if every constraint holds, else all the failures.

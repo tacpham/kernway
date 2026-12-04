@@ -1,0 +1,227 @@
+[
+  {
+    "description": "minLength",
+    "schema": {
+      "type": "string",
+      "minLength": 2
+    },
+    "tests": [
+      {
+        "description": "longer",
+        "data": "abc",
+        "errors": []
+      },
+      {
+        "description": "exact",
+        "data": "ab",
+        "errors": []
+      },
+      {
+        "description": "shorter",
+        "data": "a",
+        "errors": [
+          {
+            "path": "",
+            "code": "minLength",
+            "params": {
+              "minLength": 2
+            }
+          }
+        ]
+      },
+      {
+        "description": "empty",
+        "data": "",
+        "errors": [
+          {
+            "path": "",
+            "code": "minLength",
+            "params": {
+              "minLength": 2
+            }
+          }
+        ]
+      },
+      {
+        "description": "one emoji is one character",
+        "data": "😀",
+        "errors": [
+          {
+            "path": "",
+            "code": "minLength",
+            "params": {
+              "minLength": 2
+            }
+          }
+        ]
+      },
+      {
+        "description": "two emoji",
+        "data": "😀😀",
+        "errors": []
+      }
+    ]
+  },
+  {
+    "description": "maxLength",
+    "schema": {
+      "type": "string",
+      "maxLength": 3
+    },
+    "tests": [
+      {
+        "description": "shorter",
+        "data": "ab",
+        "errors": []
+      },
+      {
+        "description": "exact",
+        "data": "abc",
+        "errors": []
+      },
+      {
+        "description": "longer",
+        "data": "abcd",
+        "errors": [
+          {
+            "path": "",
+            "code": "maxLength",
+            "params": {
+              "maxLength": 3
+            }
+          }
+        ]
+      },
+      {
+        "description": "three emoji count as three",
+        "data": "😀😀😀",
+        "errors": []
+      },
+      {
+        "description": "accented letters count once each",
+        "data": "año",
+        "errors": []
+      },
+      {
+        "description": "four accented letters",
+        "data": "ñçåø",
+        "errors": [
+          {
+            "path": "",
+            "code": "maxLength",
+            "params": {
+              "maxLength": 3
+            }
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "description": "pattern",
+    "schema": {
+      "type": "string",
+      "pattern": "^[A-Z]{2}-\\d{3}$"
+    },
+    "tests": [
+      {
+        "description": "matches",
+        "data": "AB-123",
+        "errors": []
+      },
+      {
+        "description": "lower case",
+        "data": "ab-123",
+        "errors": [
+          {
+            "path": "",
+            "code": "pattern",
+            "params": {
+              "pattern": "^[A-Z]{2}-\\d{3}$"
+            }
+          }
+        ]
+      },
+      {
+        "description": "extra text",
+        "data": "AB-1234",
+        "errors": [
+          {
+            "path": "",
+            "code": "pattern",
+            "params": {
+              "pattern": "^[A-Z]{2}-\\d{3}$"
+            }
+          }
+        ]
+      },
+      {
+        "description": "empty",
+        "data": "",
+        "errors": [
+          {
+            "path": "",
+            "code": "pattern",
+            "params": {
+              "pattern": "^[A-Z]{2}-\\d{3}$"
+            }
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "description": "pattern is unanchored unless it says so",
+    "schema": {
+      "type": "string",
+      "pattern": "\\d"
+    },
+    "tests": [
+      {
+        "description": "a digit anywhere",
+        "data": "ab1c",
+        "errors": []
+      },
+      {
+        "description": "no digit",
+        "data": "abc",
+        "errors": [
+          {
+            "path": "",
+            "code": "pattern",
+            "params": {
+              "pattern": "\\d"
+            }
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "description": "pattern with Unicode letters",
+    "schema": {
+      "type": "string",
+      "pattern": "^\\p{L}+$"
+    },
+    "tests": [
+      {
+        "description": "word with non-ASCII letters",
+        "data": "Straße",
+        "errors": []
+      },
+      {
+        "description": "with a space",
+        "data": "Straße Nord",
+        "errors": [
+          {
+            "path": "",
+            "code": "pattern",
+            "params": {
+              "pattern": "^\\p{L}+$"
+            }
+          }
+        ]
+      }
+    ]
+  }
+]

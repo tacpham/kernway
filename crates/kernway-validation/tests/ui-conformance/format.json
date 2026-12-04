@@ -1,0 +1,495 @@
+[
+  {
+    "description": "format email",
+    "schema": {
+      "type": "string",
+      "format": "email"
+    },
+    "tests": [
+      {
+        "description": "'a@b.co' is valid",
+        "data": "a@b.co",
+        "errors": []
+      },
+      {
+        "description": "'first.last+tag@example.com' is valid",
+        "data": "first.last+tag@example.com",
+        "errors": []
+      },
+      {
+        "description": "'a@b' is not",
+        "data": "a@b",
+        "errors": [
+          {
+            "path": "",
+            "code": "format",
+            "params": {
+              "format": "email"
+            }
+          }
+        ]
+      },
+      {
+        "description": "'a b@c.com' is not",
+        "data": "a b@c.com",
+        "errors": [
+          {
+            "path": "",
+            "code": "format",
+            "params": {
+              "format": "email"
+            }
+          }
+        ]
+      },
+      {
+        "description": "'@b.com' is not",
+        "data": "@b.com",
+        "errors": [
+          {
+            "path": "",
+            "code": "format",
+            "params": {
+              "format": "email"
+            }
+          }
+        ]
+      },
+      {
+        "description": "'a@.' is not",
+        "data": "a@.",
+        "errors": [
+          {
+            "path": "",
+            "code": "format",
+            "params": {
+              "format": "email"
+            }
+          }
+        ]
+      },
+      {
+        "description": "'plain' is not",
+        "data": "plain",
+        "errors": [
+          {
+            "path": "",
+            "code": "format",
+            "params": {
+              "format": "email"
+            }
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "description": "format date",
+    "schema": {
+      "type": "string",
+      "format": "date"
+    },
+    "tests": [
+      {
+        "description": "'2026-12-02' is valid",
+        "data": "2026-12-02",
+        "errors": []
+      },
+      {
+        "description": "'2024-02-29' is valid",
+        "data": "2024-02-29",
+        "errors": []
+      },
+      {
+        "description": "'2000-01-01' is valid",
+        "data": "2000-01-01",
+        "errors": []
+      },
+      {
+        "description": "'2026-13-01' is not",
+        "data": "2026-13-01",
+        "errors": [
+          {
+            "path": "",
+            "code": "format",
+            "params": {
+              "format": "date"
+            }
+          }
+        ]
+      },
+      {
+        "description": "'2026-02-30' is not",
+        "data": "2026-02-30",
+        "errors": [
+          {
+            "path": "",
+            "code": "format",
+            "params": {
+              "format": "date"
+            }
+          }
+        ]
+      },
+      {
+        "description": "'2025-02-29' is not",
+        "data": "2025-02-29",
+        "errors": [
+          {
+            "path": "",
+            "code": "format",
+            "params": {
+              "format": "date"
+            }
+          }
+        ]
+      },
+      {
+        "description": "'02/12/2026' is not",
+        "data": "02/12/2026",
+        "errors": [
+          {
+            "path": "",
+            "code": "format",
+            "params": {
+              "format": "date"
+            }
+          }
+        ]
+      },
+      {
+        "description": "'2026-1-2' is not",
+        "data": "2026-1-2",
+        "errors": [
+          {
+            "path": "",
+            "code": "format",
+            "params": {
+              "format": "date"
+            }
+          }
+        ]
+      },
+      {
+        "description": "'2026-12-02T00:00:00Z' is not",
+        "data": "2026-12-02T00:00:00Z",
+        "errors": [
+          {
+            "path": "",
+            "code": "format",
+            "params": {
+              "format": "date"
+            }
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "description": "format time",
+    "schema": {
+      "type": "string",
+      "format": "time"
+    },
+    "tests": [
+      {
+        "description": "'14:30' is valid",
+        "data": "14:30",
+        "errors": []
+      },
+      {
+        "description": "'00:00' is valid",
+        "data": "00:00",
+        "errors": []
+      },
+      {
+        "description": "'23:59:59' is valid",
+        "data": "23:59:59",
+        "errors": []
+      },
+      {
+        "description": "'24:00' is not",
+        "data": "24:00",
+        "errors": [
+          {
+            "path": "",
+            "code": "format",
+            "params": {
+              "format": "time"
+            }
+          }
+        ]
+      },
+      {
+        "description": "'14:60' is not",
+        "data": "14:60",
+        "errors": [
+          {
+            "path": "",
+            "code": "format",
+            "params": {
+              "format": "time"
+            }
+          }
+        ]
+      },
+      {
+        "description": "'2:30' is not",
+        "data": "2:30",
+        "errors": [
+          {
+            "path": "",
+            "code": "format",
+            "params": {
+              "format": "time"
+            }
+          }
+        ]
+      },
+      {
+        "description": "'14:30:60' is not",
+        "data": "14:30:60",
+        "errors": [
+          {
+            "path": "",
+            "code": "format",
+            "params": {
+              "format": "time"
+            }
+          }
+        ]
+      },
+      {
+        "description": "'14:30Z' is not",
+        "data": "14:30Z",
+        "errors": [
+          {
+            "path": "",
+            "code": "format",
+            "params": {
+              "format": "time"
+            }
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "description": "format date-time",
+    "schema": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "tests": [
+      {
+        "description": "'2026-12-02T07:30:00Z' is valid",
+        "data": "2026-12-02T07:30:00Z",
+        "errors": []
+      },
+      {
+        "description": "'2026-12-02T07:30:00.123Z' is valid",
+        "data": "2026-12-02T07:30:00.123Z",
+        "errors": []
+      },
+      {
+        "description": "'2026-12-02T07:30:00' is not",
+        "data": "2026-12-02T07:30:00",
+        "errors": [
+          {
+            "path": "",
+            "code": "format",
+            "params": {
+              "format": "date-time"
+            }
+          }
+        ]
+      },
+      {
+        "description": "'2026-12-02T07:30:00+07:00' is not",
+        "data": "2026-12-02T07:30:00+07:00",
+        "errors": [
+          {
+            "path": "",
+            "code": "format",
+            "params": {
+              "format": "date-time"
+            }
+          }
+        ]
+      },
+      {
+        "description": "'2026-12-02 07:30:00Z' is not",
+        "data": "2026-12-02 07:30:00Z",
+        "errors": [
+          {
+            "path": "",
+            "code": "format",
+            "params": {
+              "format": "date-time"
+            }
+          }
+        ]
+      },
+      {
+        "description": "'2026-02-30T00:00:00Z' is not",
+        "data": "2026-02-30T00:00:00Z",
+        "errors": [
+          {
+            "path": "",
+            "code": "format",
+            "params": {
+              "format": "date-time"
+            }
+          }
+        ]
+      },
+      {
+        "description": "'2026-12-02T25:00:00Z' is not",
+        "data": "2026-12-02T25:00:00Z",
+        "errors": [
+          {
+            "path": "",
+            "code": "format",
+            "params": {
+              "format": "date-time"
+            }
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "description": "format uri",
+    "schema": {
+      "type": "string",
+      "format": "uri"
+    },
+    "tests": [
+      {
+        "description": "'https://example.com/a?b=1' is valid",
+        "data": "https://example.com/a?b=1",
+        "errors": []
+      },
+      {
+        "description": "'mailto:a@b.co' is valid",
+        "data": "mailto:a@b.co",
+        "errors": []
+      },
+      {
+        "description": "'urn:isbn:0451450523' is valid",
+        "data": "urn:isbn:0451450523",
+        "errors": []
+      },
+      {
+        "description": "'example.com' is not",
+        "data": "example.com",
+        "errors": [
+          {
+            "path": "",
+            "code": "format",
+            "params": {
+              "format": "uri"
+            }
+          }
+        ]
+      },
+      {
+        "description": "'/relative/path' is not",
+        "data": "/relative/path",
+        "errors": [
+          {
+            "path": "",
+            "code": "format",
+            "params": {
+              "format": "uri"
+            }
+          }
+        ]
+      },
+      {
+        "description": "'http://with space' is not",
+        "data": "http://with space",
+        "errors": [
+          {
+            "path": "",
+            "code": "format",
+            "params": {
+              "format": "uri"
+            }
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "description": "format uuid",
+    "schema": {
+      "type": "string",
+      "format": "uuid"
+    },
+    "tests": [
+      {
+        "description": "'123e4567-e89b-12d3-a456-426614174000' is valid",
+        "data": "123e4567-e89b-12d3-a456-426614174000",
+        "errors": []
+      },
+      {
+        "description": "'123E4567-E89B-12D3-A456-426614174000' is valid",
+        "data": "123E4567-E89B-12D3-A456-426614174000",
+        "errors": []
+      },
+      {
+        "description": "'123e4567e89b12d3a456426614174000' is not",
+        "data": "123e4567e89b12d3a456426614174000",
+        "errors": [
+          {
+            "path": "",
+            "code": "format",
+            "params": {
+              "format": "uuid"
+            }
+          }
+        ]
+      },
+      {
+        "description": "'123e4567-e89b-12d3-a456-42661417400' is not",
+        "data": "123e4567-e89b-12d3-a456-42661417400",
+        "errors": [
+          {
+            "path": "",
+            "code": "format",
+            "params": {
+              "format": "uuid"
+            }
+          }
+        ]
+      },
+      {
+        "description": "'zzze4567-e89b-12d3-a456-426614174000' is not",
+        "data": "zzze4567-e89b-12d3-a456-426614174000",
+        "errors": [
+          {
+            "path": "",
+            "code": "format",
+            "params": {
+              "format": "uuid"
+            }
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "description": "format applies to strings only",
+    "schema": {
+      "format": "email"
+    },
+    "tests": [
+      {
+        "description": "a number is not checked",
+        "data": 12,
+        "errors": []
+      }
+    ]
+  }
+]

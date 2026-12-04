@@ -1,0 +1,24 @@
+[
+  {
+    "description": "x-ui-disabledDates on a date",
+    "schema": { "type": "string", "format": "date", "x-ui-disabledDates": "closedDays" },
+    "tests": [
+      { "description": "a Thursday", "data": "2026-12-03", "errors": [] },
+      { "description": "a Saturday", "data": "2026-12-05", "errors": [{ "path": "", "code": "x-ui-disabledDates", "params": { "date": "2026-12-05" } }] },
+      { "description": "a listed day", "data": "2026-12-25", "errors": [{ "path": "", "code": "x-ui-disabledDates", "params": { "date": "2026-12-25" } }] },
+      { "description": "not a date: only format fails", "data": "soon", "errors": [{ "path": "", "code": "format", "params": { "format": "date" } }] },
+      { "description": "not a string", "data": 5, "errors": [{ "path": "", "code": "type", "params": { "type": "string" } }] }
+    ]
+  },
+  {
+    "description": "x-ui-disabledDates on a date range: its first and last day",
+    "schema": { "type": "object", "x-ui-range": {}, "x-ui-disabledDates": "closedDays" },
+    "tests": [
+      { "description": "Monday to Friday (to is the next Saturday, the day after)", "data": { "from": "2026-11-30", "to": "2026-12-05" }, "errors": [] },
+      { "description": "weekend days inside are fine", "data": { "from": "2026-12-03", "to": "2026-12-09" }, "errors": [] },
+      { "description": "starts on a Sunday", "data": { "from": "2026-12-06", "to": "2026-12-09" }, "errors": [{ "path": "/from", "code": "x-ui-disabledDates", "params": { "date": "2026-12-06" } }] },
+      { "description": "ends on a Saturday", "data": { "from": "2026-12-03", "to": "2026-12-06" }, "errors": [{ "path": "/to", "code": "x-ui-disabledDates", "params": { "date": "2026-12-05" } }] },
+      { "description": "ends on the listed day", "data": { "from": "2026-12-21", "to": "2026-12-26" }, "errors": [{ "path": "/to", "code": "x-ui-disabledDates", "params": { "date": "2026-12-25" } }] }
+    ]
+  }
+]
