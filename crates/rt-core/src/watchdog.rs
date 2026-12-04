@@ -19,7 +19,10 @@
 //!  watchdog:  ·     ·    · (r3) · (r3) · (r3) · (r3) ·  (r4) → report
 //! ```
 //!
-//! The reported duration is a lower bound, accurate to one sampling interval.
+//! The reported duration is accurate to within its `resolution`: the time
+//! between the samples on either side of the poll's start and end. That is
+//! about one sampling interval, unless the watchdog thread itself was held
+//! off the CPU (a loaded machine), and then the report says so.
 //! A poll that never returns (a hung shard) is reported once it passes
 //! [`HANG_REPORT_AFTER`], while it is still stuck, then again when (if) it ends.
 //!
@@ -39,8 +42,12 @@ pub const HANG_REPORT_AFTER: Duration = Duration::from_secs(1);
 pub struct SlowPoll {
     /// Name of the thread (shard) it ran on, or `"unnamed"`.
     pub thread: String,
-    /// How long it ran (a lower bound, to within one sampling interval).
+    /// How long it ran, as sampled.
     pub duration: Duration,
+    /// How far `duration` may be from the truth, either way: the sampling
+    /// gaps around the poll's start and end. About one sampling interval
+    /// normally; more when the watchdog thread was held off the CPU.
+    pub resolution: Duration,
     /// `false` when the poll is still running: it passed
     /// [`HANG_REPORT_AFTER`] and has not returned yet.
     pub finished: bool,
@@ -121,6 +128,8 @@ struct Seen {
     epoch: u64,
     /// When `epoch` was first seen.
     since: Instant,
+    /// The sample before `since`: `epoch` began somewhere in between.
+    before: Instant,
     /// The last sample that still found `epoch`.
     last: Instant,
     reported_hang: bool,
@@ -130,6 +139,7 @@ struct Seen {
 
 fn watch(threshold: Duration, interval: Duration, report: fn(&SlowPoll)) {
     let mut seen: Vec<Seen> = Vec::new();
+    let mut prev = Instant::now();
     loop {
         std::thread::sleep(interval);
         let now = Instant::now();
@@ -143,6 +153,7 @@ fn watch(threshold: Duration, interval: Duration, report: fn(&SlowPoll)) {
                             beat: beat.clone(),
                             epoch: b.epoch.load(Ordering::Relaxed),
                             since: now,
+                            before: prev,
                             last: now,
                             reported_hang: false,
                             thread: b.thread.clone(),
@@ -152,6 +163,7 @@ fn watch(threshold: Duration, interval: Duration, report: fn(&SlowPoll)) {
             }
         }
         check(&mut seen, now, threshold, report);
+        prev = now;
     }
 }
 
@@ -165,7 +177,10 @@ fn check(seen: &mut Vec<Seen>, now: Instant, threshold: Duration, report: fn(&Sl
             // it now rather than lose it: it ran at least `last - since`.
             let ran = s.last.duration_since(s.since);
             if s.epoch % 2 == 0 && ran >= threshold {
-                report(&SlowPoll { thread: std::mem::take(&mut s.thread), duration: ran, finished: true });
+                // It ended somewhere between `last` and its executor's drop,
+                // which this sample at `now` follows.
+                let resolution = s.since.duration_since(s.before) + now.duration_since(s.last);
+                report(&SlowPoll { thread: std::mem::take(&mut s.thread), duration: ran, resolution, finished: true });
             }
             return false;
         };
@@ -178,6 +193,7 @@ fn check(seen: &mut Vec<Seen>, now: Instant, threshold: Duration, report: fn(&Sl
                 report(&SlowPoll {
                     thread: beat.thread.clone(),
                     duration: running,
+                    resolution: s.since.duration_since(s.before),
                     finished: false,
                 });
             }
@@ -189,10 +205,12 @@ fn check(seen: &mut Vec<Seen>, now: Instant, threshold: Duration, report: fn(&Sl
             report(&SlowPoll {
                 thread: beat.thread.clone(),
                 duration: running,
+                resolution: s.since.duration_since(s.before) + now.duration_since(s.last),
                 finished: true,
             });
         }
         s.epoch = epoch;
+        s.before = s.last;
         s.since = now;
         s.last = now;
         s.reported_hang = false;
@@ -215,7 +233,7 @@ mod tests {
         let t0 = Instant::now();
         let ms = Duration::from_millis;
         let beat = Arc::new(Beat { epoch: AtomicU64::new(2), thread: "gone-shard".into() });
-        let mut seen = vec![Seen { beat: Arc::downgrade(&beat), epoch: 2, since: t0, last: t0, reported_hang: false, thread: "gone-shard".into() }];
+        let mut seen = vec![Seen { beat: Arc::downgrade(&beat), epoch: 2, since: t0, before: t0, last: t0, reported_hang: false, thread: "gone-shard".into() }];
         // Samples while the poll runs (the counter does not move)…
         check(&mut seen, t0 + ms(25), ms(50), record);
         check(&mut seen, t0 + ms(180), ms(50), record);
@@ -227,6 +245,7 @@ mod tests {
         let reports = REPORTS.lock().unwrap().clone();
         assert_eq!(reports.len(), 1, "{reports:?}");
         assert!(reports[0].finished && reports[0].thread == "gone-shard");
-        assert_eq!(reports[0].duration, ms(180), "a lower bound: the last sample that saw it running");
+        assert_eq!(reports[0].duration, ms(180), "the last sample that saw it running");
+        assert_eq!(reports[0].resolution, ms(720), "it may have run until the sample that found it gone");
     }
 }

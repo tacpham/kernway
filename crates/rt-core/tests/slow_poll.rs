@@ -62,10 +62,13 @@ fn a_blocking_task_is_reported_and_an_idle_or_yielding_one_is_not() {
     let blocking = reports_from("blocking-shard");
     assert_eq!(blocking.len(), 1, "one slow poll, reported once: {blocking:?}");
     assert!(blocking[0].finished);
-    assert!(
-        blocking[0].duration >= Duration::from_millis(150),
-        "a lower bound near 200ms, to within a sampling interval: {:?}",
-        blocking[0].duration
-    );
+    // 200ms, to within the report's own resolution: one sampling interval
+    // normally, more when a loaded runner held the watchdog off the CPU (the
+    // macOS runners did: 148ms sampled, with a gap of tens of ms on each side).
+    let (d, res) = (blocking[0].duration, blocking[0].resolution);
+    assert!(d >= Duration::from_millis(50), "reported only past the threshold: {d:?}");
+    assert!(d + res >= Duration::from_millis(200), "too short: {d:?} ± {res:?}");
+    // `thread::sleep` may oversleep, so the upper side gets a margin as well.
+    assert!(d.saturating_sub(res) <= Duration::from_millis(400), "too long: {d:?} ± {res:?}");
     assert!(reports_from("yielding-shard").is_empty(), "{:?}", reports_from("yielding-shard"));
 }

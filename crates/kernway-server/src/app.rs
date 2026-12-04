@@ -729,9 +729,10 @@ fn report_slow_poll(poll: &rt_core::SlowPoll) {
     if poll.finished {
         kernway_log::warn!(
             target: "kernway_server",
-            "a task held shard {} for {:?} without yielding{also}; blocking work (file I/O, CPU-heavy loops, a nested block_on) belongs in rt_core::spawn_blocking",
+            "a task held shard {} for {:?} (± {:?}) without yielding{also}; blocking work (file I/O, CPU-heavy loops, a nested block_on) belongs in rt_core::spawn_blocking",
             poll.thread,
-            poll.duration
+            poll.duration,
+            poll.resolution
         );
     } else {
         kernway_log::warn!(
