@@ -1,26 +1,41 @@
 //! `deploy.properties`: what to build and where it goes.
 //!
+//! Comments go on their own line: a `#` after a value is part of the value.
+//!
 //! ```properties
-//! app.name    = joypos                 # release and service name
-//! app.binary  = joypos                 # the cargo bin target
-//! app.dir     = .                      # the project, relative to this file
-//! app.include = static, db, crates/web/assets:static  # `from:to` renames in the release
-//! app.port    = 8080                   # where the app listens on each host
-//! app.check   = --check                # preflight arguments; empty: none
-//! app.ready-path = /ready              # polled for `X-Release: <new id>`
-//! app.keep    = 5                      # releases kept on each host
-//! app.ready-timeout = 120              # seconds the new release has to answer
+//! # release and service name
+//! app.name = joypos
+//! # the cargo bin target
+//! app.binary = joypos
+//! # the project, relative to this file
+//! app.dir = .
+//! # copied into the release; `from:to` renames
+//! app.include = static, db, crates/web/assets:static
+//! # where the app listens on each host
+//! app.port = 8080
+//! # preflight arguments; empty: none
+//! app.check = --check
+//! # polled for `X-Release: <new id>`
+//! app.ready-path = /ready
+//! # releases kept on each host
+//! app.keep = 5
+//! # seconds the new release has to answer
+//! app.ready-timeout = 120
 //!
 //! # Build inside a container, for a Linux host from any machine:
 //! build.docker-image = rust:1-bookworm
-//! build.root = ..                      # mounted: must hold every path dependency
-//! build.cache-volume    = kernway-build-joypos   # docker volume for target/
-//! build.registry-volume = kernway-cargo-registry # docker volume for downloaded crates
+//! # mounted: must hold every path dependency
+//! build.root = ..
+//! # docker volume for target/
+//! build.cache-volume = kernway-build-joypos
+//! # docker volume for downloaded crates
+//! build.registry-volume = kernway-cargo-registry
 //!
-//! group.cloud.hosts    = deploy@localhost:2222
+//! group.cloud.hosts = deploy@localhost:2222
 //! group.cloud.identity = ../kernway/tools/cloud-sim/.ssh/id_ed25519
-//! group.cloud.dir      = /opt/joypos
-//! group.cloud.known-hosts = .ssh/known_hosts    # optional: not ~/.ssh/known_hosts
+//! group.cloud.dir = /opt/joypos
+//! # optional; default ~/.ssh/known_hosts
+//! group.cloud.known-hosts = .ssh/known_hosts
 //! ```
 
 use std::path::PathBuf;

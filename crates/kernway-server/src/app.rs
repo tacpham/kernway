@@ -652,6 +652,7 @@ impl AppBuilder {
             .unwrap_or_else(|| ServerLimits::from_config(&config));
         let pin_shards = self
             .pin_shards
+            // Pin each shard's thread to one CPU core (`true` / `false`, default false).
             .or_else(|| config.get_str("server.pin_shards").map(|v| v.trim() == "true"))
             .unwrap_or(false);
         // A value that names no driver is kept as an error and refused when the
@@ -659,6 +660,8 @@ impl AppBuilder {
         // `auto`.
         let io_backend = match self.io_backend {
             Some(b) => Ok(Some(b)),
+            // The I/O driver every shard runs: `auto` (default), `epoll`, `kqueue`,
+            // `io_uring`, `iocp`; a value naming no driver is refused at start.
             None => config
                 .get_str("server.io_backend")
                 .map(|v| v.parse::<rt_core::IoBackend>())
@@ -671,10 +674,14 @@ impl AppBuilder {
         let access_log = self.access_log.take().or_else(|| access_log_from_config(&config));
         let drain = self
             .drain
+            // How long a stopping server waits for in-flight requests and background
+            // work before it exits (`30s`, `500ms`, `2m`; default 15s).
             .or_else(|| duration_from_config(&config, "server.drain_timeout"))
             .unwrap_or(rt_net::DEFAULT_DRAIN_TIMEOUT);
         let upgrade_ready = self
             .upgrade_ready
+            // How long a new release has to report ready during a zero-downtime
+            // handover (`90s`; default 60s).
             .or_else(|| duration_from_config(&config, "server.upgrade.ready_timeout"))
             .unwrap_or(rt_net::DEFAULT_READY_TIMEOUT);
         #[cfg(feature = "tls")]
