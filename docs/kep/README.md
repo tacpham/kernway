@@ -82,12 +82,14 @@ to keep.
 | [0006](0006-async-handlers.md) | Async handlers — a handler that can await | Accepted |
 | [0007](0007-configuration.md) | Configuration — layered properties, profiles, and typed access | Accepted |
 | [0008](0008-request-body.md) | A request body that can be buffered, spooled to disk, or multipart | Draft |
+| [0009](0009-declarative-schema.md) | Declarative schema — one desired-state file, diffed and applied at startup | Draft |
 | [0010](0010-shard-local-state.md) | Shard-local state — no contended shared state on the request path | Draft |
 | [0011](0011-request-deadlines.md) | Request deadlines — cancel by drop, an explicit Deadline in the request scope | Draft |
 | [0012](0012-scheduled-jobs.md) | Scheduled jobs — one shard runs them, cron in a real time zone, a lease across instances | Draft |
 | [0013](0013-application-events.md) | Application events — typed listeners on the publisher's shard; after-commit is after the await | Draft |
 | [0014](0014-io-backends.md) | I/O backends per platform — io_uring and native IOCP behind the same stream API, epoll/kqueue always there | Accepted |
 | [0015](0015-zero-downtime-upgrade.md) | Zero-downtime upgrade — hand the listening sockets to the next build on `SIGUSR2` | Accepted |
+| [0016](0016-release-deploy-dev-reload.md) | Releases — package, deploy, roll back, and reload in development | Draft |
 
 ## The first two are different from the rest
 
