@@ -61,7 +61,7 @@ jobs:
       - name: Runtime, shared SQL layer, MySQL driver — all tests, live
         shell: bash
         run: >
-          cargo test -p rt-core -p rt-net -p kernway-wire -p kernway-orm-sql -p kernway-orm-mysql
+          cargo test -p rt-core -p rt-net -p kernway-wire -p kernway-orm-sql -p kernway-orm-mysql -p kernway-sync
           --features kernway-orm-mysql/mysql -- --test-threads=1 --skip mariadb_
 
       - name: The local-channel tests ran (not skipped)
@@ -207,6 +207,10 @@ jobs:
       - name: PostgreSQL driver — all tests, live
         shell: bash
         run: cargo test -p kernway-orm-postgres --features postgres -- --test-threads=1 --nocapture 2>&1 | tee pg.log; test "${PIPESTATUS[0]}" = 0
+
+      - name: Edge sync, hub on PostgreSQL
+        shell: bash
+        run: cargo test -p kernway-sync --test hub_on_server_db hub_on_postgres -- --nocapture
 
       - name: Nothing was skipped
         shell: bash

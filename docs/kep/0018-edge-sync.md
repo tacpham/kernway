@@ -158,5 +158,6 @@ outside the database belong in a job (KEP-0017) enqueued in that same `tx`.
 
 1. `SyncLog` (record, ingest, take over/assign, late policy, auth), the
    push/pull handlers and `Peer`. SQLite tests over real HTTP. **Done.**
-2. PostgreSQL and MySQL tests. Pruning `_ops` once every peer has acked.
+2. A hub on PostgreSQL and MySQL (edge on SQLite), in the drivers CI. **Done.**
+   Pruning `_ops` once every peer has acked.
 3. Metrics: lag per origin and ops pending per peer; shown on the dev dashboard.

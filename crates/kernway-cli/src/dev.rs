@@ -29,6 +29,7 @@ use crate::config::Project;
 /// How often the sources are scanned.
 const SCAN_EVERY: Duration = Duration::from_millis(300);
 /// How long a new build has to say it is ready.
+#[cfg(unix)]
 const READY_WITHIN: Duration = Duration::from_secs(120);
 /// Changed files of these kinds restart the app even when the binary is the
 /// same: it reads them at start.

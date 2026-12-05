@@ -1331,6 +1331,8 @@ dependencies = [
  "kernway-http-client",
  "kernway-log",
  "kernway-orm-core",
+ "kernway-orm-mysql",
+ "kernway-orm-postgres",
  "kernway-orm-sql",
  "kernway-orm-sqlite",
  "kernway-server",

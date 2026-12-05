@@ -23,6 +23,8 @@ serde_json          = { workspace = true }
 [dev-dependencies]
 kernway-orm-sqlite  = { workspace = true }
 kernway-server      = { workspace = true }
+kernway-orm-postgres = { workspace = true, features = ["postgres"] }
+kernway-orm-mysql   = { workspace = true, features = ["mysql"] }
 
 [lints]
 workspace = true
