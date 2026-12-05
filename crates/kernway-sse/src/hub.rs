@@ -27,9 +27,17 @@
 //!   balancers do not cut an idle stream.
 //! - **Resume** — every event gets an `id`; a reconnecting browser sends
 //!   `Last-Event-ID` and receives what it missed, from a per-core buffer of the
-//!   last [`replay`](SseHub::replay) events (default 256). An id no longer in
-//!   the buffer replays nothing — the client should reload its data, which it
-//!   must be able to do anyway.
+//!   last [`replay`](SseHub::replay) events (default 256).
+//! - **Gaps are said, not hidden** — when the core cannot show it has every
+//!   event after the client's id (too old, or a new process after a deploy,
+//!   whose buffer starts empty), the stream opens with a `resync` event
+//!   ([`resync_event`](SseHub::resync_event)): the client reloads what it
+//!   shows. An app with a durable log replays from it instead
+//!   ([`HubStream::replay`]), and nothing is missed.
+//! - **Deploys hand clients over** — when the server starts to drain (a new
+//!   build took over, KEP-0015), each stream ends cleanly with a short,
+//!   jittered `retry:`, so browsers reconnect to the new build at once and
+//!   resume, instead of waiting for the drain timeout to cut them.
 //! - **Slow clients are cut, not buffered without bound** — a client more than
 //!   [`client_queue`](SseHub::client_queue) events behind (default 1024) has its
 //!   stream ended; the browser reconnects and resumes from its last id.
@@ -68,6 +76,7 @@ struct Config {
     heartbeat: Duration,
     replay: usize,
     client_queue: usize,
+    resync: String,
     /// Distinguishes this process's ids from other instances'.
     origin: String,
     seq: AtomicU64,
@@ -93,6 +102,7 @@ impl SseHub {
                 heartbeat: Duration::from_secs(15),
                 replay: 256,
                 client_queue: 1024,
+                resync: "resync".to_string(),
                 origin: format!("{:x}{:x}", std::process::id(), nanos),
                 seq: AtomicU64::new(0),
             }),
@@ -131,8 +141,19 @@ impl SseHub {
         self.configure(|c| c.client_queue = events.max(1))
     }
 
+    /// Name of the event a stream opens with when the client's
+    /// `Last-Event-ID` cannot be resumed from (default `resync`; its data is
+    /// that id). The client reloads the state it shows.
+    #[must_use]
+    pub fn resync_event(self, name: &str) -> Self {
+        let name = name.to_string();
+        self.configure(|c| c.resync = name)
+    }
+
     /// Send `event` to every client listening on `topic`, on every instance. An
-    /// event without an `id` is given one (resume needs it).
+    /// event without an `id` is given one (resume needs it). An app replaying
+    /// from its own log ([`HubStream::replay`]) publishes with that log's ids
+    /// (a sequence number), so a browser's `Last-Event-ID` points into it.
     pub async fn publish(&self, topic: &str, mut event: SseEvent) -> Result<(), CacheError> {
         if event.id.is_none() {
             let seq = self.config.seq.fetch_add(1, Ordering::Relaxed);
@@ -144,7 +165,9 @@ impl SseHub {
 
     /// A live SSE stream of the events published on any of `topics`, from now on —
     /// after replaying what followed `last_event_id` (the browser's
-    /// `Last-Event-ID` header) if this core still has it.
+    /// `Last-Event-ID` header) if this core still has it. If it does not, the
+    /// stream opens with the [`resync_event`](Self::resync_event) — or with
+    /// what the app passes to [`HubStream::replay`].
     #[must_use]
     pub fn subscribe<S: AsRef<str>>(&self, topics: &[S], last_event_id: Option<&str>) -> HubStream {
         let shard = self.shard();
@@ -155,18 +178,26 @@ impl SseHub {
             closed: Cell::new(false),
             limit: self.config.client_queue,
         });
+        let mut gap = None;
         if let Some(last) = last_event_id {
             let ring = shard.ring.borrow();
-            if let Some(at) = ring.iter().position(|(_, e)| e.id.as_deref() == Some(last)) {
-                for (topic, event) in ring.iter().skip(at + 1) {
-                    if client.wants(topic) {
-                        client.push(event.to_wire());
+            match ring.iter().position(|(_, w)| w.id.as_deref() == Some(last)) {
+                Some(at) => {
+                    for (topic, wire) in ring.iter().skip(at + 1) {
+                        if client.wants(topic) {
+                            client.push(Rc::clone(wire));
+                        }
                     }
+                }
+                None => {
+                    let resync = SseEvent::named(&self.config.resync, last);
+                    client.push(Rc::new(Wire { id: None, text: resync.to_wire() }));
+                    gap = Some(last.to_string());
                 }
             }
         }
         shard.clients.borrow_mut().push(Rc::downgrade(&client));
-        HubStream { client, heartbeat: self.config.heartbeat, ended: false }
+        HubStream { client, heartbeat: self.config.heartbeat, ended: false, gap }
     }
 
     /// How many clients this core is streaming to.
@@ -193,17 +224,18 @@ impl SseHub {
 /// One core's clients and recent events.
 struct ShardHub {
     clients: RefCell<Vec<Weak<Client>>>,
-    ring: RefCell<VecDeque<(String, SseEvent)>>,
+    ring: RefCell<VecDeque<(String, Rc<Wire>)>>,
     replay: usize,
 }
 
 impl ShardHub {
     fn deliver(&self, topic: &str, event: SseEvent) {
-        let wire = event.to_wire();
+        // Serialized once, shared by every client's queue and the ring.
+        let wire = Rc::new(Wire { text: event.to_wire(), id: event.id });
         self.clients.borrow_mut().retain(|c| match c.upgrade() {
             Some(c) if !c.closed.get() => {
                 if c.wants(topic) {
-                    c.push(wire.clone());
+                    c.push(Rc::clone(&wire));
                 }
                 true
             }
@@ -214,7 +246,7 @@ impl ShardHub {
             if ring.len() == self.replay {
                 ring.pop_front();
             }
-            ring.push_back((topic.to_string(), event));
+            ring.push_back((topic.to_string(), wire));
         }
     }
 }
@@ -238,10 +270,16 @@ async fn pump(config: Arc<Config>, hub: Weak<ShardHub>) {
     }
 }
 
+/// One event as sent: its id (for resume and replay) and its wire text.
+struct Wire {
+    id: Option<String>,
+    text: String,
+}
+
 /// One browser's queue.
 struct Client {
     topics: Vec<String>,
-    queue: RefCell<VecDeque<String>>,
+    queue: RefCell<VecDeque<Rc<Wire>>>,
     waker: RefCell<Option<Waker>>,
     closed: Cell<bool>,
     limit: usize,
@@ -252,7 +290,7 @@ impl Client {
         self.topics.iter().any(|t| t == topic)
     }
 
-    fn push(&self, wire: String) {
+    fn push(&self, wire: Rc<Wire>) {
         let mut queue = self.queue.borrow_mut();
         if queue.len() >= self.limit {
             // Too far behind: end the stream; the browser resumes from its last id.
@@ -274,9 +312,49 @@ pub struct HubStream {
     client: Rc<Client>,
     heartbeat: Duration,
     ended: bool,
+    /// The client's `Last-Event-ID`, when this core could not resume from it.
+    gap: Option<String>,
 }
 
 impl HubStream {
+    /// The client's `Last-Event-ID` when this core could not replay what
+    /// followed it (the id is older than its buffer, or this process started
+    /// after the client's last event — a deploy). `None`: nothing was missed,
+    /// or the client is new.
+    #[must_use]
+    pub fn missed_after(&self) -> Option<&str> {
+        self.gap.as_deref()
+    }
+
+    /// Fill a [gap](Self::missed_after) from the app's durable log: `events`
+    /// (what came after the client's id, oldest first) are sent before
+    /// anything live, in place of the `resync` event, so the client misses
+    /// nothing across a deploy. A live event that is also in `events` (it was
+    /// published while the app read its log) is sent once. Call it before the
+    /// stream is returned.
+    ///
+    /// ```rust,ignore
+    /// let mut stream = hub.subscribe(&topics, last.as_deref());
+    /// if let Some(after) = stream.missed_after() {
+    ///     let seq: u64 = after.parse().unwrap_or(0);
+    ///     stream.replay(op_log.since(seq).await?.into_iter().map(|op| op.into_event()));
+    /// }
+    /// stream.into_response()
+    /// ```
+    pub fn replay(&mut self, events: impl IntoIterator<Item = SseEvent>) {
+        if self.gap.take().is_none() {
+            return;
+        }
+        let mut queue = self.client.queue.borrow_mut();
+        // The resync event subscribe queued first.
+        queue.pop_front();
+        let replayed: Vec<Rc<Wire>> = events.into_iter().map(|e| Rc::new(Wire { text: e.to_wire(), id: e.id })).collect();
+        queue.retain(|live| live.id.is_none() || !replayed.iter().any(|r| r.id == live.id));
+        for wire in replayed.into_iter().rev() {
+            queue.push_front(wire);
+        }
+    }
+
     /// The next chunk to send: queued events, a heartbeat, or `None` to end.
     async fn next_chunk(&mut self) -> Option<Vec<u8>> {
         if self.ended {
@@ -298,7 +376,7 @@ impl HubStream {
                 // Everything queued goes out as one chunk.
                 let mut out = String::new();
                 for wire in self.client.queue.borrow_mut().drain(..) {
-                    out.push_str(&wire);
+                    out.push_str(&wire.text);
                 }
                 Some(out.into_bytes())
             }
@@ -320,6 +398,18 @@ impl Drop for HubStream {
 impl BodyStream for HubStream {
     fn next(&mut self) -> BoxFuture<'_, std::io::Result<Option<Vec<u8>>>> {
         Box::pin(async move { Ok(self.next_chunk().await) })
+    }
+
+    /// Draining (a deploy): send what is queued and a jittered `retry:`, and
+    /// end — the browser reconnects to the new build and resumes.
+    fn on_shutdown(&mut self) -> Option<Vec<u8>> {
+        self.ended = true;
+        let mut out = String::new();
+        for wire in self.client.queue.borrow_mut().drain(..) {
+            out.push_str(&wire.text);
+        }
+        out.push_str(&crate::reconnect_soon());
+        Some(out.into_bytes())
     }
 }
 

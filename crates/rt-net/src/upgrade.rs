@@ -398,6 +398,11 @@ impl Upgrader {
             let _ = child.wait();
         }
         kernway_log::warn!(target: "rt_net", "upgrade abandoned, still serving: {why}");
+        // Under systemd, `systemctl status` shows why; `kernway dev` stops
+        // waiting for a successor that is not coming.
+        if let Some(socket) = std::env::var_os("NOTIFY_SOCKET") {
+            let _ = sys::sd_notify(&socket, &format!("STATUS=upgrade abandoned, still serving: {why}\n"));
+        }
         Err(io::Error::other(why))
     }
 

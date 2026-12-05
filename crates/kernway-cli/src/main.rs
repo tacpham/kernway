@@ -5,6 +5,7 @@
 //! kernway deploy <group> [tarball]   put it on every host of <group>, hand over (KEP-0015)
 //! kernway rollback <group>           the previous release, same handover
 //! kernway releases <group>           what each host holds, and which is current
+//! kernway dev [--bin <name>] [-- args]  run it here; rebuild and hand over on change
 //! ```
 //!
 //! Everything is read from `deploy.properties` in the current directory
@@ -13,6 +14,7 @@
 mod build;
 mod config;
 mod deploy;
+mod dev;
 mod remote;
 
 use std::process::ExitCode;
@@ -22,6 +24,7 @@ const USAGE: &str = "usage: kernway [-f deploy.properties] <command>
   kernway deploy <group> [path/to/release.tar.gz]
   kernway rollback <group>
   kernway releases <group>
+  kernway dev [--bin <name>] [-- <app args>]
 
 Reads deploy.properties in the current directory, or the file -f names (KEP-0016).";
 
@@ -36,6 +39,20 @@ fn main() -> ExitCode {
         _ => None,
     };
     let load = || config::Project::load(file.as_deref());
+    // `dev` runs with or without a deploy.properties.
+    if args.first().map(String::as_str) == Some("dev") {
+        let app_args = args.iter().position(|a| a == "--").map(|i| args.split_off(i).split_off(1)).unwrap_or_default();
+        let bin = match args.get(1..).unwrap_or_default() {
+            [] => None,
+            [flag, name] if flag == "--bin" => Some(name.clone()),
+            _ => return fail(USAGE),
+        };
+        let project = if file.is_some() || std::path::Path::new(config::FILE).exists() { load().map(Some) } else { Ok(None) };
+        return match project.and_then(|p| dev::run(p, dev::Options { bin, args: app_args })) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => fail(&e),
+        };
+    }
     let result = match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
         ["build"] => load().and_then(|p| build::run(&p).map(|_| ())),
         ["deploy", group] => load().and_then(|p| deploy::deploy(&p, group, None)),
@@ -50,9 +67,11 @@ fn main() -> ExitCode {
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
-        Err(e) => {
-            eprintln!("kernway: {e}");
-            ExitCode::FAILURE
-        }
+        Err(e) => fail(&e),
     }
+}
+
+fn fail(message: &str) -> ExitCode {
+    eprintln!("kernway: {message}");
+    ExitCode::FAILURE
 }

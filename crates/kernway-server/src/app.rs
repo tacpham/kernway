@@ -114,7 +114,10 @@ pub struct AppBuilder {
     #[cfg(feature = "tls")]
     tls: Option<crate::tls::TlsSource>,
     keep_alive: KeepAliveConfig,
-    drain: Duration,
+    /// Set with `drain_timeout`; otherwise `server.drain_timeout`, else the default.
+    drain: Option<Duration>,
+    /// Set with `upgrade_ready_timeout`; otherwise `server.upgrade.ready_timeout`.
+    upgrade_ready: Option<Duration>,
     /// Readiness checks, their timeout, and where liveness/readiness are served.
     readiness: Vec<crate::health::Check>,
     readiness_timeout: Duration,
@@ -170,7 +173,8 @@ impl AppBuilder {
             #[cfg(feature = "tls")]
             tls: None,
             keep_alive: KeepAliveConfig::default(),
-            drain: rt_net::DEFAULT_DRAIN_TIMEOUT,
+            drain: None,
+            upgrade_ready: None,
             readiness: Vec::new(),
             readiness_timeout: crate::health::DEFAULT_CHECK_TIMEOUT,
             health_paths: None,
@@ -374,8 +378,23 @@ impl AppBuilder {
     ///
     /// Keep it below the grace period your orchestrator allows (Kubernetes
     /// gives 30s before `SIGKILL`), or the drain is cut off by a kill anyway.
+    ///
+    /// Without this call `server.drain_timeout` applies (`30s`, `500ms`, `2m`),
+    /// else [`rt_net::DEFAULT_DRAIN_TIMEOUT`].
     pub fn drain_timeout(mut self, timeout: Duration) -> Self {
-        self.drain = timeout;
+        self.drain = Some(timeout);
+        self
+    }
+
+    /// How long a new build started by an upgrade (KEP-0015: `SIGUSR2`,
+    /// `systemctl reload`) has to report ready before it is stopped and this
+    /// process carries on serving. An app that migrates a schema or warms
+    /// caches at startup needs more than the default.
+    ///
+    /// Without this call `server.upgrade.ready_timeout` applies, else
+    /// [`rt_net::DEFAULT_READY_TIMEOUT`].
+    pub fn upgrade_ready_timeout(mut self, timeout: Duration) -> Self {
+        self.upgrade_ready = Some(timeout);
         self
     }
 
@@ -626,6 +645,14 @@ impl AppBuilder {
             None => uring_from_config(&config),
         };
         let access_log = self.access_log.take().or_else(|| access_log_from_config(&config));
+        let drain = self
+            .drain
+            .or_else(|| duration_from_config(&config, "server.drain_timeout"))
+            .unwrap_or(rt_net::DEFAULT_DRAIN_TIMEOUT);
+        let upgrade_ready = self
+            .upgrade_ready
+            .or_else(|| duration_from_config(&config, "server.upgrade.ready_timeout"))
+            .unwrap_or(rt_net::DEFAULT_READY_TIMEOUT);
         #[cfg(feature = "tls")]
         let tls = self.tls.take().or_else(|| crate::tls::TlsSource::from_config(&config));
         if !self.addr_explicit {
@@ -660,6 +687,22 @@ impl AppBuilder {
             (Some(sf), true) => Some(Arc::new((*sf).clone().precompressed())),
             (other, _) => other,
         };
+        if crate::dev::enabled() {
+            self.router.add(
+                "GET",
+                crate::dev::RELOAD_PATH,
+                crate::router::IntoHandler::<()>::into_handler(|_req: kernway_core::request::Request, _scope: &RequestScope| async { crate::dev::reload_stream() }),
+            );
+            self.router.add(
+                "GET",
+                crate::dev::SCRIPT_PATH,
+                crate::router::IntoHandler::<()>::into_handler(|_req: kernway_core::request::Request, _scope: &RequestScope| async { crate::dev::script() }),
+            );
+            if let Some(sf) = &static_files {
+                crate::dev::watch(sf.root());
+            }
+            kernway_log::info!(target: "kernway_server", "development mode ({}): pages reload on change", crate::dev::ENV);
+        }
         let shutdown = Shutdown::new();
         if let Some((live, ready)) = self.health_paths.take() {
             self.router.add("GET", &live, crate::router::IntoHandler::<()>::into_handler(|_req: kernway_core::request::Request, _scope: &RequestScope| async {
@@ -682,9 +725,9 @@ impl AppBuilder {
             pin_shards,
             io_backend,
             uring,
-            drain: self.drain,
+            drain,
             shutdown,
-            upgrader: rt_net::Upgrader::new(),
+            upgrader: rt_net::Upgrader::new().ready_timeout(upgrade_ready),
             router: Arc::new(self.router),
             context: Arc::new(self.context),
             middlewares: Arc::new(self.middlewares),
@@ -692,6 +735,7 @@ impl AppBuilder {
             conn: Arc::new(ConnConfig {
                 access_log,
                 release: crate::release::header_value(),
+                dev: crate::dev::enabled(),
                 ..ConnConfig::new(self.keep_alive, self.file_chunk, self.upload, limits)
             }),
             shard_init: self.shard_init,
@@ -820,6 +864,17 @@ fn init_logging_from_config(config: &Config) {
 
 /// A listen address from config: `server.address`, else `server.host:server.port`
 /// (host defaults to `0.0.0.0` when only a port is given). `None` if neither is set.
+/// A duration key (`30s`, `500ms`, `2m`); a value that does not parse is
+/// ignored with a warning, like the `server.limits.*` keys.
+fn duration_from_config(config: &Config, key: &str) -> Option<Duration> {
+    let raw = config.get_str(key)?;
+    let parsed = crate::limits::parse_duration(raw);
+    if parsed.is_none() {
+        kernway_log::warn!(target: "kernway_server", "ignoring {key}={raw}: not a duration (use 10s, 500ms, 2m)");
+    }
+    parsed
+}
+
 fn address_from_config(config: &Config) -> Option<String> {
     if let Some(address) = config.get_str("server.address") {
         return Some(address.to_string());
@@ -1197,6 +1252,32 @@ mod tests {
             app.addr, "127.0.0.1:2222",
             "explicit bind is not overridden by config"
         );
+    }
+
+    /// `server.drain_timeout` and `server.upgrade.ready_timeout` are read at
+    /// build; code wins over config; a value that is not a duration is ignored.
+    #[test]
+    fn drain_and_upgrade_timeouts_come_from_config() {
+        let config = |text: &str| Config::builder().parse(text).build();
+        let app = KernwayApp::builder().config(config("server.port = 1")).build();
+        assert_eq!(app.drain, rt_net::DEFAULT_DRAIN_TIMEOUT);
+        assert!(format!("{:?}", app.upgrader()).contains(&format!("{:?}", rt_net::DEFAULT_READY_TIMEOUT)));
+
+        let text = "server.drain_timeout = 5s\nserver.upgrade.ready_timeout = 3m";
+        let app = KernwayApp::builder().config(config(text)).build();
+        assert_eq!(app.drain, Duration::from_secs(5));
+        assert!(format!("{:?}", app.upgrader()).contains("180s"), "{:?}", app.upgrader());
+
+        let app = KernwayApp::builder()
+            .drain_timeout(Duration::from_secs(1))
+            .upgrade_ready_timeout(Duration::from_secs(7))
+            .config(config(text))
+            .build();
+        assert_eq!(app.drain, Duration::from_secs(1));
+        assert!(format!("{:?}", app.upgrader()).contains("7s"), "{:?}", app.upgrader());
+
+        let app = KernwayApp::builder().config(config("server.drain_timeout = soon")).build();
+        assert_eq!(app.drain, rt_net::DEFAULT_DRAIN_TIMEOUT);
     }
 
     /// `server.uring.*` is read at build: unset keys keep their defaults, a

@@ -248,7 +248,9 @@ pub(crate) async fn try_static(
     // served keeps loading what it was written against.
     let scoped = crate::release::split_scoped(&request.path);
     let (lookup, cache_control) = match scoped {
-        Some((_, rest)) => (rest, crate::release::IMMUTABLE),
+        // In development every build is `dev`: nothing may be cached for good.
+        Some((_, rest)) if !crate::dev::enabled() => (rest, crate::release::IMMUTABLE),
+        Some((_, rest)) => (rest, "no-cache"),
         None => (request.path.as_str(), "no-cache"),
     };
     let path = sf.resolve(lookup).ok()?;
@@ -289,6 +291,17 @@ pub(crate) async fn try_static(
     .await??;
 
     let mut response = outcome.into_response(cache_control);
+
+    // Development: an HTML page is read whole, so the reload script can be
+    // added to it (`dev::inject`, as the response is written).
+    if crate::dev::enabled() && response.headers.get("content-type").is_some_and(|t| t.starts_with("text/html")) {
+        if let Body::File { path, range: None, .. } = &response.body {
+            let path = path.clone();
+            if let Some(Ok(bytes)) = rt_core::spawn_blocking(move || std::fs::read(path)).await {
+                response.body = Body::Bytes(bytes);
+            }
+        }
+    }
 
     // A byte range applies only to a 200 file body. Capture the length first so
     // the borrow of `response.body` ends before the mutation.

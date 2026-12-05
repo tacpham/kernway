@@ -298,12 +298,15 @@ pub(crate) async fn serve_connection<T: Transport>(
                 response.headers.insert(crate::release::HEADER, release);
             }
         }
+        if conn.dev {
+            crate::dev::inject(&mut response);
+        }
         let connection = if persist {
             Connection::KeepAlive
         } else {
             Connection::Close
         };
-        let written = write_response(&mut stream, &mut response, connection, is_head, conn.file_chunk, write_timeout).await;
+        let written = write_response(&mut stream, &mut response, connection, is_head, conn.file_chunk, write_timeout, &mut stop).await;
         log_answer(&conn, peer, access.as_ref(), head_started, response.status, written.as_ref().ok().copied());
         if written.is_err() {
             return; // peer vanished or stopped reading mid-write; nothing to half-close
@@ -791,6 +794,7 @@ pub(crate) async fn write_response<T: Transport>(
     is_head: bool,
     file_chunk: usize,
     write_timeout: Duration,
+    stop: &mut rt_core::shutdown::Waiting,
 ) -> std::io::Result<u64> {
     // A HEAD gets exactly the headers a GET would — including the Content-Length
     // the body *would* have — and no body. `encode_head` takes the length
@@ -839,15 +843,39 @@ pub(crate) async fn write_response<T: Transport>(
             }
         }
         // Open-ended: each chunk framed `<hex-len>\r\n<data>\r\n`, closed by `0\r\n\r\n`.
+        // A live feed (SSE) may end itself when shutdown begins
+        // (`BodyStream::on_shutdown`), so its client reconnects to the next
+        // build at once; asked once, then the race stops.
         Body::Chunked { source } => {
-            while let Some(chunk) = source.next().await? {
-                if chunk.is_empty() {
-                    continue; // a zero-length chunk would terminate the body early
+            let mut watching = true;
+            // Set when the stream ended itself for shutdown: send this, then end.
+            let mut last = false;
+            loop {
+                let next = if !watching {
+                    source.next().await?
+                } else if let Some(next) = stop.until(source.next()).await {
+                    next?
+                } else {
+                    watching = false;
+                    match source.on_shutdown() {
+                        Some(tail) => {
+                            last = true;
+                            Some(tail)
+                        }
+                        None => continue,
+                    }
+                };
+                let Some(chunk) = next else { break };
+                // A zero-length chunk would terminate the body early.
+                if !chunk.is_empty() {
+                    send(stream, format!("{:x}\r\n", chunk.len()).as_bytes(), write_timeout).await?;
+                    send(stream, &chunk, write_timeout).await?;
+                    send(stream, b"\r\n", write_timeout).await?;
+                    sent += chunk.len() as u64;
                 }
-                send(stream, format!("{:x}\r\n", chunk.len()).as_bytes(), write_timeout).await?;
-                send(stream, &chunk, write_timeout).await?;
-                send(stream, b"\r\n", write_timeout).await?;
-                sent += chunk.len() as u64;
+                if last {
+                    break;
+                }
             }
             send(stream, b"0\r\n\r\n", write_timeout).await?;
         }
@@ -1066,6 +1094,18 @@ mod keep_alive_tests {
                 })
             }),
         );
+        // A live feed: one event, then nothing until shutdown ends it.
+        router.add(
+            "GET",
+            "/live",
+            sync_handler(|_req, _ctx| Response::new(StatusCode::OK).chunked(Box::new(Feed { sent: false }))),
+        );
+        // A download that keeps going through a shutdown: three slow chunks.
+        router.add(
+            "GET",
+            "/slow",
+            sync_handler(|_req, _ctx| Response::new(StatusCode::OK).chunked(Box::new(Slow(3)))),
+        );
         router.add(
             "GET",
             "/chunked",
@@ -1144,6 +1184,76 @@ mod keep_alive_tests {
                 })
             })
         }
+    }
+
+    struct Feed {
+        sent: bool,
+    }
+    impl kernway_core::response::BodyStream for Feed {
+        fn next(&mut self) -> kernway_core::layer::BoxFuture<'_, std::io::Result<Option<Vec<u8>>>> {
+            Box::pin(async move {
+                if std::mem::replace(&mut self.sent, true) {
+                    std::future::pending::<()>().await;
+                }
+                Ok(Some(b"event-1".to_vec()))
+            })
+        }
+        fn on_shutdown(&mut self) -> Option<Vec<u8>> {
+            Some(b"bye".to_vec())
+        }
+    }
+
+    struct Slow(u8);
+    impl kernway_core::response::BodyStream for Slow {
+        fn next(&mut self) -> kernway_core::layer::BoxFuture<'_, std::io::Result<Option<Vec<u8>>>> {
+            Box::pin(async move {
+                if self.0 == 0 {
+                    return Ok(None);
+                }
+                rt_core::sleep(Duration::from_millis(40)).await;
+                self.0 -= 1;
+                Ok(Some(format!("part{}", self.0).into_bytes()))
+            })
+        }
+    }
+
+    /// A deploy drains the old process: a live feed ends at once with its
+    /// tail (its client reconnects to the new build), a download finishes.
+    #[test]
+    fn shutdown_ends_a_live_feed_but_not_a_download() {
+        use std::io::{Read, Write};
+        let read_until = |sock: &mut std::net::TcpStream, want: &str| {
+            let mut got = Vec::new();
+            let mut byte = [0u8; 1];
+            while !String::from_utf8_lossy(&got).contains(want) {
+                assert_eq!(sock.read(&mut byte).unwrap(), 1, "closed before {want:?}: {:?}", String::from_utf8_lossy(&got));
+                got.push(byte[0]);
+            }
+        };
+        let live = with_server_shutdown(KeepAliveConfig::default(), Shutdown::new(), move |mut sock, shutdown| {
+            sock.write_all(b"GET /live HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+            read_until(&mut sock, "event-1\r\n");
+            let started = std::time::Instant::now();
+            shutdown.trigger();
+            let mut rest = String::new();
+            sock.read_to_string(&mut rest).unwrap();
+            (rest, started.elapsed())
+        });
+        assert_eq!(live.0, "3\r\nbye\r\n0\r\n\r\n", "the tail, then the end of the body");
+        assert!(live.1 < Duration::from_secs(2), "ended at once, not at the drain timeout: {:?}", live.1);
+
+        let download = with_server_shutdown(KeepAliveConfig::default(), Shutdown::new(), move |mut sock, shutdown| {
+            sock.write_all(b"GET /slow HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+            read_until(&mut sock, "\r\n\r\n");
+            shutdown.trigger();
+            let mut rest = String::new();
+            sock.read_to_string(&mut rest).unwrap();
+            rest
+        });
+        for part in ["part2", "part1", "part0"] {
+            assert!(download.contains(part), "{download:?}");
+        }
+        assert!(download.ends_with("0\r\n\r\n"), "{download:?}");
     }
 
     #[test]

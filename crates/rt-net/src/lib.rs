@@ -55,4 +55,4 @@ pub use unix::AsyncUnixStream;
 #[cfg(windows)]
 pub use pipe::AsyncNamedPipe;
 pub use sys::{balances_reuseport, supports_reuseport, supports_upgrade};
-pub use upgrade::Upgrader;
+pub use upgrade::{Upgrader, DEFAULT_READY_TIMEOUT};

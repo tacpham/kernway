@@ -80,8 +80,54 @@ fn a_reconnecting_client_resumes_after_its_last_event_id() {
         assert!(!missed.contains("id: e1\n") && missed.contains("id: e2") && missed.contains("id: e3"), "{missed}");
         assert!(!missed.contains("id: o"), "only its topics: {missed}");
 
+        assert_eq!(again.missed_after(), None, "resumed: nothing missed");
+
         let mut unknown = hub.subscribe(&["t"], Some("long-gone"));
-        assert_eq!(chunk(&mut unknown).await, ": keep-alive\n\n", "an id no longer buffered replays nothing");
+        assert_eq!(unknown.missed_after(), Some("long-gone"));
+        assert_eq!(chunk(&mut unknown).await, "event: resync\ndata: long-gone\n\n", "a gap is said, not hidden");
+    });
+}
+
+/// After a deploy the new process's buffer is empty: the app fills the gap
+/// from its durable log, before anything live, and an event that is in both
+/// is sent once.
+#[test]
+fn a_gap_is_filled_from_the_apps_log_before_live_events() {
+    let broker = MemoryBroker::new();
+    let hub = hub(&broker).heartbeat(Duration::from_millis(50)).resync_event("reload");
+    run(async {
+        let mut stream = hub.subscribe(&["t"], Some("7"));
+        assert_eq!(stream.missed_after(), Some("7"));
+        settle().await;
+        // Published while the app reads its log: live, and also in the log.
+        hub.publish("t", SseEvent::with_id("9", "change", "nine")).await.unwrap();
+        hub.publish("t", SseEvent::with_id("10", "change", "ten")).await.unwrap();
+        settle().await;
+        stream.replay([SseEvent::with_id("8", "change", "eight"), SseEvent::with_id("9", "change", "nine")]);
+        assert_eq!(stream.missed_after(), None);
+        let sent = chunk(&mut stream).await;
+        assert!(!sent.contains("reload"), "replayed instead of a resync: {sent}");
+        let order: Vec<&str> = sent.lines().filter_map(|l| l.strip_prefix("id: ")).collect();
+        assert_eq!(order, ["8", "9", "10"], "{sent}");
+    });
+}
+
+/// When the server drains (a new build took over), a stream sends what is
+/// queued and a short `retry:`, then ends, so the browser reconnects at once.
+#[test]
+fn a_draining_server_ends_a_stream_with_a_short_retry() {
+    let broker = MemoryBroker::new();
+    let hub = hub(&broker).heartbeat(Duration::from_secs(5));
+    run(async {
+        let mut stream = hub.subscribe(&["t"], None);
+        settle().await;
+        hub.publish("t", SseEvent::with_id("1", "change", "one")).await.unwrap();
+        settle().await;
+        let tail = String::from_utf8(stream.on_shutdown().expect("a hub stream ends on shutdown")).unwrap();
+        assert!(tail.starts_with("id: 1\n"), "the queued event first: {tail}");
+        let retry: u64 = tail.lines().find_map(|l| l.strip_prefix("retry: ")).unwrap().parse().unwrap();
+        assert!((250..1250).contains(&retry), "{retry}");
+        assert_eq!(stream.next().await.unwrap(), None, "then the stream ends");
     });
 }
 

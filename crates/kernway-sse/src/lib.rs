@@ -189,6 +189,23 @@ impl BodyStream for LiveSse {
     fn next(&mut self) -> BoxFuture<'_, std::io::Result<Option<Vec<u8>>>> {
         Box::pin(async move { Ok(self.source.next().await.map(|ev| ev.to_wire().into_bytes())) })
     }
+
+    /// Draining (a deploy): end with a jittered `retry:` so the browser
+    /// reconnects to the new build at once.
+    fn on_shutdown(&mut self) -> Option<Vec<u8>> {
+        Some(reconnect_soon().into_bytes())
+    }
+}
+
+/// `retry: <250..1250 ms>`: sent as a stream ends for a deploy, so browsers
+/// reconnect soon — spread out, not all in the same millisecond.
+pub(crate) fn reconnect_soon() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| u64::from(d.subsec_nanos()));
+    // A per-call step on top of the clock, so streams ended in one tick differ.
+    let spread = (nanos ^ NEXT.fetch_add(0x9E37_79B9, Ordering::Relaxed)) % 1000;
+    format!("retry: {}\n\n", 250 + spread)
 }
 
 impl IntoResponse for LiveSse {

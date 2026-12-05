@@ -26,7 +26,16 @@ What happens:
 
 If the new build cannot start — a bad config value, a panic while building a
 bean, a missing file — or is not accepting within 60 seconds, it is stopped and
-the old server goes on serving. The log says why:
+the old server goes on serving. An app that migrates a schema or warms caches
+at startup can allow more, and the drain can be lengthened for long requests:
+
+```properties
+server.upgrade.ready_timeout = 3m   # KW_SERVER__UPGRADE__READY_TIMEOUT
+server.drain_timeout = 120s         # KW_SERVER__DRAIN_TIMEOUT
+```
+
+(`KernwayApp::builder().upgrade_ready_timeout(..)` / `.drain_timeout(..)` win
+over config.) The log says why an upgrade was abandoned:
 
 ```text
 WARN rt_net: upgrade abandoned, still serving: the new process exited (exit status: 1) before accepting

@@ -16,6 +16,16 @@ use std::path::PathBuf;
 pub trait BodyStream {
     /// The next body chunk, or `None` when the stream is exhausted.
     fn next(&mut self) -> BoxFuture<'_, std::io::Result<Option<Vec<u8>>>>;
+
+    /// The server has begun to shut down — a deploy handing over to a new
+    /// build (KEP-0015), or a stop — while this open-ended (chunked) body is
+    /// still streaming. `Some(tail)`: send `tail` and end the body now, so a
+    /// live feed's client reconnects (to the new build) at once instead of
+    /// being held until the drain timeout cuts it. `None` (the default): keep
+    /// streaming — a download must finish.
+    fn on_shutdown(&mut self) -> Option<Vec<u8>> {
+        None
+    }
 }
 
 /// The read side of a connection taken over after `101 Switching Protocols`.

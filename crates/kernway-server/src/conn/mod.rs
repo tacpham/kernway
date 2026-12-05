@@ -26,6 +26,8 @@ pub(crate) struct ConnConfig {
     /// `X-Release` on every response, when this process knows its release
     /// (KEP-0016).
     pub(crate) release: Option<String>,
+    /// Development mode (`KW_DEV`): HTML gets the reload script.
+    pub(crate) dev: bool,
 }
 
 impl ConnConfig {
@@ -39,6 +41,7 @@ impl ConnConfig {
             spool,
             access_log: None,
             release: None,
+            dev: false,
         }
     }
 }

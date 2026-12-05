@@ -133,27 +133,30 @@ kernway dev            # watch, rebuild, hand over; the browser stays connected
 
 - The successor reports ready (KEP-0015) only after the application is built:
   SchemaSync over every tenant runs before the shards accept. The ready
-  timeout becomes configurable (`server.upgrade.ready-timeout`, default 60 s)
+  timeout is configurable (`server.upgrade.ready_timeout`, default 60 s)
   and joy-pos measures it with its real tenant count.
 - Work that must not be cut by a drain holds a guard: `rt_net::
   track_background()` already makes the drain wait for it. A card payment in
   progress (Stripe Terminal waiting on its reader) holds one; the drain
-  timeout on the edges is raised to cover a payment (`server.drain`,
+  timeout on the edges is raised to cover a payment (`server.drain_timeout`,
   e.g. 120 s). Deploy windows (outside a shop's opening hours, or on demand)
   are a `deploy` setting per host group.
 
 ### SSE across a handover
 
 `EventSource` reconnects on its own, but events published while it was
-reconnecting lived in the old process's buffers and are gone. `LiveSse`
-therefore:
+reconnecting lived in the old process's buffers and are gone. A draining
+server ends every live stream at once (`BodyStream::on_shutdown`: what is
+queued, then `retry: 250..1250 ms`), so browsers move to the new build within
+a second instead of at the drain timeout. `SseHub` then:
 
-- replays from a durable source when the app gives one: the client's
-  `Last-Event-ID` is passed to an app hook that reads what came after it
-  (joy-pos: `op_log` sequence numbers), so nothing is missed;
-- otherwise sends a `resync` event first on every reconnect, so the client
-  reloads its state (kernway-ui already re-reads every resource it watches
-  after a reconnect).
+- resumes from its per-core buffer when the client's `Last-Event-ID` is in it;
+- otherwise says so: `HubStream::missed_after()` gives the id, and the app
+  replays from a durable source (`HubStream::replay`; joy-pos: `op_log`
+  sequence numbers, published as the event ids), so nothing is missed;
+- without one, the stream opens with a `resync` event (data: the id), so
+  the client reloads its state (kernway-ui already re-reads every resource it
+  watches after a reconnect).
 
 ### Fleet
 
@@ -210,11 +213,16 @@ reload (without its HMR).
 2. Release id (`manifest.toml` or `KW_RELEASE`), `X-Release` on every response,
    `/r/<id>/` static (immutable; another release's files from
    `releases/<id>`), `release::meta_tag()` for `<meta name="ui-release">` —
-   done. Still to do: dev `no-cache` + `/__kernway/reload`, `LiveSse` replay
-   from `Last-Event-ID` or `resync`.
+   done. Dev `no-cache` + `/__kernway/reload` — done (`KW_DEV`).
+   SSE across a handover — done: a draining server ends live streams
+   (`BodyStream::on_shutdown`) with a jittered `retry:`, `SseHub` opens a
+   stream it cannot resume with `resync`, and `HubStream::replay` fills the
+   gap from the app's log. `server.upgrade.ready_timeout` and
+   `server.drain_timeout` are config keys.
 3. `ui-release` event in kernway-ui's data client — done (kernway-ui 60feeca).
 4. `kernway build`, `deploy`, `rollback`, `releases` (crate `kernway-cli`) —
-   done; `kernway dev` to do.
+   done; `kernway dev` — done (watch, build, handover through
+   `NOTIFY_SOCKET`; an abandoned upgrade is reported as `STATUS=`).
 5. joy-pos: subdomain from the shop's name, `--check`, runs from the release
    directory — done (joy-pos 41c1f63). Still to do: payment guard, `/r/<id>/`
    and the meta tag in its pages, edge deploy groups.
