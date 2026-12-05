@@ -23,6 +23,9 @@ pub(crate) struct ConnConfig {
     pub(crate) spool: kernway_core::request::SpoolBudget,
     /// Where each answered request is logged, if anywhere.
     pub(crate) access_log: Option<crate::access_log::AccessLog>,
+    /// `X-Release` on every response, when this process knows its release
+    /// (KEP-0016).
+    pub(crate) release: Option<String>,
 }
 
 impl ConnConfig {
@@ -35,6 +38,7 @@ impl ConnConfig {
             limits,
             spool,
             access_log: None,
+            release: None,
         }
     }
 }

@@ -243,8 +243,17 @@ pub(crate) async fn try_static(
     }
     // Reject hostile or malformed paths before any I/O. A rejection is a miss —
     // indistinguishable from "no such file", so a 404 either way reveals nothing.
-    let path = sf.resolve(&request.path).ok()?;
+    // `/r/<release>/…` (KEP-0016): a file of one build, cached for good. Another
+    // release's id is looked up in its own directory, so a page that build
+    // served keeps loading what it was written against.
+    let scoped = crate::release::split_scoped(&request.path);
+    let (lookup, cache_control) = match scoped {
+        Some((_, rest)) => (rest, crate::release::IMMUTABLE),
+        None => (request.path.as_str(), "no-cache"),
+    };
+    let path = sf.resolve(lookup).ok()?;
     let root = sf.root().to_path_buf();
+    let release = scoped.map(|(id, _)| id.to_string());
     let if_none_match = request.headers.get("if-none-match").map(str::to_string);
     // Negotiate only when this root serves precompressed variants — otherwise
     // `load_static` gets `None` and skips the extra `stat`s entirely. When it is
@@ -262,6 +271,14 @@ pub(crate) async fn try_static(
     // `spawn_blocking` yields `None` if the closure panicked; `load_static`
     // yields `None` for any miss. Both fall through to the router.
     let outcome = rt_core::spawn_blocking(move || {
+        let (root, path) = match release {
+            Some(id) => {
+                let other = crate::release::root_of(&root, &id)?;
+                let path = other.join(path.strip_prefix(&root).ok()?);
+                (other, path)
+            }
+            None => (root, path),
+        };
         load_static(
             &root,
             path,
@@ -271,7 +288,7 @@ pub(crate) async fn try_static(
     })
     .await??;
 
-    let mut response = outcome.into_response("no-cache");
+    let mut response = outcome.into_response(cache_control);
 
     // A byte range applies only to a 200 file body. Capture the length first so
     // the borrow of `response.body` ends before the mutation.
@@ -811,6 +828,26 @@ mod static_file_tests {
         // A traversal attempt is a miss, never a 204.
         let got = serve_static(root.clone(), "OPTIONS /../etc/passwd HTTP/1.1\r\nHost: x\r\n\r\n".into());
         assert!(got.starts_with("HTTP/1.1 404"), "got {got:?}");
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    /// `/r/<id>/…` is one build's file (KEP-0016): a release that is neither
+    /// this one nor on disk beside it is a miss — never this build's bytes
+    /// under another build's immutable URL. Unscoped paths stay `no-cache`.
+    #[test]
+    fn a_release_scoped_path_of_another_build_is_not_served_from_this_one() {
+        let root = tmpdir("release-scoped");
+        fs::write(root.join("app.js"), b"v2").unwrap();
+
+        let got = serve_static(root.clone(), "GET /r/v1/app.js HTTP/1.1\r\nHost: x\r\n\r\n".into());
+        assert!(got.starts_with("HTTP/1.1 404"), "got {got:?}");
+        let got = serve_static(root.clone(), "GET /r/../app.js HTTP/1.1\r\nHost: x\r\n\r\n".into());
+        assert!(got.starts_with("HTTP/1.1 404"), "got {got:?}");
+
+        let got = serve_static(root.clone(), "GET /app.js HTTP/1.1\r\nHost: x\r\n\r\n".into());
+        assert!(got.starts_with("HTTP/1.1 200"), "got {got:?}");
+        assert!(got.contains("cache-control: no-cache\r\n"), "got {got:?}");
 
         fs::remove_dir_all(&root).ok();
     }

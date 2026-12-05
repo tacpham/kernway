@@ -207,10 +207,17 @@ reload (without its HMR).
 ## Work, in order
 
 1. KEP-0015 handover — done; follows `current` (binary and working directory).
-2. Release id, `X-Release`, `StaticFiles::release` with `/r/<id>/`, dev
-   `no-cache` + `/__kernway/reload`, the `ui-release` meta, `LiveSse` replay
-   from `Last-Event-ID` or `resync` (framework).
-3. `ui-release` event in kernway-ui's data client (Kernway UI).
-4. `kernway build`, `kernway dev`, `kernway deploy` / `rollback` (framework CLI).
-5. joy-pos: drop `include_str!` for the HTML shells, `--check`, payment
-   guard, `/r/<id>/` in its pages, deploy groups for cloud and edges (joy-pos).
+2. Release id (`manifest.toml` or `KW_RELEASE`), `X-Release` on every response,
+   `/r/<id>/` static (immutable; another release's files from
+   `releases/<id>`), `release::meta_tag()` for `<meta name="ui-release">` —
+   done. Still to do: dev `no-cache` + `/__kernway/reload`, `LiveSse` replay
+   from `Last-Event-ID` or `resync`.
+3. `ui-release` event in kernway-ui's data client — done (kernway-ui 60feeca).
+4. `kernway build`, `deploy`, `rollback`, `releases` (crate `kernway-cli`) —
+   done; `kernway dev` to do.
+5. joy-pos: subdomain from the shop's name, `--check`, runs from the release
+   directory — done (joy-pos 41c1f63). Still to do: payment guard, `/r/<id>/`
+   and the meta tag in its pages, edge deploy groups.
+6. A cloud to try it on: `tools/cloud-sim` (Debian + systemd + sshd, MySQL),
+   joy-pos deployed with `kernway -f tools/cloud-sim/joypos.properties
+   deploy sim`.

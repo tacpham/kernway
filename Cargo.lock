@@ -818,6 +818,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "kernway-cli"
+version = "0.1.0"
+dependencies = [
+ "kernway-codec",
+ "kernway-config",
+ "serde_json",
+]
+
+[[package]]
 name = "kernway-codec"
 version = "0.1.0"
 dependencies = [

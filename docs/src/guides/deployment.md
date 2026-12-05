@@ -83,6 +83,36 @@ std::thread::spawn(move || {
 app.run_until_shutdown()?;
 ```
 
+### Releases with `kernway deploy` (KEP-0016)
+
+The `kernway` command (crate `kernway-cli`) does the steps above over SSH. A
+`deploy.properties` beside the project says what a release holds and where
+it goes:
+
+```properties
+app.name       = myapp
+app.include    = static, db          # `from:to` renames: crates/web/static:static
+app.port       = 8080
+app.check      = --check             # run in the new release before it is switched to
+app.ready-path = /health
+build.docker-image = rust:1-bookworm # build for Linux from any machine
+group.prod.hosts = deploy@203.0.113.10, deploy@203.0.113.11
+```
+
+- `kernway build` writes `target/kernway/myapp-<version>+<git>.tar.gz`:
+  `bin/`, the included paths, `manifest.toml` and `SHA256SUMS`.
+- `kernway deploy prod` builds, then host by host: uploads, unpacks into
+  `/opt/myapp/releases/<id>`, checks the sums, runs the preflight, swaps
+  `current`, `systemctl reload` (the handover; the first time it installs the
+  unit), and waits until `ready-path` answers `X-Release: <id>`. If it does
+  not, `current` goes back and the rollout stops; the old process never
+  stopped serving. Five releases are kept.
+- `kernway rollback prod` hands over to the release before, the same way.
+- `kernway releases prod` lists what each host holds.
+
+Secrets live in `/opt/myapp/shared/env` on each host (the unit's
+`EnvironmentFile`), never in the release.
+
 ### Where this does not apply
 
 - **Containers.** The server is usually PID 1; when it exits the container

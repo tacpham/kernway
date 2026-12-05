@@ -83,6 +83,7 @@ pub mod multipart;
 pub mod overload;
 /// Rate limiting — a per-client token bucket returning `429`.
 pub mod rate_limit;
+pub mod release;
 pub mod router;
 /// Web security — central, path-based access rules (Spring's `HttpSecurity`).
 pub mod security;

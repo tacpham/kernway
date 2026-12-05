@@ -293,6 +293,11 @@ pub(crate) async fn serve_connection<T: Transport>(
             return;
         }
 
+        if let Some(release) = &conn.release {
+            if !response.headers.contains_key(crate::release::HEADER) {
+                response.headers.insert(crate::release::HEADER, release);
+            }
+        }
         let connection = if persist {
             Connection::KeepAlive
         } else {
@@ -1162,6 +1167,30 @@ mod keep_alive_tests {
         assert!(got.ends_with("0\r\n\r\n"), "{got:?}");
     }
 
+    /// Every response says which release served it (KEP-0016), and a header
+    /// the handler set itself is left alone.
+    #[test]
+    fn every_response_names_the_release_that_served_it() {
+        let conn = ConnConfig {
+            release: Some("1.4.2+3f9c2ab".into()),
+            ..ConnConfig::new(KeepAliveConfig::default(), FILE_CHUNK, UploadConfig::default(), ServerLimits::default())
+        };
+        let (ok, missing) = serve_one(conn, Shutdown::new(), |mut sock, _| {
+            sock.write_all(b"GET /ping HTTP/1.1\r\nhost: x\r\n\r\n").unwrap();
+            let ok = read_one(&mut sock);
+            sock.write_all(b"GET /nowhere HTTP/1.1\r\nhost: x\r\nconnection: close\r\n\r\n").unwrap();
+            (ok, read_one(&mut sock))
+        });
+        for got in [&ok, &missing] {
+            assert!(got.to_lowercase().contains("x-release: 1.4.2+3f9c2ab\r\n"), "{got:?}");
+        }
+        let plain = with_server(KeepAliveConfig::default(), |mut sock| {
+            sock.write_all(b"GET /ping HTTP/1.1\r\nhost: x\r\nconnection: close\r\n\r\n").unwrap();
+            read_one(&mut sock)
+        });
+        assert!(!plain.to_lowercase().contains("x-release"), "no release known, no header: {plain:?}");
+    }
+
     /// Serve one connection with `keep_alive`, driving it from a client closure.
     fn with_server<T: Send + 'static>(
         keep_alive: KeepAliveConfig,
@@ -1175,6 +1204,16 @@ mod keep_alive_tests {
     /// a real signal arrives while a connection is open.
     fn with_server_shutdown<T: Send + 'static>(
         keep_alive: KeepAliveConfig,
+        shutdown: Shutdown,
+        client: impl FnOnce(std::net::TcpStream, Shutdown) -> T + Send + 'static,
+    ) -> T {
+        let conn = ConnConfig::new(keep_alive, FILE_CHUNK, UploadConfig::default(), ServerLimits::default());
+        serve_one(conn, shutdown, client)
+    }
+
+    /// Serve one connection configured with `conn`.
+    fn serve_one<T: Send + 'static>(
+        conn: ConnConfig,
         shutdown: Shutdown,
         client: impl FnOnce(std::net::TcpStream, Shutdown) -> T + Send + 'static,
     ) -> T {
@@ -1203,7 +1242,7 @@ mod keep_alive_tests {
                 context,
                 middlewares,
                 None,
-                Arc::new(ConnConfig::new(keep_alive, FILE_CHUNK, UploadConfig::default(), ServerLimits::default())),
+                Arc::new(conn),
                 shutdown,
             )
             .await;

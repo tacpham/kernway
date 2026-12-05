@@ -1,0 +1,26 @@
+# The simulated cloud: one VPS (systemd + sshd) and the MySQL it talks to.
+#   ./up.sh       build and start (creates the SSH key on first run)
+#   ./down.sh     stop and remove containers, network and the DB volume
+name: kw-cloud-sim
+services:
+  vps:
+    build: .
+    hostname: vps
+    privileged: true            # systemd as PID 1
+    cgroup: host
+    volumes:
+      - /sys/fs/cgroup:/sys/fs/cgroup:rw
+    tmpfs: [/run, /run/lock, /tmp]
+    ports:
+      - "2222:22"               # ssh deploy@localhost -p 2222
+      - "8088:8080"             # http://<shop>.joypos.localhost:8088
+    depends_on: [db]
+  db:
+    image: mysql:8.0
+    environment:
+      MYSQL_ROOT_PASSWORD: cloudsim
+    volumes:
+      - db:/var/lib/mysql
+      - ./mysql-init:/docker-entrypoint-initdb.d:ro
+volumes:
+  db:

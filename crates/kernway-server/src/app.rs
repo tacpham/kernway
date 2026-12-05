@@ -691,6 +691,7 @@ impl AppBuilder {
             static_files,
             conn: Arc::new(ConnConfig {
                 access_log,
+                release: crate::release::header_value(),
                 ..ConnConfig::new(self.keep_alive, self.file_chunk, self.upload, limits)
             }),
             shard_init: self.shard_init,

@@ -1,0 +1,24 @@
+[package]
+name        = "kernway-cli"
+description = "The `kernway` command: build a release, deploy it, roll it back (KEP-0016)"
+version.workspace    = true
+edition.workspace    = true
+authors.workspace    = true
+license.workspace    = true
+repository.workspace = true
+homepage.workspace   = true
+rust-version.workspace = true
+
+[[bin]]
+name = "kernway"
+path = "src/main.rs"
+
+# Process plumbing around tools every host has (cargo, git, tar, ssh, docker):
+# no CLI-parsing or SSH crates for a handful of subcommands.
+[dependencies]
+kernway-config = { workspace = true }
+kernway-codec  = { workspace = true, features = ["digest"] }
+serde_json     = { workspace = true }
+
+[lints]
+workspace = true
