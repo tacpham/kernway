@@ -16,7 +16,9 @@ MODE=${MODE:-upload}
 CONC=${CONC:-64}
 SECS=${SECS:-8}
 PAYLOAD_MIB=${PAYLOAD_MIB:-8}
-SERVERS=${SERVERS:-kernway actix axum}
+# kernway_buffers: Kernway with splice off (pipes capped below the size it
+# splices with, so bodies are read into buffers and written), to compare paths.
+SERVERS=${SERVERS:-kernway kernway_buffers actix axum}
 OUT=${OUT:-profile-out}
 mkdir -p "$OUT"
 NCPU=$(nproc)
@@ -33,8 +35,14 @@ wait_ready() {
 }
 
 for name in $SERVERS; do
-  case $name in kernway) port=8080 ;; axum) port=8081 ;; actix) port=8082 ;; esac
-  BENCH_FILE_MIB=32 PORT=$port $ON_SERVER "$BIN/serve_$name" >"$OUT/$name.log" 2>&1 &
+  bin=serve_$name
+  soft=""
+  case $name in
+    kernway) port=8080 ;; axum) port=8081 ;; actix) port=8082 ;;
+    kernway_buffers) port=8083; bin=serve_kernway
+      soft=$(cat /proc/sys/fs/pipe-user-pages-soft); sudo sysctl -qw fs.pipe-user-pages-soft=1 ;;
+  esac
+  BENCH_FILE_MIB=32 PORT=$port $ON_SERVER "$BIN/$bin" >"$OUT/$name.log" 2>&1 &
   pid=$!
   wait_ready "$port" || { echo "!! $name failed to start"; kill "$pid"; continue; }
   # Warm up, then measure once unobserved and once under perf + pidstat.
@@ -49,8 +57,9 @@ for name in $SERVERS; do
   $ON_LOAD "$BIN/load" "127.0.0.1:$port" "$MODE" "$CONC" "$SECS" "$PAYLOAD_MIB" | sed "s/^RESULT/$name perf/" | tee -a "$OUT/$name.result"
   wait "$perf_pid" "$ps_pid" "$mp_pid"
   kill "$pid" 2>/dev/null; sleep 1; kill -9 "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
+  [ -n "$soft" ] && sudo sysctl -qw fs.pipe-user-pages-soft="$soft"
   sudo chown "$(id -u)" "$OUT/$name.perf.data"
-  perf report -i "$OUT/$name.perf.data" --stdio --no-children --sort comm,dso,symbol --percent-limit 0.5 2>/dev/null | grep -v '^$' | head -150 >"$OUT/$name.perf.txt"
+  perf report -i "$OUT/$name.perf.data" --stdio --no-children -g none --sort comm,dso,symbol --percent-limit 0.3 2>/dev/null | grep -E '^ +[0-9]' | head -60 >"$OUT/$name.perf.txt"
   perf report -i "$OUT/$name.perf.data" --stdio --children --percent-limit 2 -G 2>/dev/null | head -600 >"$OUT/$name.callers.txt"
   rm -f "$OUT/$name.perf.data"
 done

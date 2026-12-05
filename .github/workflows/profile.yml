@@ -57,6 +57,10 @@ jobs:
           echo "cpu=$(lscpu | sed -n 's/^Model name: *//p' | head -1)" >> "$GITHUB_OUTPUT"
           uname -r
           df -hT /tmp | tail -1
+          # The kernel's in-kernel memcpy takes rep movsb only with FSRM;
+          # copies to and from user space only need ERMS.
+          echo "flags: $(grep -m1 -o -w -E 'erms|fsrm|avx512f' /proc/cpuinfo | tr '\n' ' ')"
+          echo "flags=$(grep -m1 -o -w -E 'erms|fsrm|avx512f' /proc/cpuinfo | tr '\n' ' ')" >> "$GITHUB_OUTPUT"
       - name: Profile
         env:
           MODE: ${{ inputs.mode }}
@@ -67,14 +71,14 @@ jobs:
         if: always()
         run: |
           {
-            echo "### ${{ inputs.mode }} on ${{ steps.hw.outputs.cpu }}"
+            echo "### ${{ inputs.mode }} on ${{ steps.hw.outputs.cpu }} (${{ steps.hw.outputs.flags }})"
             echo '```'
             cat profile-out/*.result 2>/dev/null
             echo '```'
-            for s in kernway actix axum; do
+            for s in kernway kernway_buffers actix axum; do
               echo "#### $s: top symbols"
               echo '```'
-              grep -E '^ +[0-9]' "profile-out/$s.perf.txt" 2>/dev/null | head -25
+              head -25 "profile-out/$s.perf.txt" 2>/dev/null
               echo '```'
             done
           } >> "$GITHUB_STEP_SUMMARY"
