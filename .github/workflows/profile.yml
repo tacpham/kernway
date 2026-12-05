@@ -1,0 +1,86 @@
+# Profile a framework-comparison workload on the CI runners, by hand only
+# (Actions → profile → Run workflow). Each job profiles Kernway, actix-web and
+# axum on one workload with perf (frame-pointer call graphs), pidstat per
+# thread and mpstat per CPU. The pool mixes CPU generations, so `samples`
+# jobs run at once: each names its CPU, and the artifacts can be compared per
+# machine. See benchmarks/framework-comparison/profile.sh.
+name: profile
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Workload (download, upload, multipart, json, plaintext)
+        default: upload
+      conc:
+        description: Connections
+        default: "64"
+      secs:
+        description: Seconds profiled per server
+        default: "8"
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  profile:
+    name: profile ${{ inputs.mode }} (${{ matrix.sample }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        sample: [1, 2, 3, 4]
+    defaults:
+      run:
+        working-directory: benchmarks/framework-comparison
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: benchmarks/framework-comparison
+          key: profile
+      - name: Tools (perf, sysstat)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq sysstat linux-tools-common "linux-tools-$(uname -r)" || sudo apt-get install -y -qq sysstat linux-tools-generic
+          sudo sysctl -w kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
+      - name: Build with frame pointers and symbols (release)
+        env:
+          RUSTFLAGS: -C force-frame-pointers=yes
+          CARGO_PROFILE_RELEASE_DEBUG: line-tables-only
+        run: cargo build --release
+      - name: Runner hardware
+        id: hw
+        run: |
+          lscpu | grep -E 'Model name|^CPU\(s\)|MHz|L3' || true
+          echo "cpu=$(lscpu | sed -n 's/^Model name: *//p' | head -1)" >> "$GITHUB_OUTPUT"
+          uname -r
+          df -hT /tmp | tail -1
+      - name: Profile
+        env:
+          MODE: ${{ inputs.mode }}
+          CONC: ${{ inputs.conc }}
+          SECS: ${{ inputs.secs }}
+        run: ./profile.sh
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "### ${{ inputs.mode }} on ${{ steps.hw.outputs.cpu }}"
+            echo '```'
+            cat profile-out/*.result 2>/dev/null
+            echo '```'
+            for s in kernway actix axum; do
+              echo "#### $s: top symbols"
+              echo '```'
+              grep -E '^ +[0-9]' "profile-out/$s.perf.txt" 2>/dev/null | head -25
+              echo '```'
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: profile-${{ inputs.mode }}-${{ matrix.sample }}
+          path: benchmarks/framework-comparison/profile-out
+          retention-days: 30
