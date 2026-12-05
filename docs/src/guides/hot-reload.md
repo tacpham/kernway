@@ -1,5 +1,10 @@
 # kernway-server — Pre-compiled Host + Hot Reload
 
+> **Status: design, not implemented.** This page describes a planned
+> development-mode reload. To replace a running server with a new build
+> without losing a connection — in production — see
+> [Deployment](deployment.md#deploying-a-new-build-without-downtime), which works today.
+
 ## Purpose
 
 Pre-compiled binary loads user app as dynamic library (`.so`/`.dll`/`.dylib`).  

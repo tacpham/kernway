@@ -684,6 +684,7 @@ impl AppBuilder {
             uring,
             drain: self.drain,
             shutdown,
+            upgrader: rt_net::Upgrader::new(),
             router: Arc::new(self.router),
             context: Arc::new(self.context),
             middlewares: Arc::new(self.middlewares),
@@ -888,6 +889,8 @@ pub struct KernwayApp {
     uring: Result<Option<rt_core::UringConfig>, String>,
     drain: Duration,
     shutdown: Shutdown,
+    /// Hands the listening sockets to a successor (KEP-0015).
+    upgrader: rt_net::Upgrader,
     pub(crate) router: Arc<Router>,
     pub(crate) context: Arc<AppContext>,
     pub(crate) middlewares: Arc<Vec<Arc<dyn Middleware>>>,
@@ -935,7 +938,21 @@ impl KernwayApp {
         self.shutdown.clone()
     }
 
-    /// Start the server, stopping on Ctrl+C (`SIGINT`) or `SIGTERM`.
+    /// Replace this server with a new build without losing a connection
+    /// (KEP-0015): [`Upgrader::upgrade`](rt_net::Upgrader::upgrade) starts the
+    /// program again with this server's listening sockets and returns once it
+    /// accepts; then trigger [`shutdown_handle`](Self::shutdown_handle).
+    ///
+    /// [`run`](Self::run) already does this on `SIGUSR2`. This is for an app
+    /// that owns its signals, or upgrades from an admin endpoint or a deploy
+    /// hook.
+    pub fn upgrader(&self) -> rt_net::Upgrader {
+        self.upgrader.clone()
+    }
+
+    /// Start the server, stopping on Ctrl+C (`SIGINT`) or `SIGTERM`, and
+    /// replacing itself with the program's new build on `SIGUSR2` without
+    /// losing a connection (KEP-0015, see [`upgrader`](Self::upgrader)).
     ///
     /// Returns once every shard has drained. An error means the address could
     /// not be parsed or bound; a failure on one connection never takes the
@@ -949,6 +966,19 @@ impl KernwayApp {
         let shutdown = self.shutdown.clone();
         if let Err(e) = rt_core::on_interrupt(move || shutdown.trigger()) {
             kernway_log::warn!(target: "kernway_server", "Ctrl+C will not shut down gracefully: {e}");
+        }
+        if rt_net::supports_upgrade() {
+            let (upgrader, shutdown) = (self.upgrader.clone(), self.shutdown.clone());
+            let installed = rt_core::on_upgrade_request(move || {
+                // The successor is accepting: stepping down loses nothing.
+                // On failure it has been stopped and this server goes on.
+                if upgrader.upgrade().is_ok() {
+                    shutdown.trigger();
+                }
+            });
+            if let Err(e) = installed {
+                kernway_log::warn!(target: "kernway_server", "SIGUSR2 will not upgrade the server: {e}");
+            }
         }
         self.run_until_shutdown()
     }
@@ -970,7 +1000,8 @@ impl KernwayApp {
         let mut config = ShardConfig::new(addr)
             .drain_timeout(self.drain)
             .max_connections(self.conn.limits.max_connections)
-            .pin_threads(self.pin_shards);
+            .pin_threads(self.pin_shards)
+            .upgrades(self.upgrader.clone());
         if let Some(shards) = self.shards {
             config = config.shards(shards);
         }

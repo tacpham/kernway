@@ -16,6 +16,7 @@ use crate::activity;
 use crate::listener::{self, AsyncTcpListener};
 use crate::stream::AsyncTcpStream;
 use crate::sys;
+use crate::upgrade::{self, Readiness, Upgrader};
 
 /// How to spread a server across cores.
 #[derive(Debug, Clone)]
@@ -59,6 +60,9 @@ pub struct ShardConfig {
     /// of costing a descriptor to refuse. A WebSocket counts for as long as it
     /// is open. See [`active_connections`](crate::active_connections).
     pub max_connections: usize,
+    /// Lets [`Upgrader::upgrade`] hand this server's listening sockets to its
+    /// successor (KEP-0015). Off unless set: see [`upgrades`](Self::upgrades).
+    pub upgrader: Option<Upgrader>,
 }
 
 /// Default per-shard connection limit.
@@ -93,7 +97,16 @@ impl ShardConfig {
             nodelay: true,
             drain_timeout: DEFAULT_DRAIN_TIMEOUT,
             max_connections: DEFAULT_MAX_CONNECTIONS,
+            upgrader: None,
         }
+    }
+
+    /// Let `upgrader` start a successor and hand it the listening sockets
+    /// while this server runs (KEP-0015). It holds copies of the sockets from
+    /// the first accept until the server stops accepting.
+    pub fn upgrades(mut self, upgrader: Upgrader) -> Self {
+        self.upgrader = Some(upgrader);
+        self
     }
 
     /// Override the per-shard connection limit (at least 1).
@@ -323,32 +336,87 @@ where
     Fut: Future<Output = ()> + 'static,
 {
     let shards = shard_thread_count(&config);
-    // One listener per shard where the kernel distributes; else one, on shard 0.
-    let mut listeners = bootstrap_shards(&config)?.into_iter();
+    // Sockets a predecessor or systemd handed this process, else fresh ones:
+    // one per shard where the kernel distributes; else one, on shard 0.
+    let mut inherited = upgrade::take_inherited()?;
+    let listeners = match inherited.as_mut() {
+        Some(inherited) => adopt_listeners(&config, std::mem::take(&mut inherited.listeners))?,
+        None => bootstrap_shards(&config)?,
+    };
+    if let Some(upgrader) = &config.upgrader {
+        // Copies of the same sockets, for a successor; dropped when the shards
+        // stop accepting, so an ordinary shutdown still closes the port.
+        upgrader.serving(listeners.iter().map(TcpListener::try_clone).collect::<io::Result<_>>()?);
+    }
+    let readiness = Readiness::new(shards, inherited.as_mut());
+    let mut per_shard = distribute(listeners, shards).into_iter();
     let (placement, inboxes) = Placement::new(shards);
     let mut threads = Vec::with_capacity(shards);
 
     for (index, inbox) in inboxes.into_iter().enumerate() {
-        let listener = listeners.next();
+        let listeners = per_shard.next().unwrap_or_default();
         let handler = handler.clone();
         let init = init.clone();
         let config = config.clone();
         let shutdown = shutdown.clone();
         let placement = placement.clone();
+        let readiness = Arc::clone(&readiness);
         threads.push(
             std::thread::Builder::new()
                 .name(format!("kernway-shard-{index}"))
-                .spawn(move || shard_main(index, listener, placement, inbox, config, shutdown, init, handler))?,
+                .spawn(move || shard_main(index, listeners, placement, inbox, config, shutdown, readiness, init, handler))?,
         );
     }
 
+    let mut result = Ok(());
     for thread in threads {
-        match thread.join() {
-            Ok(result) => result?,
-            Err(_) => return Err(io::Error::other("a shard thread panicked")),
+        let outcome = thread.join().unwrap_or_else(|_| Err(io::Error::other("a shard thread panicked")));
+        if result.is_ok() {
+            result = outcome;
         }
     }
-    Ok(())
+    if let Some(upgrader) = &config.upgrader {
+        upgrader.stopped();
+    }
+    result
+}
+
+/// Take the listeners handed to this process: they must be on the configured
+/// port (port 0 takes whatever came), and there must be as many as this
+/// platform wants — missing ones are bound beside them.
+fn adopt_listeners(config: &ShardConfig, mut listeners: Vec<TcpListener>) -> io::Result<Vec<TcpListener>> {
+    let addr = listeners[0].local_addr()?;
+    for listener in &listeners {
+        let port = listener.local_addr()?.port();
+        if config.addr.port() != 0 && port != config.addr.port() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("the inherited socket listens on port {port}, but this server is configured for {}", config.addr),
+            ));
+        }
+    }
+    let wanted = if sys::supports_reuseport() && !(config.place_connections && !sys::balances_reuseport()) {
+        config.shards
+    } else {
+        1
+    };
+    while listeners.len() < wanted {
+        listeners.push(sys::bind_listener(addr, config.backlog, true)?);
+    }
+    Ok(listeners)
+}
+
+/// Deal `listeners` out to `shards` shards: the first to shard 0, and so on,
+/// wrapping when there are more listeners than shards (a predecessor that ran
+/// more) — every inherited socket must have a shard accepting from it, or the
+/// connections the kernel queues on it wait forever.
+fn distribute(listeners: Vec<TcpListener>, shards: usize) -> Vec<Vec<TcpListener>> {
+    let mut out: Vec<Vec<TcpListener>> = (0..shards.max(1)).map(|_| Vec::new()).collect();
+    let n = out.len();
+    for (i, listener) in listeners.into_iter().enumerate() {
+        out[i % n].push(listener);
+    }
+    out
 }
 
 /// The body of one shard thread: pin, build an executor, accept until told to
@@ -356,11 +424,12 @@ where
 #[allow(clippy::too_many_arguments)]
 fn shard_main<I, F, Fut>(
     index: usize,
-    listener: Option<TcpListener>,
+    listeners: Vec<TcpListener>,
     placement: Placement,
     mut inbox: MailboxReceiver<Handoff>,
     config: ShardConfig,
     shutdown: Shutdown,
+    readiness: Arc<Readiness>,
     init: I,
     handler: F,
 ) -> io::Result<()>
@@ -382,7 +451,7 @@ where
 
     let executor = Executor::new()?;
     executor.block_on(async move {
-        let listener = listener.map(AsyncTcpListener::from_std).transpose()?;
+        let mut listeners = listeners.into_iter().map(AsyncTcpListener::from_std).collect::<io::Result<Vec<_>>>()?;
         if index == 0 {
             log_io_driver();
         }
@@ -404,7 +473,7 @@ where
                 rt_core::spawn(handler(stream));
             }
         };
-        let serve = Rc::new(serve);
+        let serve: Rc<dyn Fn(AsyncTcpStream)> = Rc::new(serve);
         // Connections other shards placed here.
         placement.publish(index, Arc::clone(&connections));
         {
@@ -424,12 +493,51 @@ where
                 // from now on gets it back and serves it itself.
             });
         }
-        let Some(mut listener) = listener else {
+        // Registered and about to accept: a predecessor waiting to step down
+        // may, once every shard has got here.
+        readiness.shard_accepting();
+        if listeners.is_empty() {
             // No listener of our own (macOS/Windows: shard 0 accepts for all):
             // serve what is placed here until told to stop.
             let _ = rt_core::until_shutdown(&shutdown, std::future::pending::<()>()).await;
             return finish(index, &config).await;
-        };
+        }
+        // More listeners than shards (inherited from a predecessor that ran
+        // more): the extra ones accept in tasks of their own.
+        let first = listeners.remove(0);
+        for extra in listeners {
+            let accepting = Accepting { index, config: config.clone(), shutdown: shutdown.clone(), placement: placement.clone(), serve: Rc::clone(&serve) };
+            rt_core::spawn(async move {
+                if let Err(e) = accepting.run(extra).await {
+                    kernway_log::warn!(target: "rt_net", "shard {index} stopped accepting on an inherited socket: {e}");
+                }
+            });
+        }
+        let accepting = Accepting { index, config: config.clone(), shutdown: shutdown.clone(), placement, serve };
+        accepting.run(first).await?;
+        if let Some(upgrader) = &config.upgrader {
+            // Not accepting any more: an upgrade from here on has nothing to
+            // hand over, and the port closes with this shard's socket.
+            upgrader.stopped();
+        }
+        finish(index, &config).await
+    })?
+}
+
+/// One listener's accept loop on a shard.
+struct Accepting {
+    index: usize,
+    config: ShardConfig,
+    shutdown: Shutdown,
+    placement: Placement,
+    serve: Rc<dyn Fn(AsyncTcpStream)>,
+}
+
+impl Accepting {
+    /// Accept until shutdown, then close the listening socket.
+    async fn run(self, mut listener: AsyncTcpListener) -> io::Result<()> {
+        let Self { index, config, shutdown, placement, serve } = self;
+        let connections = activity::connections();
         let mut backoff = EXHAUSTION_BACKOFF_MIN;
         let mut exhausted_since: Option<(Instant, u64)> = None;
         loop {
@@ -498,10 +606,11 @@ where
             }
         }
         // Close the listening socket before draining: a client that connects
-        // now must be refused outright, not accepted by a server on its way out.
+        // now must be refused outright, not accepted by a server on its way out
+        // (unless a successor holds the same socket and accepts it instead).
         drop(listener);
-        finish(index, &config).await
-    })?
+        Ok(())
+    }
 }
 
 /// Stop: close the listening socket (the caller's), then drain this shard.

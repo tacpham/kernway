@@ -87,6 +87,7 @@ to keep.
 | [0012](0012-scheduled-jobs.md) | Scheduled jobs — one shard runs them, cron in a real time zone, a lease across instances | Draft |
 | [0013](0013-application-events.md) | Application events — typed listeners on the publisher's shard; after-commit is after the await | Draft |
 | [0014](0014-io-backends.md) | I/O backends per platform — io_uring and native IOCP behind the same stream API, epoll/kqueue always there | Accepted |
+| [0015](0015-zero-downtime-upgrade.md) | Zero-downtime upgrade — hand the listening sockets to the next build on `SIGUSR2` | Accepted |
 
 ## The first two are different from the rest
 

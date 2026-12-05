@@ -36,6 +36,7 @@ mod placement;
 pub mod shard;
 pub mod stream;
 pub mod sys;
+pub mod upgrade;
 #[cfg(unix)]
 pub mod unix;
 #[cfg(windows)]
@@ -53,4 +54,5 @@ pub use stream::AsyncTcpStream;
 pub use unix::AsyncUnixStream;
 #[cfg(windows)]
 pub use pipe::AsyncNamedPipe;
-pub use sys::{balances_reuseport, supports_reuseport};
+pub use sys::{balances_reuseport, supports_reuseport, supports_upgrade};
+pub use upgrade::Upgrader;

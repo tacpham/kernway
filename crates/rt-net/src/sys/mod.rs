@@ -37,6 +37,63 @@ pub fn bind_listener(addr: SocketAddr, backlog: i32, reuseport: bool) -> io::Res
     imp::bind_listener(addr, backlog, reuseport)
 }
 
+/// Whether this platform can hand its listeners to a new process
+/// ([`Upgrader`](crate::Upgrader), KEP-0015).
+pub fn supports_upgrade() -> bool {
+    imp::SUPPORTS_UPGRADE
+}
+
+/// Own `fd`, which must be a listening TCP socket left open in this process.
+pub(crate) fn adopt_listener(fd: i32) -> io::Result<TcpListener> {
+    imp::adopt_listener(fd)
+}
+
+/// Own `fd`, the readiness pipe a predecessor passed.
+pub(crate) fn adopt_pipe(fd: i32) -> io::Result<std::fs::File> {
+    imp::adopt_pipe(fd)
+}
+
+/// A pipe for readiness: the read end here, the write end for a child.
+pub(crate) fn pipe() -> io::Result<(std::fs::File, Descriptor)> {
+    imp::pipe()
+}
+
+/// What [`pipe`] hands a child: a descriptor this process owns.
+#[cfg(unix)]
+pub(crate) type Descriptor = std::os::fd::OwnedFd;
+#[cfg(not(unix))]
+pub(crate) type Descriptor = std::fs::File;
+
+/// The number a child sees for `fd` (the same one: `fork` keeps numbers).
+#[cfg(unix)]
+pub(crate) fn raw(fd: &impl std::os::fd::AsRawFd) -> i32 {
+    fd.as_raw_fd()
+}
+#[cfg(not(unix))]
+pub(crate) fn raw<T>(_fd: &T) -> i32 {
+    -1
+}
+
+/// Start `command` with the descriptors in `keep` open in the child alone.
+pub(crate) fn spawn_keeping(command: &mut std::process::Command, keep: Vec<i32>) -> io::Result<std::process::Child> {
+    imp::spawn_keeping(command, keep)
+}
+
+/// This process's parent.
+pub(crate) fn parent_pid() -> u32 {
+    imp::parent_pid()
+}
+
+/// Ask `pid` to stop (`SIGTERM`).
+pub(crate) fn terminate(pid: u32) {
+    imp::terminate(pid)
+}
+
+/// Tell systemd something (`sd_notify(3)`), on the socket it named.
+pub(crate) fn sd_notify(socket: &std::ffi::OsStr, message: &str) -> io::Result<()> {
+    imp::sd_notify(socket, message)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -78,6 +135,27 @@ mod tests {
             bind_listener(addr, 128, false).is_err(),
             "without SO_REUSEPORT the port is exclusive"
         );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn only_a_listening_tcp_socket_is_adopted_and_a_refused_one_stays_open() {
+        use std::os::fd::{AsRawFd, IntoRawFd};
+        let listener = bind_listener("127.0.0.1:0".parse().unwrap(), 128, false).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let adopted = adopt_listener(listener.try_clone().unwrap().into_raw_fd()).unwrap();
+        assert_eq!(adopted.local_addr().unwrap(), addr);
+
+        let client = std::net::TcpStream::connect(addr).unwrap();
+        let (server_side, _) = listener.accept().unwrap();
+        let file = std::fs::File::open(std::env::current_exe().unwrap()).unwrap();
+        for fd in [client.as_raw_fd(), server_side.as_raw_fd(), file.as_raw_fd()] {
+            let err = adopt_listener(fd).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{err}");
+            // SAFETY: only reads the flags of a descriptor still owned above.
+            assert!(unsafe { libc::fcntl(fd, libc::F_GETFD) } >= 0, "a refused descriptor is left open");
+        }
+        assert!(adopt_listener(-1).is_err());
     }
 
     #[test]

@@ -170,3 +170,157 @@ fn set_sin6_len(raw: &mut libc::sockaddr_in6) {
     target_os = "openbsd"
 )))]
 fn set_sin6_len(_raw: &mut libc::sockaddr_in6) {}
+
+// --- Zero-downtime upgrade (KEP-0015) ---------------------------------------
+
+pub(super) const SUPPORTS_UPGRADE: bool = true;
+
+/// Take ownership of `fd`, a listening TCP socket a predecessor or systemd
+/// left open in this process. Refused, and left alone, unless it is one: a
+/// number pointing at a file or a connected socket must not be turned into a
+/// listener and closed under whoever owns it.
+pub(super) fn adopt_listener(fd: i32) -> io::Result<TcpListener> {
+    let not_listener = |why: &str| io::Error::new(io::ErrorKind::InvalidInput, format!("inherited descriptor {fd}: {why}"));
+    // SAFETY: `F_GETFD` only reads a descriptor's flags; a bad number is EBADF.
+    if fd < 0 || unsafe { libc::fcntl(fd, libc::F_GETFD) } < 0 {
+        return Err(not_listener("not an open descriptor"));
+    }
+    if getsockopt_int(fd, libc::SOL_SOCKET, libc::SO_TYPE).ok() != Some(libc::SOCK_STREAM) {
+        return Err(not_listener("not a stream socket"));
+    }
+    match getsockopt_int(fd, libc::SOL_SOCKET, libc::SO_ACCEPTCONN) {
+        // Any non-zero value: Linux answers 1, some BSDs the option's bit.
+        Ok(0) => return Err(not_listener("not listening")),
+        Ok(_) => {}
+        // macOS cannot answer the question: settle for bound and unconnected.
+        Err(e) if e.raw_os_error() == Some(libc::ENOPROTOOPT) => {
+            if !bound_unconnected(fd) {
+                return Err(not_listener("not a bound, unconnected socket"));
+            }
+        }
+        Err(_) => return Err(not_listener("not listening")),
+    }
+    set_cloexec(fd)?;
+    // SAFETY: checked above to be an open, listening stream socket, which
+    // nothing else in this process owns: it was passed to us to take.
+    let listener = TcpListener::from(unsafe { OwnedFd::from_raw_fd(fd) });
+    match listener.local_addr() {
+        Ok(_) => Ok(listener),
+        // A Unix-domain listener: give the number back untouched.
+        Err(_) => {
+            use std::os::fd::IntoRawFd;
+            let _ = listener.into_raw_fd();
+            Err(not_listener("not a TCP socket"))
+        }
+    }
+}
+
+/// Take ownership of the write end of the readiness pipe a predecessor passed.
+pub(super) fn adopt_pipe(fd: i32) -> io::Result<std::fs::File> {
+    // SAFETY: as in `adopt_listener`, the descriptor is checked to be open first.
+    if fd < 0 || unsafe { libc::fcntl(fd, libc::F_GETFD) } < 0 {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("inherited descriptor {fd}: not open")));
+    }
+    set_cloexec(fd)?;
+    // SAFETY: open, and passed to this process for it alone to write and close.
+    Ok(std::fs::File::from(unsafe { OwnedFd::from_raw_fd(fd) }))
+}
+
+/// Bound to a port, connected to nobody: what a listener looks like where
+/// `SO_ACCEPTCONN` cannot be read.
+fn bound_unconnected(fd: i32) -> bool {
+    // SAFETY: `sockaddr_storage` is plain data, large enough for any address;
+    // `len` tells the kernel its size.
+    let mut addr: libc::sockaddr_storage = unsafe { mem::zeroed() };
+    let mut len = mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+    // SAFETY: as above; the kernel writes at most `len` bytes.
+    let peer = unsafe { libc::getpeername(fd, std::ptr::addr_of_mut!(addr).cast(), &mut len) };
+    if peer == 0 || io::Error::last_os_error().raw_os_error() != Some(libc::ENOTCONN) {
+        return false;
+    }
+    let mut len = mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+    // SAFETY: as above.
+    unsafe { libc::getsockname(fd, std::ptr::addr_of_mut!(addr).cast(), &mut len) == 0 }
+}
+
+fn getsockopt_int(fd: i32, level: i32, name: i32) -> io::Result<libc::c_int> {
+    let mut value: libc::c_int = 0;
+    let mut len = mem::size_of::<libc::c_int>() as libc::socklen_t;
+    // SAFETY: `value` and `len` are live for the call and `len` is its size.
+    let rc = unsafe { libc::getsockopt(fd, level, name, std::ptr::addr_of_mut!(value).cast(), &mut len) };
+    if rc < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(value)
+}
+
+/// A pipe whose ends both close on exec (the one the child needs is opened
+/// up for it alone, in [`spawn_keeping`]).
+pub(super) fn pipe() -> io::Result<(std::fs::File, OwnedFd)> {
+    let mut fds = [0 as libc::c_int; 2];
+    // SAFETY: `fds` has room for the two descriptors `pipe` writes.
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: both were just created and belong to nobody else.
+    let (read, write) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+    set_cloexec(fds[0])?;
+    set_cloexec(fds[1])?;
+    Ok((std::fs::File::from(read), write))
+}
+
+/// Start `command` with `keep` still open in the child — and only in the
+/// child: they stay close-on-exec here, so no other process this one starts
+/// inherits them.
+pub(super) fn spawn_keeping(command: &mut std::process::Command, keep: Vec<i32>) -> io::Result<std::process::Child> {
+    use std::os::unix::process::CommandExt;
+    // SAFETY: runs in the forked child before exec, where only async-signal-
+    // safe calls are allowed; `fcntl` is one, and `keep` is only read.
+    unsafe {
+        command.pre_exec(move || {
+            for &fd in &keep {
+                let flags = libc::fcntl(fd, libc::F_GETFD);
+                if flags < 0 || libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+            Ok(())
+        });
+    }
+    command.spawn()
+}
+
+pub(super) fn parent_pid() -> u32 {
+    // SAFETY: `getppid` cannot fail.
+    unsafe { libc::getppid() as u32 }
+}
+
+pub(super) fn terminate(pid: u32) {
+    // SAFETY: a signal to a child this process started and has not reaped.
+    unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+}
+
+/// Send `message` to systemd's notification socket (`sd_notify(3)`): a path,
+/// or on Linux an abstract name written `@name`.
+pub(super) fn sd_notify(socket: &std::ffi::OsStr, message: &str) -> io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::net::UnixDatagram;
+    let sock = UnixDatagram::unbound()?;
+    let bytes = socket.as_bytes();
+    if let Some(name) = bytes.strip_prefix(b"@") {
+        return send_abstract(&sock, name, message);
+    }
+    sock.send_to(message.as_bytes(), std::path::Path::new(socket)).map(drop)
+}
+
+#[cfg(target_os = "linux")]
+fn send_abstract(sock: &std::os::unix::net::UnixDatagram, name: &[u8], message: &str) -> io::Result<()> {
+    use std::os::linux::net::SocketAddrExt;
+    let addr = std::os::unix::net::SocketAddr::from_abstract_name(name)?;
+    sock.send_to_addr(message.as_bytes(), &addr).map(drop)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn send_abstract(_sock: &std::os::unix::net::UnixDatagram, _name: &[u8], _message: &str) -> io::Result<()> {
+    Err(io::Error::new(io::ErrorKind::Unsupported, "abstract socket names exist only on Linux"))
+}

@@ -43,7 +43,7 @@ mod fallback;
 use fallback as imp;
 
 mod signal;
-pub use signal::on_interrupt;
+pub use signal::{on_interrupt, on_upgrade_request};
 
 /// Pin the calling thread to `core`, so a shard's tasks, its reactor, and its
 /// socket buffers stay on one CPU's caches.

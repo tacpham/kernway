@@ -57,7 +57,7 @@ pub use mailbox::{mailbox, MailboxReceiver, MailboxSender, TryRecvError, TrySend
 pub use reactor::{Direction, Reactor, RecvPause};
 pub use shutdown::{until_shutdown, Shutdown, Until, Waiting};
 pub use state::{Counter, PerShard, SharedMap, Snapshot};
-pub use sys::{IoSource, default_shard_count, on_interrupt, pin_current_thread_to_core};
+pub use sys::{IoSource, default_shard_count, on_interrupt, on_upgrade_request, pin_current_thread_to_core};
 pub use task::TaskId;
 pub use time::{sleep, timeout, Elapsed};
 pub use watchdog::{watch_slow_polls, SlowPoll};

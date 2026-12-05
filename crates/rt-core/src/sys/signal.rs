@@ -66,6 +66,46 @@ mod imp {
         Ok(())
     }
 
+    /// Set by the `SIGUSR2` handler; the upgrade watcher clears it each time
+    /// it runs the callback, so the request can come again.
+    static UPGRADE: AtomicBool = AtomicBool::new(false);
+    static UPGRADE_INSTALLED: Once = Once::new();
+
+    extern "C" fn on_upgrade_signal(_signum: libc::c_int) {
+        UPGRADE.store(true, Ordering::Relaxed);
+    }
+
+    pub(super) fn on_upgrade_request(callback: impl Fn() + Send + 'static) -> io::Result<()> {
+        let mut result = Ok(());
+        let mut first = false;
+        UPGRADE_INSTALLED.call_once(|| {
+            first = true;
+            // SAFETY: as in `install`: the handler only stores one atomic.
+            let handler = on_upgrade_signal as *const () as libc::sighandler_t;
+            if unsafe { libc::signal(libc::SIGUSR2, handler) } == libc::SIG_ERR {
+                result = Err(io::Error::last_os_error());
+            }
+        });
+        result?;
+        if !first {
+            return Err(io::Error::new(io::ErrorKind::AlreadyExists, "an upgrade handler is already installed"));
+        }
+        std::thread::Builder::new()
+            .name("kernway-upgrade-signal".into())
+            .spawn(move || loop {
+                std::thread::sleep(POLL_INTERVAL);
+                if UPGRADE.swap(false, Ordering::Relaxed) {
+                    callback();
+                }
+            })?;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn raise_upgrade_for_test() {
+        UPGRADE.store(true, Ordering::Relaxed);
+    }
+
     /// Pretend a signal arrived — the only way to exercise the watcher without
     /// actually signalling the test runner's own process group.
     #[cfg(test)]
@@ -84,6 +124,10 @@ mod imp {
         Err(super::super::unsupported(
             "interrupt handling is not implemented on this platform",
         ))
+    }
+
+    pub(super) fn on_upgrade_request(_callback: impl Fn() + Send + 'static) -> io::Result<()> {
+        Err(super::super::unsupported("upgrade signals are not implemented on this platform"))
     }
 }
 
@@ -105,6 +149,22 @@ pub fn on_interrupt(callback: impl FnOnce() + Send + 'static) -> io::Result<()> 
     imp::on_interrupt(callback)
 }
 
+/// Call `callback` on a dedicated thread each time the process is asked to
+/// upgrade itself (`SIGUSR2`, as nginx and others use it) — typically
+/// [`Upgrader::upgrade`](../rt_net/struct.Upgrader.html), then a shutdown
+/// once the successor accepts (KEP-0015).
+///
+/// The callback may block (an upgrade waits for its successor); requests that
+/// arrive meanwhile fold into one more run after it returns. One handler per
+/// process: a second call is refused with
+/// [`io::ErrorKind::AlreadyExists`].
+///
+/// # Portability
+/// Unix only, like [`on_interrupt`].
+pub fn on_upgrade_request(callback: impl Fn() + Send + 'static) -> io::Result<()> {
+    imp::on_upgrade_request(callback)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -124,6 +184,23 @@ mod tests {
         imp::raise_for_test();
         rx.recv_timeout(Duration::from_secs(5))
             .expect("the watcher never observed the interrupt");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn every_upgrade_request_runs_the_callback_and_only_one_handler_installs() {
+        let (tx, rx) = mpsc::channel();
+        on_upgrade_request(move || {
+            let _ = tx.send(());
+        })
+        .unwrap();
+        for _ in 0..2 {
+            imp::raise_upgrade_for_test();
+            rx.recv_timeout(Duration::from_secs(5)).expect("the watcher never ran the callback");
+        }
+        assert!(rx.recv_timeout(Duration::from_millis(200)).is_err(), "one run per request");
+        let err = on_upgrade_request(|| {}).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
     }
 
     #[test]
