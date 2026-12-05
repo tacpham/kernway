@@ -8,8 +8,10 @@
 //!
 //! ```properties
 //! # a single-node app that keeps its bans and sessions across a restart, no server
-//! kernway.persist.dir = data          # <dir>/bans, <dir>/sessions, <dir>/activity
-//! kernway.persist.fsync = every-write # every-write | batched | never
+//! # <dir>/bans, <dir>/sessions, <dir>/activity
+//! kernway.persist.dir = data
+//! # every-write | batched | never
+//! kernway.persist.fsync = every-write
 //! kernway.bans.store = file
 //! kernway.session.store = file
 //! kernway.activity.store = memory

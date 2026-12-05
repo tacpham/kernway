@@ -356,7 +356,8 @@ at once.
 ### Configuration (KEP-0007)
 
 ```properties
-kernway.schema.mode = apply              # apply | plan | off
+# apply | plan | off
+kernway.schema.mode = apply
 kernway.schema.lock-timeout-secs = 60
 kernway.schema.allow-destructive =       # comma-separated kind:object list
 kernway.schema.ignore-tables =           # tables in the database the file does not own

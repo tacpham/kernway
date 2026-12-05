@@ -30,8 +30,10 @@ the old server goes on serving. An app that migrates a schema or warms caches
 at startup can allow more, and the drain can be lengthened for long requests:
 
 ```properties
-server.upgrade.ready_timeout = 3m   # KW_SERVER__UPGRADE__READY_TIMEOUT
-server.drain_timeout = 120s         # KW_SERVER__DRAIN_TIMEOUT
+# KW_SERVER__UPGRADE__READY_TIMEOUT
+server.upgrade.ready_timeout = 3m
+# KW_SERVER__DRAIN_TIMEOUT
+server.drain_timeout = 120s
 ```
 
 (`KernwayApp::builder().upgrade_ready_timeout(..)` / `.drain_timeout(..)` win
@@ -100,11 +102,14 @@ it goes:
 
 ```properties
 app.name       = myapp
-app.include    = static, db          # `from:to` renames: crates/web/static:static
+# `from:to` renames: crates/web/static:static
+app.include    = static, db
 app.port       = 8080
-app.check      = --check             # run in the new release before it is switched to
+# run in the new release before it is switched to
+app.check      = --check
 app.ready-path = /health
-build.docker-image = rust:1-bookworm # build for Linux from any machine
+# build for Linux from any machine
+build.docker-image = rust:1-bookworm
 group.prod.hosts = deploy@203.0.113.10, deploy@203.0.113.11
 ```
 

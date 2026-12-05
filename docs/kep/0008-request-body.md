@@ -263,9 +263,12 @@ The three bounds load from `application.properties` (KEP-0007), so deployment
 does not require a recompile, with the builder methods overriding:
 
 ```
-kernway.upload.max-size        = 4GiB     # → max_upload_size (413 ceiling)
-kernway.upload.buffer-limit    = 1MiB     # → max_inmemory_body (memory/disk boundary)
-kernway.upload.temp-dir        = /var/tmp # → temp_dir
+# → max_upload_size (413 ceiling)
+kernway.upload.max-size        = 4GiB
+# → max_inmemory_body (memory/disk boundary)
+kernway.upload.buffer-limit    = 1MiB
+# → temp_dir
+kernway.upload.temp-dir        = /var/tmp
 ```
 
 Sizes accept a plain byte count or a `KiB`/`MiB`/`GiB` suffix. Absent keys keep

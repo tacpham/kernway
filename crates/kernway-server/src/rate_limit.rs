@@ -41,10 +41,13 @@
 //! without a rebuild:
 //!
 //! ```properties
-//! kernway.ratelimit.requests        = 100     # sustained requests per period
+//! # sustained requests per period
+//! kernway.ratelimit.requests        = 100
 //! kernway.ratelimit.period-secs     = 60
-//! kernway.ratelimit.burst           = 200     # optional; defaults to `requests`
-//! kernway.ratelimit.ban-after       = 30      # optional; throttles before an auto-ban
+//! # optional; defaults to `requests`
+//! kernway.ratelimit.burst           = 200
+//! # optional; throttles before an auto-ban
+//! kernway.ratelimit.ban-after       = 30
 //! kernway.ratelimit.trusted-proxies = 10.0.0.1,10.0.0.2
 //! ```
 

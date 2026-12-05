@@ -13,15 +13,17 @@
 //! | [`max_spool_bytes_total`](ServerLimits::max_spool_bytes_total) | many large uploads filling the disk together | `503`, close |
 //!
 //! Read from `server.limits.*` in the application config (keys use `_`, so a
-//! `KW_SERVER_LIMITS_HEAD_TIMEOUT` environment variable can override them), or
+//! `KW_SERVER__LIMITS__HEAD_TIMEOUT` environment variable can override them), or
 //! set in code with [`AppBuilder::limits`](crate::AppBuilder::limits).
 //!
 //! ```properties
 //! server.limits.head_timeout=10s
 //! server.limits.body_min_rate=1024
-//! server.limits.request_timeout=60s     # "off" disables
+//! # "off" disables
+//! server.limits.request_timeout=60s
 //! server.limits.write_timeout=30s
-//! server.limits.max_connections=10000   # per shard
+//! # per shard
+//! server.limits.max_connections=10000
 //! server.limits.max_spool_bytes_total=8589934592
 //! ```
 
