@@ -107,6 +107,7 @@
 pub mod db;
 pub mod error;
 pub mod fields;
+pub mod idempotency;
 pub mod layer;
 pub mod plugin;
 pub mod request;

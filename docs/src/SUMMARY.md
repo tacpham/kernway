@@ -18,6 +18,8 @@
 - [Layered Architecture](guides/layered-architecture.md)
 - [Building a REST API](guides/rest-api.md)
 - [Database Access](guides/database.md)
+- [Background Jobs](guides/background-jobs.md)
+- [Idempotent Requests](guides/idempotency.md)
 - [Caching (Redis)](guides/caching.md)
 - [Authentication & Authorization](guides/authentication.md)
 - [Validation](guides/validation.md)

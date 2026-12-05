@@ -1083,6 +1083,7 @@ version = "0.1.0"
 dependencies = [
  "flate2",
  "kernway-codec",
+ "kernway-core",
  "kernway-events",
  "kernway-orm-core",
  "kernway-orm-macro",
@@ -1122,6 +1123,7 @@ name = "kernway-orm-postgres"
 version = "0.1.0"
 dependencies = [
  "kernway-codec",
+ "kernway-core",
  "kernway-orm-core",
  "kernway-orm-macro",
  "kernway-orm-sql",
@@ -1138,6 +1140,7 @@ dependencies = [
 name = "kernway-orm-sql"
 version = "0.1.0"
 dependencies = [
+ "kernway-core",
  "kernway-events",
  "kernway-log",
  "kernway-orm-core",
@@ -1151,6 +1154,7 @@ dependencies = [
  "kernway-wire",
  "md-5",
  "rt-core",
+ "rt-net",
  "serde",
  "serde_json",
 ]
@@ -1160,6 +1164,7 @@ name = "kernway-orm-sqlite"
 version = "0.1.0"
 dependencies = [
  "cc",
+ "kernway-core",
  "kernway-events",
  "kernway-orm-core",
  "kernway-orm-macro",
@@ -1266,6 +1271,7 @@ version = "0.1.0"
 dependencies = [
  "criterion",
  "di-core",
+ "kernway-codec",
  "kernway-compress",
  "kernway-config",
  "kernway-core",

@@ -90,6 +90,7 @@ to keep.
 | [0014](0014-io-backends.md) | I/O backends per platform — io_uring and native IOCP behind the same stream API, epoll/kqueue always there | Accepted |
 | [0015](0015-zero-downtime-upgrade.md) | Zero-downtime upgrade — hand the listening sockets to the next build on `SIGUSR2` | Accepted |
 | [0016](0016-release-deploy-dev-reload.md) | Releases — package, deploy, roll back, and reload in development | Draft |
+| [0017](0017-durable-jobs.md) | Durable jobs — a queue in the app's own database, enqueued in the transaction | Draft |
 
 ## The first two are different from the rest
 

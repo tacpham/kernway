@@ -45,6 +45,14 @@ pub use job_lock::SqlJobLock;
 pub mod outbox;
 #[cfg(feature = "outbox")]
 pub use outbox::{Outbox, RelayReport};
+#[cfg(feature = "idempotency")]
+pub mod idempotency;
+#[cfg(feature = "idempotency")]
+pub use idempotency::SqlIdempotencyStore;
+#[cfg(feature = "jobs")]
+pub mod jobs;
+#[cfg(feature = "jobs")]
+pub use jobs::{Enqueue, JobContext, JobError, JobId, JobOptions, JobState, JobStatus, Jobs, QueueCounts};
 pub use db::DbCursor;
 pub use raw::{CallArg, CallResult, ColumnInfo, OutKind, Outcome, Rows, ServerCursor, Value};
 

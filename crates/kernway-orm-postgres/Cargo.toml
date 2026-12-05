@@ -28,8 +28,9 @@ default = []
 postgres = ["md5", "kernway-tls", "kernway-wire", "kernway-orm-sql", "rt-core", "rt-net"]
 
 [dev-dependencies]
+kernway-core      = { workspace = true }
 kernway-orm-macro = { workspace = true }
-kernway-orm-sql   = { workspace = true, features = ["conformance", "sqllogictest"] }
+kernway-orm-sql   = { workspace = true, features = ["conformance", "sqllogictest", "jobs", "idempotency"] }
 rt-core           = { workspace = true }
 
 [lints]

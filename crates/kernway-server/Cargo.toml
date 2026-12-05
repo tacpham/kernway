@@ -7,6 +7,7 @@ license.workspace    = true
 
 [dependencies]
 kernway-core     = { workspace = true }
+kernway-codec    = { workspace = true, features = ["digest"] } # Idempotency-Key hashing (SHA-256)
 kernway-http     = { workspace = true }
 kernway-static   = { workspace = true }
 kernway-web      = { workspace = true }   # Path/Json/Query/Validated for typed args

@@ -136,6 +136,8 @@ pub struct AppBuilder {
     shard_init: Option<ShardInit>,
     /// Scheduled jobs, run on shard 0 (KEP-0012).
     scheduler: kernway_scheduler::Scheduler,
+    /// Long-running services started once per process, on shard 0 (`background`).
+    background: Vec<Background>,
     /// Application event listeners (KEP-0013); the bus becomes a bean at `build`.
     events: Option<kernway_events::EventBusBuilder>,
     /// A bus supplied whole ([`event_bus`](Self::event_bus)).
@@ -150,6 +152,9 @@ type BeanOverride = Box<dyn FnOnce(&mut AppContext)>;
 type PanicFn = Box<dyn Fn(&str) -> Response + Send + Sync>;
 /// A per-shard start hook (`on_shard_start`), given the shard index.
 type ShardInit = Arc<dyn Fn(usize) + Send + Sync>;
+/// A service started once per process (`background`): its name, and what makes
+/// its future from the app's shutdown signal.
+type Background = (String, Arc<dyn Fn(Shutdown) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()>>> + Send + Sync>);
 
 impl AppBuilder {
     /// Start a builder with the defaults: `0.0.0.0:8080`, one shard per
@@ -185,6 +190,7 @@ impl AppBuilder {
             panic_handler: None,
             shard_init: None,
             scheduler: kernway_scheduler::Scheduler::new(),
+            background: Vec::new(),
             events: Some(kernway_events::EventBus::builder()),
             bus: None,
         }
@@ -242,6 +248,24 @@ impl AppBuilder {
         Fut: std::future::Future<Output = Result<(), String>> + 'static,
     {
         self.scheduler = self.scheduler.cron(name, schedule, job);
+        self
+    }
+
+    /// Run a long-lived service once per process — on shard 0, like the
+    /// scheduler — for as long as the app runs: a durable-job worker
+    /// (`kernway_orm_sql::Jobs::run`), a queue consumer. `service` gets the app's
+    /// shutdown signal and should stop taking new work when it fires; work it must
+    /// finish holds an `rt_net::track_background()` guard, which the drain waits for.
+    ///
+    /// ```rust,ignore
+    /// .background("jobs", move |stop| jobs.clone().run(stop))
+    /// ```
+    pub fn background<F, Fut>(mut self, name: &str, service: F) -> Self
+    where
+        F: Fn(Shutdown) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = ()> + 'static,
+    {
+        self.background.push((name.to_string(), Arc::new(move |stop| Box::pin(service(stop)))));
         self
     }
 
@@ -740,6 +764,7 @@ impl AppBuilder {
             }),
             shard_init: self.shard_init,
             scheduler: std::mem::take(&mut self.scheduler),
+            background: std::mem::take(&mut self.background),
             #[cfg(feature = "tls")]
             tls,
         }
@@ -954,6 +979,7 @@ pub struct KernwayApp {
     pub(crate) conn: Arc<ConnConfig>,
     shard_init: Option<ShardInit>,
     scheduler: kernway_scheduler::Scheduler,
+    background: Vec<Background>,
     #[cfg(feature = "tls")]
     tls: Option<crate::tls::TlsSource>,
 }
@@ -1045,7 +1071,7 @@ impl KernwayApp {
     /// This is what an app that already owns its own signal handling wants, and
     /// what tests want: installing a process-wide handler from a test would
     /// change how the whole test binary responds to Ctrl+C.
-    pub fn run_until_shutdown(self) -> io::Result<()> {
+    pub fn run_until_shutdown(mut self) -> io::Result<()> {
         let addr: SocketAddr = self.addr.parse().map_err(|e| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -1103,10 +1129,15 @@ impl KernwayApp {
         // The scheduler runs on shard 0 only: one per process, not one per core.
         let scheduler = Arc::new(std::sync::Mutex::new((!self.scheduler.is_empty()).then(|| self.scheduler.clone())));
         let scheduler_stop = self.shutdown.clone();
+        let background = Arc::new(std::sync::Mutex::new(std::mem::take(&mut self.background)));
         let init = move |index: usize| {
             if index == 0 {
                 if let Some(jobs) = scheduler.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() {
                     rt_core::spawn(jobs.run(scheduler_stop.clone()));
+                }
+                for (name, service) in std::mem::take(&mut *background.lock().unwrap_or_else(std::sync::PoisonError::into_inner)) {
+                    kernway_log::debug!(target: "kernway_server", "background service {name} started");
+                    rt_core::spawn(service(scheduler_stop.clone()));
                 }
             }
             if let Some(init) = &shard_init {

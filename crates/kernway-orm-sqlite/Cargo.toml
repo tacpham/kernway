@@ -19,8 +19,9 @@ serde_json       = { workspace = true }
 cc = "1"
 
 [dev-dependencies]
+kernway-core      = { workspace = true }
 kernway-orm-macro = { workspace = true }
-kernway-orm-sql   = { workspace = true, features = ["conformance", "sqllogictest", "job-lock", "outbox"] }
+kernway-orm-sql   = { workspace = true, features = ["conformance", "sqllogictest", "job-lock", "outbox", "jobs", "idempotency"] }
 rt-core           = { workspace = true }
 kernway-scheduler = { workspace = true }
 kernway-events    = { workspace = true }

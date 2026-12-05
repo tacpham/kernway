@@ -75,6 +75,7 @@ pub mod extract;
 pub mod limits;
 // Liveness / readiness endpoints.
 pub mod health;
+pub mod idempotency;
 /// Synchronous middleware chain and the built-in layers.
 pub mod middleware;
 /// `Multipart` — a `multipart/form-data` request body (RFC 7578).
@@ -137,6 +138,7 @@ pub use cross_origin::{Corp, CrossOriginIsolation};
 pub use csrf::CsrfProtection;
 pub use kernway_security::SecurityHeaders;
 pub use rate_limit::RateLimit;
+pub use idempotency::{Idempotency, MemoryIdempotencyStore};
 pub use security::{Access, HttpSecurity, SecurityLayer};
 // Typed argument extraction + the extractors, re-exported so `#[controller]` method
 // params (`id: Path<u64>`, `body: Validated<T>`) reference only `::kernway_server::`.

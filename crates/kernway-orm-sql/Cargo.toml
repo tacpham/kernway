@@ -21,6 +21,11 @@ kernway-scheduler = { workspace = true, optional = true }
 # `Outbox` (feature `outbox`): durable events delivered to the event bus.
 kernway-events    = { workspace = true, optional = true }
 kernway-log       = { workspace = true, optional = true }
+# `Jobs` (feature `jobs`): a running job holds the shard's drain open.
+rt-net            = { workspace = true, optional = true }
+# `SqlIdempotencyStore` (feature `idempotency`): the store trait the server's
+# Idempotency middleware keeps keys in.
+kernway-core      = { workspace = true, optional = true }
 
 [features]
 # The shared test suite every SQL backend must pass against a live database.
@@ -31,6 +36,10 @@ sqllogictest = ["md5", "rt-core"]
 job-lock = ["kernway-scheduler", "rt-core"]
 # `Outbox`: events written in the transaction, delivered to listeners by a job.
 outbox = ["kernway-events", "kernway-log", "rt-core"]
+# `Jobs`: durable background jobs in a table, enqueued in the transaction (KEP-0017).
+jobs = ["kernway-log", "rt-core", "rt-net"]
+# `SqlIdempotencyStore`: Idempotency-Key responses kept in the app's database.
+idempotency = ["kernway-core", "kernway-log", "rt-core"]
 
 [dev-dependencies]
 kernway-orm-macro = { workspace = true }
