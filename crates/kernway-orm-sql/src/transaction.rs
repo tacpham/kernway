@@ -24,9 +24,16 @@ fn finished() -> OrmError {
     OrmError::Transaction("transaction already finished".into())
 }
 
-/// A live transaction handle over a `C` connection.
+/// A live transaction handle over a `C` connection. A clone is another handle
+/// on the same transaction (to hand to a callee that takes it by value).
 pub struct SqlTx<C: SqlConnect> {
     conn: SharedConn<C>,
+}
+
+impl<C: SqlConnect> Clone for SqlTx<C> {
+    fn clone(&self) -> Self {
+        Self { conn: Rc::clone(&self.conn) }
+    }
 }
 
 #[allow(clippy::await_holding_refcell_ref)] // one statement at a time on the transaction's connection

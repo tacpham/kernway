@@ -91,6 +91,7 @@ to keep.
 | [0015](0015-zero-downtime-upgrade.md) | Zero-downtime upgrade — hand the listening sockets to the next build on `SIGUSR2` | Accepted |
 | [0016](0016-release-deploy-dev-reload.md) | Releases — package, deploy, roll back, and reload in development | Draft |
 | [0017](0017-durable-jobs.md) | Durable jobs — a queue in the app's own database, enqueued in the transaction | Draft |
+| [0018](0018-edge-sync.md) | Edge ↔ cloud sync — an op log applied once and in order, with writer fencing | Draft |
 
 ## The first two are different from the rest
 

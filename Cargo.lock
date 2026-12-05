@@ -1323,6 +1323,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "kernway-sync"
+version = "0.1.0"
+dependencies = [
+ "kernway-codec",
+ "kernway-core",
+ "kernway-http-client",
+ "kernway-log",
+ "kernway-orm-core",
+ "kernway-orm-sql",
+ "kernway-orm-sqlite",
+ "kernway-server",
+ "rt-core",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "kernway-tls"
 version = "0.1.0"
 dependencies = [

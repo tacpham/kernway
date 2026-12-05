@@ -1,0 +1,28 @@
+[package]
+name        = "kernway-sync"
+description = "Kernway edge ↔ cloud sync — an op log written in the transaction, shipped and applied once, in order, with writer fencing (KEP-0018)"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+kernway-core        = { workspace = true }   # Request / Response for the hub's endpoints
+kernway-orm-core    = { workspace = true }
+kernway-orm-sql     = { workspace = true }
+kernway-http-client = { workspace = true }   # an edge pushes to and pulls from its hub
+kernway-log         = { workspace = true }
+kernway-codec       = { workspace = true, features = ["digest"] } # constant-time token check
+rt-core             = { workspace = true }
+serde               = { workspace = true }
+serde_json          = { workspace = true }
+
+[dev-dependencies]
+kernway-orm-sqlite  = { workspace = true }
+kernway-server      = { workspace = true }
+
+[lints]
+workspace = true

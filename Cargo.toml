@@ -39,6 +39,7 @@ members = [
     "crates/kernway-openapi",
     "crates/kernway-sse",
     "crates/kernway-scheduler",
+    "crates/kernway-sync",
     "crates/kernway-i18n",
     "crates/kernway-events",
     "crates/kernway-resilience",
@@ -179,6 +180,7 @@ kernway-orm-mongodb  = { path = "crates/kernway-orm-mongodb" }
 kernway-openapi      = { path = "crates/kernway-openapi" }
 kernway-sse          = { path = "crates/kernway-sse" }
 kernway-scheduler    = { path = "crates/kernway-scheduler" }
+kernway-sync         = { path = "crates/kernway-sync" }
 kernway-i18n         = { path = "crates/kernway-i18n" }
 kernway-events       = { path = "crates/kernway-events" }
 kernway-resilience   = { path = "crates/kernway-resilience" }
