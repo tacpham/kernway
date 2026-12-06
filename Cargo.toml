@@ -7,6 +7,7 @@ members = [
     "crates/di-core",
     "crates/di-macro",
     "crates/kernway-http",
+    "crates/kernway-h2",
     "crates/kernway-web",
     "crates/kernway-ws",
     "crates/kernway-htmx",
@@ -148,6 +149,7 @@ io-uring = "0.7"
 kernway-codec        = { path = "crates/kernway-codec" }
 kernway-core         = { path = "crates/kernway-core" }
 kernway-http         = { path = "crates/kernway-http" }
+kernway-h2           = { path = "crates/kernway-h2" }
 kernway-ws           = { path = "crates/kernway-ws" }
 kernway-web          = { path = "crates/kernway-web" }
 kernway-htmx         = { path = "crates/kernway-htmx" }
