@@ -134,7 +134,12 @@ server-side request timeout.
   PostgreSQL: done — a connection dropped with a request in flight sends `CancelRequest`
   (`a_statement_whose_future_is_dropped_is_cancelled_on_the_server`). MySQL: done — a
   connection dropped mid-command sends `KILL QUERY` from a side connection
-  (`a_query_whose_future_is_dropped_is_killed_on_the_server`). MSSQL: not yet.
+  (`a_query_whose_future_is_dropped_is_killed_on_the_server`). MSSQL: nothing to
+  send — SQL Server watches the socket for ATTENTION throughout a request and ends it
+  the moment the connection closes (measured: gone within milliseconds, a CPU-bound
+  join included; `a_statement_whose_future_is_dropped_stops_on_the_server`). An
+  ATTENTION sent from `Drop` was tried and changed nothing measurable, so it is not
+  shipped.
 - ~~A `grpc-timeout`/`deadline` header on Kernway's HTTP client, set from a `Deadline`.~~
   Not adopted for HTTP: no common HTTP client sends one (reqwest, Spring `RestClient` /
   `WebClient`, OkHttp, Go `net/http`) and no HTTP server reads one; deadlines travel on

@@ -191,6 +191,39 @@ fn command_timeouts_cancel_and_keep_the_connection() {
     });
 }
 
+// A WHERE on every row keeps the server from counting the join by arithmetic.
+const BUSY: &str = "SELECT COUNT_BIG(*) FROM sys.all_objects a CROSS JOIN sys.all_objects b CROSS JOIN sys.all_objects c WHERE CHECKSUM(a.name, b.name, c.name) = 42";
+
+#[test]
+fn a_statement_whose_future_is_dropped_stops_on_the_server() {
+    let Some(url) = env("KERNWAY_MSSQL_URL") else { return };
+    block(async move {
+        let mut c = connect(&url).await.unwrap();
+        let Value::Int(spid) = scalar(&mut c, "SELECT @@SPID").await else { panic!("no session id") };
+        let mut watcher = connect(&url).await.unwrap();
+        // A deadline drops the statement mid-flight, and the connection with it.
+        // SQL Server watches the socket for ATTENTION all along and ends the
+        // request the moment it closes: dropping the connection is the cancel
+        // (unlike PostgreSQL and MySQL, which need one sent).
+        let deadline = Duration::from_secs(2);
+        let started = Instant::now();
+        rt_core::spawn(async move {
+            let gave_up = rt_core::timeout(deadline, c.query_params(BUSY, &[])).await;
+            assert!(gave_up.is_err(), "the statement finished before the deadline");
+        });
+        // Left running, the join takes minutes.
+        let running = format!("SELECT COUNT(*) FROM sys.dm_exec_requests WHERE session_id = {spid}");
+        while scalar(&mut watcher, &running).await != Value::Int(1) {
+            assert!(started.elapsed() < deadline, "the statement never showed as running");
+            rt_core::sleep(Duration::from_millis(20)).await;
+        }
+        while scalar(&mut watcher, &running).await != Value::Int(0) {
+            assert!(started.elapsed() < deadline + Duration::from_secs(5), "the statement kept running after its future was dropped");
+            rt_core::sleep(Duration::from_millis(50)).await;
+        }
+    });
+}
+
 #[test]
 fn procedures_scripts_messages_and_errors() {
     let Some(url) = env("KERNWAY_MSSQL_URL") else { return };
