@@ -9,7 +9,7 @@ use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
 
-use kernway_tls::ktls::{IntoKernel, KernelTlsStream};
+use kernway_tls::ktls::IntoKernel;
 use kernway_tls::rustls::{self, ClientConnection, StreamOwned};
 use kernway_tls::{server_config, ServerIdentity, ServerTlsStream};
 use rt_net::ktls::{Cipher, Version};
@@ -77,38 +77,55 @@ const FILE_LEN: usize = 3 * 1024 * 1024 + 17;
 
 /// Serve one connection on a thread of its own: hand the session to the
 /// kernel, answer "ping" with "pong" + 100 KiB, send a file, then read until
-/// the client's close_notify. `Ok(false)`: the kernel kept nothing.
-fn serve(config: Arc<rustls::ServerConfig>, file: std::path::PathBuf) -> (SocketAddr, std::thread::JoinHandle<io::Result<bool>>) {
+/// the client's close_notify. Returns whether the kernel took the session,
+/// and whether the socket did completion I/O (io_uring), which keeps it in
+/// rustls — then the same exchange runs there.
+fn serve(config: Arc<rustls::ServerConfig>, file: std::path::PathBuf) -> (SocketAddr, std::thread::JoinHandle<io::Result<(bool, bool)>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let h = std::thread::spawn(move || {
         let (tcp, _) = listener.accept().unwrap();
         rt_core::Executor::new().unwrap().block_on(async move {
             let tcp = AsyncTcpStream::from_std(tcp)?;
+            let completion = tcp.is_completion();
             let tls = ServerTlsStream::accept_for_kernel(tcp, config).await?;
-            let mut k: KernelTlsStream = match tls.into_kernel() {
-                Ok(k) => k,
-                Err(IntoKernel::Kept(_)) => return Ok(false),
-                Err(IntoKernel::Lost(e)) => return Err(e),
-            };
-            let mut buf = [0u8; 4];
-            let mut got = 0;
-            while got < 4 {
-                let n = k.read(&mut buf[got..]).await?;
-                assert!(n > 0, "the pipelined request arrives through the kernel");
-                got += n;
+            let body = std::fs::read(&file)?;
+            match tls.into_kernel() {
+                Ok(mut k) => {
+                    let mut buf = [0u8; 4];
+                    let mut got = 0;
+                    while got < 4 {
+                        let n = k.read(&mut buf[got..]).await?;
+                        assert!(n > 0, "the pipelined request arrives through the kernel");
+                        got += n;
+                    }
+                    assert_eq!(&buf, b"ping");
+                    k.write_head_body(b"pong", &pattern(100 * 1024)).await?;
+                    let f = std::fs::File::open(&file)?;
+                    let mut sent = 0;
+                    while sent < FILE_LEN {
+                        sent += k.send_file(&f, sent as u64, FILE_LEN - sent).await?;
+                    }
+                    let mut rest = [0u8; 16];
+                    assert_eq!(k.read(&mut rest).await?, 0, "the client's close_notify is the end");
+                    k.close_now();
+                    Ok((true, completion))
+                }
+                Err(IntoKernel::Kept(mut tls)) => {
+                    let mut buf = [0u8; 4];
+                    let mut got = 0;
+                    while got < 4 {
+                        got += tls.read(&mut buf[got..]).await?;
+                    }
+                    assert_eq!(&buf, b"ping");
+                    tls.write_all_vectored(&[b"pong", &pattern(100 * 1024), &body]).await?;
+                    let mut rest = [0u8; 16];
+                    assert_eq!(tls.read(&mut rest).await?, 0);
+                    tls.close().await?;
+                    Ok((false, completion))
+                }
+                Err(IntoKernel::Lost(e)) => Err(e),
             }
-            assert_eq!(&buf, b"ping");
-            k.write_head_body(b"pong", &pattern(100 * 1024)).await?;
-            let f = std::fs::File::open(&file)?;
-            let mut sent = 0;
-            while sent < FILE_LEN {
-                sent += k.send_file(&f, sent as u64, FILE_LEN - sent).await?;
-            }
-            let mut rest = [0u8; 16];
-            assert_eq!(k.read(&mut rest).await?, 0, "the client's close_notify is the end");
-            k.close_now();
-            Ok(true)
         })?
     });
     (addr, h)
@@ -155,7 +172,8 @@ fn a_session_handed_to_the_kernel_talks_to_rustls_for_every_cipher_it_runs() {
             c.flush().unwrap();
             let mut end = [0u8; 1];
             assert_eq!(c.read(&mut end).unwrap(), 0, "{version:?} {cipher:?}: the server's close_notify");
-            assert!(server.join().unwrap().unwrap(), "{version:?} {cipher:?}: the kernel kept the session");
+            let (moved, completion) = server.join().unwrap().unwrap();
+            assert_eq!(moved, !completion, "{version:?} {cipher:?}: moved {moved}, completion I/O {completion}");
             ran += 1;
         }
     }

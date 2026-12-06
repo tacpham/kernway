@@ -18,9 +18,16 @@
 //! it as it is.
 //!
 //! The handshake runs on the connection's shard, bounded by
-//! [`ServerLimits::head_timeout`](crate::ServerLimits::head_timeout). Over TLS
-//! a file is sent and an upload received through user space (the bytes must be
-//! encrypted), so `sendfile` and `splice` are not used.
+//! [`ServerLimits::head_timeout`](crate::ServerLimits::head_timeout).
+//!
+//! On Linux the session then moves to the kernel (kernel TLS, KEP-0020) where
+//! it can: the kernel encrypts and decrypts the records, and a file goes out
+//! by `sendfile`, encrypted from the page cache. That needs the kernel's
+//! `tls` module (`modprobe tls`) and a cipher it runs; a session it cannot
+//! take stays with rustls, where files and uploads pass through user space.
+//! `server.tls.kernel = false` keeps every session with rustls. A
+//! [`ServerConfig`](kernway_tls::rustls::ServerConfig) built by hand moves only if it sets
+//! `enable_secret_extraction`.
 
 use std::io;
 use std::path::PathBuf;

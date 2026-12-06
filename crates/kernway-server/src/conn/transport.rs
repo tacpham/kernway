@@ -172,3 +172,46 @@ mod tls {
         }
     }
 }
+
+/// HTTP over a TLS session the kernel carries (KEP-0020): to us a TCP
+/// socket, `sendfile` included — the kernel encrypts the file's pages.
+#[cfg(all(feature = "tls", target_os = "linux"))]
+mod kernel_tls {
+    use super::{SocketAddr, Transport, UpgradedRead, UpgradedWrite};
+    use kernway_tls::ktls::KernelTlsStream;
+    use std::io;
+
+    impl Transport for KernelTlsStream {
+        async fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            KernelTlsStream::read(self, buf).await
+        }
+
+        async fn write_all(&mut self, buf: &[u8]) -> io::Result<()> {
+            KernelTlsStream::write_all(self, buf).await
+        }
+
+        async fn write_head_body(&mut self, head: &[u8], body: &[u8]) -> io::Result<()> {
+            KernelTlsStream::write_head_body(self, head, body).await
+        }
+
+        async fn send_file(&mut self, file: &std::fs::File, offset: u64, len: usize) -> io::Result<Option<usize>> {
+            match KernelTlsStream::send_file(self, file, offset, len).await {
+                Err(e) if e.kind() == io::ErrorKind::Unsupported => Ok(None),
+                other => other.map(Some),
+            }
+        }
+
+        fn shutdown_write(&mut self) {
+            self.close_now();
+        }
+
+        fn peer_addr(&self) -> Option<SocketAddr> {
+            self.get_ref().peer_addr().ok()
+        }
+
+        fn upgrade(self) -> Option<(Box<dyn UpgradedRead>, Box<dyn UpgradedWrite>)> {
+            // The kernel keeps encrypting and decrypting the socket's halves.
+            Transport::upgrade(self.into_inner())
+        }
+    }
+}

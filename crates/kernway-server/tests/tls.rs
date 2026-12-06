@@ -165,12 +165,18 @@ fn requests_keep_alive_uploads_and_downloads_pass_through_tls_intact() {
         let (status, body) = response(&mut tls);
         assert_eq!(status, "HTTP/1.1 200 OK");
         assert_eq!(String::from_utf8(body).unwrap(), format!("{} {}", up.len(), checksum(&up)));
-        // A file: no sendfile under TLS, but every byte arrives.
+        // A file: by sendfile where the kernel carries the session
+        // (KEP-0020), through user space otherwise; every byte arrives.
         tls.write_all(b"GET /file HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
         let (status, body) = response(&mut tls);
         assert_eq!(status, "HTTP/1.1 200 OK");
         assert!(body == file, "the download arrived corrupted ({} bytes)", body.len());
     });
+    // Where CI loaded the kernel's tls module, the session above went to it.
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("KW_EXPECT_KTLS").is_some() {
+        assert!(kernway_tls::ktls::sessions_moved() > 0, "no session moved to the kernel");
+    }
 }
 
 #[test]

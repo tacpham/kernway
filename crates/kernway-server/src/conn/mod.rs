@@ -35,6 +35,11 @@ pub(crate) struct ConnConfig {
     /// HTTP/2's settings, when it is on (KEP-0019).
     #[cfg(feature = "http2")]
     pub(crate) http2: Option<kernway_h2::Config>,
+    /// Hand TLS sessions to the kernel after the handshake where it can take
+    /// them (KEP-0020, Linux): `server.tls.kernel`, on by default.
+    #[cfg(feature = "tls")]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) kernel_tls: bool,
 }
 
 impl ConnConfig {
@@ -51,6 +56,8 @@ impl ConnConfig {
             dev: false,
             #[cfg(feature = "http2")]
             http2: Some(kernway_h2::Config::default()),
+            #[cfg(feature = "tls")]
+            kernel_tls: true,
         }
     }
 }

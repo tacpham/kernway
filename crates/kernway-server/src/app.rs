@@ -812,6 +812,8 @@ impl AppBuilder {
         }
         #[cfg(feature = "http2")]
         let http2 = http2_from_config(&config);
+        #[cfg(feature = "tls")]
+        let kernel_tls = !config.get_str("server.tls.kernel").is_some_and(|v| v.trim() == "false");
         let _ = self.context.register_instance::<Config>(Arc::new(config));
         // The application event bus (empty if no listener was added), as a bean.
         let bus = self.bus.take().or_else(|| self.events.take().map(kernway_events::EventBusBuilder::build));
@@ -907,6 +909,8 @@ impl AppBuilder {
                 dev: crate::dev::enabled(),
                 #[cfg(feature = "http2")]
                 http2,
+                #[cfg(feature = "tls")]
+                kernel_tls,
                 ..ConnConfig::new(self.keep_alive, self.file_chunk, self.upload, limits)
             }),
             shard_init: self.shard_init,
@@ -1299,6 +1303,9 @@ impl KernwayApp {
         let tls = self.tls.map(|source| source.resolve(http2)).transpose()?;
         #[cfg(feature = "tls")]
         let scheme = if tls.is_some() { "https" } else { "http" };
+        // Kernel TLS where this kernel and the TLS config allow it (KEP-0020).
+        #[cfg(all(feature = "tls", target_os = "linux"))]
+        let kernel_tls = self.conn.kernel_tls && tls.as_deref().is_some_and(kernway_tls::ktls::available);
         #[cfg(not(feature = "tls"))]
         let scheme = "http";
         println!("🚀  Kernway listening on {scheme}://{addr}");
@@ -1345,17 +1352,36 @@ impl KernwayApp {
             async move {
                 #[cfg(feature = "tls")]
                 if let Some(tls) = tls {
+                    // The session moves to the kernel after the handshake
+                    // where it can (KEP-0020); the handshake then reads one
+                    // record at a time.
+                    #[cfg(target_os = "linux")]
+                    if kernel_tls && !stream.is_completion() {
+                        let accept = kernway_tls::ServerTlsStream::accept_for_kernel(stream, tls);
+                        let Ok(Ok(stream)) = rt_core::timeout(conn.limits.head_timeout, accept).await else { return };
+                        match stream.into_kernel() {
+                            Ok(stream) => {
+                                let h2 = stream.alpn_protocol() == Some(b"h2");
+                                serve_tls(stream, h2, router, context, middlewares, static_files, conn, shutdown).await;
+                            }
+                            Err(kernway_tls::ktls::IntoKernel::Kept(stream)) => {
+                                let h2 = stream.alpn_protocol() == Some(b"h2");
+                                serve_tls(*stream, h2, router, context, middlewares, static_files, conn, shutdown).await;
+                            }
+                            // The keys were taken and the kernel refused
+                            // them: nothing can be sent safely; close.
+                            Err(kernway_tls::ktls::IntoKernel::Lost(e)) => {
+                                kernway_log::debug!(target: "kernway_server", "kernel TLS refused a session: {e}");
+                            }
+                        }
+                        return;
+                    }
                     // A client that stalls mid-handshake is let go like one
                     // that stalls mid-head.
                     let accept = kernway_tls::ServerTlsStream::accept(stream, tls);
                     if let Ok(Ok(stream)) = rt_core::timeout(conn.limits.head_timeout, accept).await {
-                        // The client chose HTTP/2 by ALPN (KEP-0019).
-                        #[cfg(feature = "http2")]
-                        if conn.http2.is_some() && stream.alpn_protocol() == Some(b"h2") {
-                            crate::conn::h2::serve_h2(stream, Vec::new(), router, context, middlewares, static_files, conn, shutdown).await;
-                            return;
-                        }
-                        serve_connection(stream, router, context, middlewares, static_files, conn, shutdown).await;
+                        let h2 = stream.alpn_protocol() == Some(b"h2");
+                        serve_tls(stream, h2, router, context, middlewares, static_files, conn, shutdown).await;
                     }
                     return;
                 }
@@ -1375,6 +1401,30 @@ impl KernwayApp {
         }
         result
     }
+}
+
+/// Serve one TLS connection: HTTP/2 if the client chose it by ALPN
+/// (KEP-0019), HTTP/1.1 otherwise.
+#[cfg(feature = "tls")]
+#[allow(clippy::too_many_arguments)]
+async fn serve_tls<T: crate::conn::transport::Transport>(
+    stream: T,
+    h2: bool,
+    router: Arc<Router>,
+    context: Arc<AppContext>,
+    middlewares: Arc<Vec<Arc<dyn Middleware>>>,
+    static_files: Option<Arc<StaticFiles>>,
+    conn: Arc<ConnConfig>,
+    shutdown: rt_core::shutdown::Shutdown,
+) {
+    #[cfg(feature = "http2")]
+    if h2 && conn.http2.is_some() {
+        crate::conn::h2::serve_h2(stream, Vec::new(), router, context, middlewares, static_files, conn, shutdown).await;
+        return;
+    }
+    #[cfg(not(feature = "http2"))]
+    let _ = h2;
+    serve_connection(stream, router, context, middlewares, static_files, conn, shutdown).await;
 }
 
 /// Wrap a synchronous test body as an async [`Handler`](crate::router::Handler).

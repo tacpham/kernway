@@ -33,6 +33,13 @@ const MAX_RECORD: usize = (1 << 14) + 256;
 /// The most plaintext one record carries.
 const RECORD_PLAINTEXT: u64 = 1 << 14;
 
+static MOVED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Sessions this process has handed to the kernel so far.
+pub fn sessions_moved() -> u64 {
+    MOVED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Whether sessions accepted with `config` can move to the kernel here: the
 /// config allows taking the keys, and the kernel runs at least one cipher.
 pub fn available(config: &ServerConfig) -> bool {
@@ -131,6 +138,7 @@ impl ServerTlsStream {
         let tx = Keys { key: tx_key, iv: tx_iv, seq: secrets.tx.0 };
         let rx = Keys { key: rx_key, iv: rx_iv, seq: secrets.rx.0 };
         ktls::install(&tcp, version, cipher, tx, rx).map_err(IntoKernel::Lost)?;
+        MOVED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(KernelTlsStream { tcp, records_left: record_budget(cipher), alpn, closed: false })
     }
 }
