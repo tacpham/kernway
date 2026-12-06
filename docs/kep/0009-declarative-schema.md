@@ -154,7 +154,7 @@ println!("{plan}");            // the exact SQL that apply would run
 ```
 
 `kernway.schema.mode = plan` does the same at startup and changes nothing. A CI job
-that runs `plan` against a copy of production puts the generated SQL in front of a
+that runs `kernway db plan --exit-code` against a copy of production puts the generated SQL in front of a
 reviewer — the review a migration file would have had.
 
 ### Many databases
@@ -369,7 +369,6 @@ kernway.schema.ignore-tables =           # tables in the database the file does 
 - One schema file that targets several dialects. A file is written in one dialect;
   an app that supports two databases keeps two files.
 - Online / zero-downtime DDL (gh-ost, pt-osc, `ALGORITHM=INPLACE`, `CONCURRENTLY`).
-- A `kernway db plan|apply` CLI.
 
 ## Drawbacks
 
@@ -453,7 +452,12 @@ existing tenants are the proof.
 
 ## Future possibilities
 
-- **`kernway db plan|apply`** in the CLI, on the same `SchemaSync`.
+- ~~**`kernway db plan|apply`** in the CLI, on the same `SchemaSync`.~~ Done, the way
+  Prisma (`migrate diff` / `db push` / `db pull`), Atlas (`schema apply`) and sqlx-cli
+  work: a standalone command with the drivers built in, the database from `--url` or
+  `DATABASE_URL`, the file from `--schema`, `kernway.schema.file` or `db/schema.sql`,
+  and the rest of `kernway.schema.*` from the app's `application.properties`.
+  `kernway db plan [--exit-code]`, `kernway db apply [--allow KEY]`, `kernway db dump`.
 - **Views and check constraints** as managed objects.
 - **A DDL parser fallback** for databases where a scratch namespace is not allowed.
 - ~~**Schema status on `/health`** — "in sync", "N held back", "drifted" per database, so

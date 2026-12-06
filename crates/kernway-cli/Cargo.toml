@@ -1,6 +1,6 @@
 [package]
 name        = "kernway-cli"
-description = "The `kernway` command: build a release, deploy it, roll it back (KEP-0016)"
+description = "The `kernway` command: build a release, deploy it, roll it back (KEP-0016); plan and apply the schema (KEP-0009)"
 version.workspace    = true
 edition.workspace    = true
 authors.workspace    = true
@@ -19,6 +19,19 @@ path = "src/main.rs"
 kernway-config = { workspace = true }
 kernway-codec  = { workspace = true, features = ["digest"] }
 serde_json     = { workspace = true }
+# `kernway db` (KEP-0009): the schema sync and the drivers it speaks to.
+rt-core              = { workspace = true }
+kernway-orm-sql      = { workspace = true }
+kernway-orm-postgres = { workspace = true, optional = true, features = ["postgres"] }
+kernway-orm-mysql    = { workspace = true, optional = true, features = ["mysql"] }
+kernway-orm-sqlite   = { workspace = true, optional = true }
+
+[features]
+# Every database `kernway db` can reach, as Prisma's and sqlx's CLIs ship them.
+default     = ["db-postgres", "db-mysql", "db-sqlite"]
+db-postgres = ["dep:kernway-orm-postgres"]
+db-mysql    = ["dep:kernway-orm-mysql"]
+db-sqlite   = ["dep:kernway-orm-sqlite"]
 
 [lints]
 workspace = true

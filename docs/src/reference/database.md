@@ -85,10 +85,13 @@ KernwayApp::builder()
 ## Migration Support
 
 ```bash
-# kernway-cli integrates with diesel_migrations
-kernway db migrate        # run pending migrations
-kernway db rollback       # rollback last migration
-kernway db status         # show migration status
+# Kernway keeps the schema as one declarative file, db/schema.sql (KEP-0009).
+# The database comes from --url or DATABASE_URL (postgres://, mysql://, sqlite:).
+kernway db plan              # the SQL that apply would run; changes nothing
+kernway db plan --exit-code  # exit 2 if the database differs (a CI check)
+kernway db apply             # bring the database to the file; drops are held back
+kernway db apply --allow drop-column:staff.legacy   # allow one held-back change
+kernway db dump > db/schema.sql                     # start from an existing database
 ```
 
 ```rust

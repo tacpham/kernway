@@ -6,13 +6,15 @@
 //! kernway rollback <group>           the previous release, same handover
 //! kernway releases <group>           what each host holds, and which is current
 //! kernway dev [--bin <name>] [-- args]  run it here; rebuild and hand over on change
+//! kernway db plan|apply|dump [...]   the declarative schema against a database (KEP-0009)
 //! ```
 //!
-//! Everything is read from `deploy.properties` in the current directory
-//! (see [`config::Project`]).
+//! The release commands read `deploy.properties` in the current directory
+//! (see [`config::Project`]); `db` reads `application.properties` (see [`db`]).
 
 mod build;
 mod config;
+mod db;
 mod deploy;
 mod dev;
 mod remote;
@@ -25,6 +27,7 @@ const USAGE: &str = "usage: kernway [-f deploy.properties] <command>
   kernway rollback <group>
   kernway releases <group>
   kernway dev [--bin <name>] [-- <app args>]
+  kernway db plan|apply|dump [--url URL] [--schema FILE] ...   (kernway db --help)
 
 Reads deploy.properties in the current directory, or the file -f names (KEP-0016).";
 
@@ -39,6 +42,17 @@ fn main() -> ExitCode {
         _ => None,
     };
     let load = || config::Project::load(file.as_deref());
+    // `db` needs no deploy.properties: the app's application.properties and a URL.
+    if args.first().map(String::as_str) == Some("db") {
+        if matches!(args.get(1).map(String::as_str), None | Some("-h" | "--help" | "help")) {
+            println!("{}", db::USAGE);
+            return ExitCode::SUCCESS;
+        }
+        return match db::parse(&args[1..]).and_then(|a| db::run(&a, &kernway_config::Config::load())) {
+            Ok(code) => ExitCode::from(code),
+            Err(e) => fail(&e),
+        };
+    }
     // `dev` runs with or without a deploy.properties.
     if args.first().map(String::as_str) == Some("dev") {
         let app_args = args.iter().position(|a| a == "--").map(|i| args.split_off(i).split_off(1)).unwrap_or_default();

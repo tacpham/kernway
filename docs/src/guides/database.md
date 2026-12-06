@@ -143,9 +143,13 @@ let users = query!(
 ## Migration
 
 ```bash
-kernway db migrate           # run pending migrations
-kernway db new add_users     # create a new migration
-kernway db status
+# Kernway keeps the schema as one declarative file, db/schema.sql (KEP-0009).
+# The database comes from --url or DATABASE_URL (postgres://, mysql://, sqlite:).
+kernway db plan              # the SQL that apply would run; changes nothing
+kernway db plan --exit-code  # exit 2 if the database differs (a CI check)
+kernway db apply             # bring the database to the file; drops are held back
+kernway db apply --allow drop-column:staff.legacy   # allow one held-back change
+kernway db dump > db/schema.sql                     # start from an existing database
 ```
 
 ```rust

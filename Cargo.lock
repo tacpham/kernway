@@ -823,6 +823,11 @@ version = "0.1.0"
 dependencies = [
  "kernway-codec",
  "kernway-config",
+ "kernway-orm-mysql",
+ "kernway-orm-postgres",
+ "kernway-orm-sql",
+ "kernway-orm-sqlite",
+ "rt-core",
  "serde_json",
 ]
 
