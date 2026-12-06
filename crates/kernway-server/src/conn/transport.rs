@@ -264,7 +264,11 @@ mod kernel_tls {
                 Session::User(_) => Ok(None),
                 Session::Kernel(s) => match s.send_file(file, offset, len).await {
                     Err(e) if e.kind() == io::ErrorKind::Unsupported => Ok(None),
-                    other => other.map(Some),
+                    Err(e) => {
+                        kernway_log::warn!(target: "kernway_server", "sendfile over kernel TLS failed: {e} ({:?})", e.raw_os_error());
+                        Err(e)
+                    }
+                    ok => ok.map(Some),
                 },
                 Session::Lost => Err(lost()),
             }

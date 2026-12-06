@@ -38,8 +38,9 @@ jobs:
       - name: Kernel TLS module
         if: runner.os == 'Linux'
         run: sudo modprobe tls && echo "KW_EXPECT_KTLS=1" >> "$GITHUB_ENV"
+      # --no-fail-fast: one failing crate does not hide the others' results.
       - name: Every crate's tests
-        run: cargo test --workspace --all-features
+        run: cargo test --workspace --all-features --no-fail-fast
 
   # The same I/O suites again with every shard on io_uring (KEP-0014). The
   # executor test `the_requested_driver_is_the_one_running` fails the job if
