@@ -335,7 +335,7 @@ impl<T> MailboxReceiver<T> {
         if let Some(msg) = state.queue.pop_front() {
             return Poll::Ready(Some(msg));
         }
-        if self.inner.senders.load(Ordering::Acquire) == 0 {
+        if !state.receiver_alive || self.inner.senders.load(Ordering::Acquire) == 0 {
             return Poll::Ready(None);
         }
         register(&mut state.waker, cx);
@@ -358,11 +358,21 @@ impl<T> MailboxReceiver<T> {
         if taken > 0 || max == 0 {
             return Poll::Ready(taken);
         }
-        if self.inner.senders.load(Ordering::Acquire) == 0 {
+        if !state.receiver_alive || self.inner.senders.load(Ordering::Acquire) == 0 {
             return Poll::Ready(0);
         }
         register(&mut state.waker, cx);
         Poll::Pending
+    }
+
+    /// Refuse further sends, keeping what is already queued: receive it, then
+    /// the receives report closed. Unlike dropping the receiver, nothing sent
+    /// before the close is lost — the way to stop taking work without
+    /// dropping work already handed over.
+    pub fn close(&mut self) {
+        let mut state = self.inner.lock();
+        state.receiver_alive = false;
+        state.waker = None;
     }
 
     /// Take one message if one is queued, without waiting.
@@ -375,7 +385,7 @@ impl<T> MailboxReceiver<T> {
         if let Some(msg) = state.queue.pop_front() {
             return Ok(msg);
         }
-        if self.inner.senders.load(Ordering::Acquire) == 0 {
+        if !state.receiver_alive || self.inner.senders.load(Ordering::Acquire) == 0 {
             Err(TryRecvError::Closed)
         } else {
             Err(TryRecvError::Empty)
@@ -637,6 +647,18 @@ mod tests {
         assert_eq!(rx.try_recv(), Ok(1));
         tx.try_send(3).unwrap();
         assert!(tx.try_send(4).unwrap_err().is_full());
+    }
+
+    #[test]
+    fn closing_keeps_what_was_queued_and_refuses_the_rest() {
+        let (tx, mut rx) = mailbox(4);
+        tx.try_send(1).unwrap();
+        tx.try_send(2).unwrap();
+        rx.close();
+        assert!(matches!(tx.try_send(3), Err(TrySendError::Closed(3))));
+        assert_eq!(rx.try_recv(), Ok(1));
+        assert_eq!(rx.try_recv(), Ok(2));
+        assert_eq!(rx.try_recv(), Err(TryRecvError::Closed));
     }
 
     #[test]

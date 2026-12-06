@@ -476,6 +476,9 @@ where
         let serve: Rc<dyn Fn(AsyncTcpStream)> = Rc::new(serve);
         // Connections other shards placed here.
         placement.publish(index, Arc::clone(&connections));
+        // Dropped by the inbox task once it has served the last connection
+        // handed here: the drain must not start before that.
+        let (inbox_open, mut inbox_done) = rt_core::mailbox::mailbox::<()>(1);
         {
             let placement = placement.clone();
             let shutdown = shutdown.clone();
@@ -489,8 +492,17 @@ where
                     }
                     placement.adopted(index);
                 }
-                // Dropping the inbox here: a shard handing us a connection
-                // from now on gets it back and serves it itself.
+                // Closing the inbox: a shard handing us a connection from now
+                // on gets it back and serves it itself. One handed over just
+                // before the close is still served here, not dropped unanswered.
+                inbox.close();
+                while let Ok(raw) = inbox.try_recv() {
+                    if let Ok(stream) = AsyncTcpStream::from_mio(raw) {
+                        serve(stream);
+                    }
+                    placement.adopted(index);
+                }
+                drop(inbox_open);
             });
         }
         // Registered and about to accept: a predecessor waiting to step down
@@ -500,6 +512,7 @@ where
             // No listener of our own (macOS/Windows: shard 0 accepts for all):
             // serve what is placed here until told to stop.
             let _ = rt_core::until_shutdown(&shutdown, std::future::pending::<()>()).await;
+            let _ = inbox_done.recv().await;
             return finish(index, &config).await;
         }
         // More listeners than shards (inherited from a predecessor that ran
@@ -520,6 +533,7 @@ where
             // hand over, and the port closes with this shard's socket.
             upgrader.stopped();
         }
+        let _ = inbox_done.recv().await;
         finish(index, &config).await
     })?
 }
