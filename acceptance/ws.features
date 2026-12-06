@@ -42,7 +42,7 @@ Compression | Real compression with a server window below 15 bits | GAP: miniz_o
 Compression | PreparedMessage broadcasts compressed | GAP: a shared frame cannot use each connection's own compressor; broadcasts go uncompressed (RFC 7692 lets every message choose)
 
 Transport | wss:// (TLS) on the server itself: kernway-server terminates TLS (feature `tls`) and the WebSocket runs over it — handshake, text and binary echo, close handshake | wss_handshake_echo_and_close_over_tls
-Transport | WebSockets over HTTP/2 (RFC 8441, extended CONNECT) | GAP: kernway-server speaks HTTP/1.1 only
+Transport | WebSockets over HTTP/2 (RFC 8441, extended CONNECT) | GAP: not offered; a WebSocket upgrade over HTTP/2 is answered 501, and browsers open WebSockets over HTTP/1.1 (KEP-0019)
 Transport | A WebSocket client | GAP: kernway-ws is a server; no client yet
 
 Reliability | Linux, macOS and Windows (CI on each: every test; Autobahn on Linux, where the runner has Docker) | ci::ws_ubuntu_latest, ci::ws_macos_latest, ci::ws_windows_latest

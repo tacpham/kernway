@@ -17,7 +17,7 @@ hướng dẫn cuối trang.*
 | Refused with a clear error | Asking for it fails at once with an error that names it; nothing hangs or misbehaves. |
 | Built, not verified | The code exists, but the test setup has no server or platform to prove it against. |
 
-**92 gaps** across 16 drivers.
+**91 gaps** across 16 drivers.
 
 | Driver | Features | Gaps |
 |---|---:|---:|
@@ -30,7 +30,7 @@ hướng dẫn cuối trang.*
 | [MySQL](#mysql) | 48 | — |
 | [NATS / JetStream](#nats) | 43 | 7 |
 | [Oracle](#oracle) | 52 | 1 |
-| [Framework parity](#parity) | 72 | 3 |
+| [Framework parity](#parity) | 72 | 2 |
 | [PostgreSQL](#postgres) | 39 | 5 |
 | [RabbitMQ](#rabbitmq) | 38 | 8 |
 | [Redis](#redis) | 37 | — |
@@ -160,7 +160,6 @@ Report: [`docs/acceptance/parity.md`](acceptance/parity.md) · catalog: `accepta
 | Area | Feature | Status | Why / what happens instead |
 |---|---|---|---|
 | Dependency injection | Aspects around methods: declarative @Transactional, @Cacheable (Spring AOP) | Not built | #[transactional] and #[cacheable] are markers that change nothing; transactions and caches are called in code (orm transaction(), Cache::get_or_load) |
-| Transport | HTTP/2 server (Spring server.http2 · hyper h2 in axum · actix-http h2) | Not built | HTTP/1.1 only; an HTTP/2 request line is answered 505 (the server production plan lists HTTP/2) |
 | Transport | HTTP/3 / QUIC server (Spring via Netty incubator · h3 crate) | Not built | not implemented |
 
 <a id="postgres"></a>
@@ -258,7 +257,7 @@ Report: [`docs/acceptance/ws.md`](acceptance/ws.md) · catalog: `acceptance/ws.f
 |---|---|---|---|
 | Compression | Real compression with a server window below 15 bits | Not built | miniz_oxide (flate2's pure-Rust backend) compresses with a 32 KiB window only; such clients — browsers never ask — get stored blocks |
 | Compression | PreparedMessage broadcasts compressed | Not built | a shared frame cannot use each connection's own compressor; broadcasts go uncompressed (RFC 7692 lets every message choose) |
-| Transport | WebSockets over HTTP/2 (RFC 8441, extended CONNECT) | Not built | kernway-server speaks HTTP/1.1 only |
+| Transport | WebSockets over HTTP/2 (RFC 8441, extended CONNECT) | Not built | not offered; a WebSocket upgrade over HTTP/2 is answered 501, and browsers open WebSockets over HTTP/1.1 (KEP-0019) |
 | Transport | A WebSocket client | Not built | kernway-ws is a server; no client yet |
 
 ## Requesting a gap
