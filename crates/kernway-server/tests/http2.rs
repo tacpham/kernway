@@ -388,3 +388,43 @@ fn hold_a_server_for_h2spec() {
     });
     std::thread::sleep(Duration::from_secs(u64::from(std::env::var("KW_H2SPEC_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(120u32))));
 }
+
+/// Several connections, each keeping a hundred streams in flight until it
+/// has asked two thousand times: every answer arrives, right, on its stream.
+#[test]
+fn many_connections_with_many_streams_in_flight() {
+    let port = start();
+    let threads: Vec<_> = (0..6)
+        .map(|t| {
+            std::thread::spawn(move || {
+                let mut c = Client::connect(port);
+                let (total, window) = (2000u32, 100u32);
+                let mut next = 0u32;
+                let mut answered = 0u32;
+                let mut in_flight = std::collections::HashSet::new();
+                while answered < total {
+                    while next < total && (in_flight.len() as u32) < window {
+                        let id = 1 + 2 * next;
+                        c.request(id, "GET", &format!("/hello?q={t}-{next}"), &[], None);
+                        in_flight.insert(id);
+                        next += 1;
+                    }
+                    c.run(|c| in_flight.iter().any(|id| c.answers.get(id).is_some_and(|a| a.done)));
+                    let done: Vec<u32> = in_flight.iter().copied().filter(|id| c.answers.get(id).is_some_and(|a| a.done)).collect();
+                    assert!(!done.is_empty(), "connection {t} stalled with {} in flight", in_flight.len());
+                    for id in done {
+                        in_flight.remove(&id);
+                        let a = c.answers.remove(&id).unwrap();
+                        let n = (id - 1) / 2;
+                        assert_eq!(a.status(), "200", "stream {id}");
+                        assert!(String::from_utf8_lossy(&a.body).contains(&format!("q={t}-{n} ")), "stream {id}: {:?}", String::from_utf8_lossy(&a.body));
+                        answered += 1;
+                    }
+                }
+            })
+        })
+        .collect();
+    for t in threads {
+        t.join().unwrap();
+    }
+}
