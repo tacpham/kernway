@@ -465,6 +465,27 @@ pub struct Conn {
     ext_meta: bool,
     /// The command timeout and its state for the command in flight.
     timer: CommandTimer,
+    /// A command is sent and not yet complete: dropping the connection now
+    /// (a deadline, a client gone) leaves it running on the server, so the
+    /// drop kills it from a side connection.
+    in_flight: bool,
+}
+
+impl Drop for Conn {
+    fn drop(&mut self) {
+        if !self.in_flight || self.timer.cancel.id == 0 || self.timer.killed {
+            return;
+        }
+        // Best effort, off the dropping task: `KILL QUERY` stops the command
+        // now instead of when the server next writes to the closed socket.
+        // Outside an executor there is nowhere to run it.
+        if let Some(handle) = rt_core::try_handle() {
+            let token = self.timer.cancel.clone();
+            handle.spawn(async move {
+                let _ = token.cancel().await;
+            });
+        }
+    }
 }
 
 /// [`MysqlConfig::command_timeout`] for one connection: the deadline of the
@@ -599,6 +620,7 @@ impl Conn {
             next_cursor: 1,
             ext_meta: false,
             timer,
+            in_flight: false,
         }
     }
 
@@ -622,6 +644,7 @@ impl Conn {
     fn start_command(&mut self) {
         self.timer.deadline = self.timer.timeout.map(|t| std::time::Instant::now() + t);
         self.timer.killed = false;
+        self.in_flight = true;
         self.seq = 0;
         if let Some(z) = &mut self.z {
             z.seq = 0;
@@ -1008,6 +1031,9 @@ impl Conn {
     where
         F: FnMut(&[Cell<'_>]) -> Result<R, OrmError>,
     {
+        // Cleared only when the command completes: dropped half-way, it
+        // stays set and the drop kills the query on the server.
+        let finished = async {
         // Each command starts a fresh sequence.
         self.start_command();
         let mut payload = Vec::with_capacity(sql.len() + 1);
@@ -1019,11 +1045,18 @@ impl Conn {
         let results = self.read_results(first, false, &mut row, false).await?;
         Ok(first_result(results))
     }
+        .await;
+        self.in_flight = false;
+        finished
+    }
 
     /// Run one textual statement and return **every** result of its response —
     /// e.g. a `CALL` whose procedure runs several `SELECT`s yields one
     /// [`QueryResult::Rows`] per `SELECT`, then the [`QueryResult::Ok`] of the call.
     pub async fn query_multi(&mut self, sql: &str) -> Result<Vec<QueryResult>, OrmError> {
+        // Cleared only when the command completes: dropped half-way, it
+        // stays set and the drop kills the query on the server.
+        let finished = async {
         self.start_command();
         let mut payload = Vec::with_capacity(sql.len() + 1);
         payload.push(0x03); // COM_QUERY
@@ -1033,6 +1066,10 @@ impl Conn {
         let mut row = cells_to_values;
         let results = self.read_results(first, false, &mut row, true).await?;
         Ok(results.into_iter().map(QueryResult::from).collect())
+    }
+        .await;
+        self.in_flight = false;
+        finished
     }
 
     /// Call stored procedure `name` with bound arguments (a prepared
@@ -1061,6 +1098,9 @@ impl Conn {
     where
         F: FnMut(&[ColMeta], &[Cell<'_>]) -> Result<R, OrmError>,
     {
+        // Cleared only when the command completes: dropped half-way, it
+        // stays set and the drop kills the query on the server.
+        let finished = async {
         if params.is_empty() {
             self.start_command();
             let mut payload = Vec::with_capacity(sql.len() + 1);
@@ -1072,6 +1112,10 @@ impl Conn {
         } else {
             self.exec_prepared_inner(sql, params, row, keep_all).await
         }
+    }
+        .await;
+        self.in_flight = false;
+        finished
     }
 
     /// Execute a prepared statement (even without parameters) and keep every
@@ -1090,6 +1134,9 @@ impl Conn {
 
     /// `COM_SET_OPTION`: turn multi-statement support on (`0`) or off (`1`).
     async fn set_option(&mut self, option: u16) -> Result<(), OrmError> {
+        // Cleared only when the command completes: dropped half-way, it
+        // stays set and the drop kills the query on the server.
+        let finished = async {
         self.start_command();
         let mut payload = vec![0x1b]; // COM_SET_OPTION
         payload.extend_from_slice(&option.to_le_bytes());
@@ -1099,6 +1146,10 @@ impl Conn {
             Some(0xFF) => Err(parse_err_packet(&reply)),
             _ => Ok(()),
         }
+    }
+        .await;
+        self.in_flight = false;
+        finished
     }
 
     /// Run a script of `;`-separated statements in one round trip (schema
@@ -1376,6 +1427,9 @@ impl Conn {
     }
 
     async fn stmt_prepare(&mut self, sql: &str) -> Result<(u32, u16, u16), OrmError> {
+        // Cleared only when the command completes: dropped half-way, it
+        // stays set and the drop kills the query on the server.
+        let finished = async {
         self.start_command();
         let mut payload = Vec::with_capacity(sql.len() + 1);
         payload.push(0x16); // COM_STMT_PREPARE
@@ -1408,6 +1462,10 @@ impl Conn {
         }
         Ok((stmt_id, num_params, num_columns))
     }
+        .await;
+        self.in_flight = false;
+        finished
+    }
 
     async fn stmt_execute<R, F>(
         &mut self,
@@ -1420,6 +1478,9 @@ impl Conn {
     where
         F: FnMut(&[ColMeta], &[Cell<'_>]) -> Result<R, OrmError>,
     {
+        // Cleared only when the command completes: dropped half-way, it
+        // stays set and the drop kills the query on the server.
+        let finished = async {
         if params.len() != num_params as usize {
             return Err(OrmError::Query(format!(
                 "prepared statement expects {num_params} params, got {}",
@@ -1438,13 +1499,24 @@ impl Conn {
             .await
             .map(Exec::Done)
     }
+        .await;
+        self.in_flight = false;
+        finished
+    }
 
     async fn stmt_close(&mut self, stmt_id: u32) -> Result<(), OrmError> {
+        // Cleared only when the command completes: dropped half-way, it
+        // stays set and the drop kills the query on the server.
+        let finished = async {
         self.start_command();
         let mut payload = Vec::with_capacity(5);
         payload.push(0x19); // COM_STMT_CLOSE
         payload.extend_from_slice(&stmt_id.to_le_bytes());
         self.write_packet(&payload).await // no response packet
+    }
+        .await;
+        self.in_flight = false;
+        finished
     }
 }
 
@@ -1601,6 +1673,9 @@ impl Conn {
     /// closed with the cursor). `None` — without running it — when the
     /// statement has no result set.
     pub(crate) async fn stmt_cursor_open(&mut self, sql: &str, params: &[BindValue]) -> Result<Option<CursorState>, OrmError> {
+        // Cleared only when the command completes: dropped half-way, it
+        // stays set and the drop kills the query on the server.
+        let finished = async {
         let (stmt_id, num_params, num_columns) = self.stmt_prepare(sql).await?;
         if num_columns == 0 {
             // Refused before it runs: a cursor needs a result set.
@@ -1649,6 +1724,10 @@ impl Conn {
             }
         }
     }
+        .await;
+        self.in_flight = false;
+        finished
+    }
 
     /// Fetch up to `max_rows` rows of an open cursor (`COM_STMT_FETCH`),
     /// handing each to `row`. After the last row the cursor is marked done
@@ -1658,6 +1737,9 @@ impl Conn {
     where
         F: FnMut(&[ColMeta], &[Cell<'_>]) -> Result<(), OrmError>,
     {
+        // Cleared only when the command completes: dropped half-way, it
+        // stays set and the drop kills the query on the server.
+        let finished = async {
         if cur.done {
             return Ok(());
         }
@@ -1697,6 +1779,10 @@ impl Conn {
         }
         failed.map_or(Ok(()), Err)
     }
+        .await;
+        self.in_flight = false;
+        finished
+    }
 
     /// Close a cursor before its end (closes its statement on the server).
     pub(crate) async fn stmt_cursor_close(&mut self, cur: CursorState) -> Result<(), OrmError> {
@@ -1724,6 +1810,9 @@ impl Conn {
     /// row it was sent even after one fails; the caller decides what to keep
     /// (see `SqlConn::execute_many`, which wraps this in a savepoint).
     pub(crate) async fn execute_pipelined(&mut self, sql: &str, rows: &[Vec<BindValue>]) -> Result<Pipelined, OrmError> {
+        // Cleared only when the command completes: dropped half-way, it
+        // stays set and the drop kills the query on the server.
+        let finished = async {
         let stmt = match self.stmts.get(sql) {
             Some(s) => s,
             None => self.prepare_cached(sql).await?,
@@ -1788,6 +1877,10 @@ impl Conn {
             Some((index, error)) => Pipelined::Failed { index, error },
             None => Pipelined::Done(total),
         })
+    }
+        .await;
+        self.in_flight = false;
+        finished
     }
 
     /// Compress the plain bytes in `z.out` into frames appended to the write

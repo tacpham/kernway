@@ -517,6 +517,31 @@ fn command_timeout_kills_the_query_and_keeps_the_connection() {
 }
 
 #[test]
+fn a_query_whose_future_is_dropped_is_killed_on_the_server() {
+    let Some(url) = url() else { return eprintln!("skip: KERNWAY_MYSQL_URL not set") };
+    run(async move {
+        let cfg = MysqlConfig::from_url(&url).unwrap();
+        let mut c = Conn::connect(&cfg).await.unwrap();
+        let id = c.connection_id();
+        let mut watcher = Conn::connect(&cfg).await.unwrap();
+        // A deadline drops the query mid-flight, and the connection with it.
+        let gave_up = rt_core::timeout(std::time::Duration::from_millis(300), async move { c.query(SLOW).await }).await;
+        assert!(gave_up.is_err(), "the query was still running");
+        let dropped = std::time::Instant::now();
+        // Without a kill the server runs the join to the end (SLEEP would
+        // notice the closed socket by itself; a join does not).
+        let q = format!("SELECT COUNT(*) FROM information_schema.processlist WHERE id = {id} AND command = 'Query'");
+        while first_int(watcher.query(&q).await.unwrap()) != Some(0) {
+            assert!(dropped.elapsed() < std::time::Duration::from_secs(5), "the query kept running after its future was dropped");
+            rt_core::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        // A connection dropped while idle sends no kill: nothing to stop.
+        let idle = Conn::connect(&cfg).await.unwrap();
+        drop(idle);
+    });
+}
+
+#[test]
 fn a_cancel_token_stops_the_running_query_from_another_task() {
     let Some(url) = url() else { return eprintln!("skip: KERNWAY_MYSQL_URL not set") };
     run(async move {
