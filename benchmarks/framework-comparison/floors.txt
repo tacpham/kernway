@@ -13,8 +13,12 @@
 # mode       tls  vs     floor  measured  where
 download     0    axum   2.56   2.84      CI 042ffbb
 download     0    actix  3.10   3.44      CI 042ffbb
-upload       0    axum   1.33   1.48      CI 042ffbb
-upload       0    actix  1.68   1.87      CI 042ffbb
+# Upload, after spool files were reused (dcb72ea): the lowest of five runs on
+# four CPU models — benchmark runs on EPYC 9V74 (2.47x / 3.26x), EPYC 9V45
+# (2.51x / 2.99x) and Xeon 8573C (2.36x / 2.37x), profile runs on EPYC 9V45 and
+# Xeon 6975P-C (1.79x / 1.93x, the lowest) — less the 10 % margin.
+upload       0    axum   1.61   1.79      CI min dcb72ea (Xeon 6975P-C)
+upload       0    actix  1.74   1.93      CI min dcb72ea (Xeon 6975P-C)
 multipart    0    axum   0.95   1.05      CI 042ffbb
 multipart    0    actix  1.17   1.30      CI 042ffbb
 json         0    axum   1.22   1.35      CI 042ffbb
@@ -32,8 +36,8 @@ plaintext    0    actix  0.89   0.99      CI 042ffbb
 # 1.15x; CI's next runs ratchet these floors up.
 download     1    axum   1.16   1.29      CI median a19418a 41a9380 d1cbc62
 download     1    actix  1.22   1.35      CI median a19418a 41a9380 d1cbc62
-upload       1    axum   0.95   1.06      CI median a19418a 41a9380 d1cbc62
-upload       1    actix  1.10   1.22      CI median a19418a 41a9380 d1cbc62
+upload       1    axum   1.31   1.46      CI min dcb72ea (EPYC 9V74, 9V45, Xeon 8573C)
+upload       1    actix  1.32   1.47      CI min dcb72ea (EPYC 9V74, 9V45, Xeon 8573C)
 plaintext    1    axum   0.87   0.97      CI median a19418a 41a9380 d1cbc62
 plaintext    1    actix  0.83   0.92      CI median a19418a 41a9380 d1cbc62
 json         1    axum   1.07   1.19      CI median a19418a 41a9380 d1cbc62
