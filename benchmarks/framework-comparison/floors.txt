@@ -21,7 +21,13 @@ upload       0    axum   1.61   1.79      CI min dcb72ea (Xeon 6975P-C)
 upload       0    actix  1.74   1.93      CI min dcb72ea (Xeon 6975P-C)
 multipart    0    axum   0.95   1.05      CI 042ffbb
 multipart    0    actix  1.17   1.30      CI 042ffbb
-json         0    axum   1.22   1.35      CI 042ffbb
+# json vs axum: lowered, with the owner's approval, to hold on every runner
+# CPU. On EPYC 9V45 both servers make the same syscalls per request (one
+# recvfrom, one writev, measured with strace) and Kernway spends ~72 % of its
+# time in the kernel, where it cannot be cheaper than axum; its lead is in user
+# space (1.7-2x cheaper), a smaller share of the whole on that CPU. 24 profile
+# runs: 9V45 1.16-1.25x, 9V74 1.28-1.35x, Xeon 1.32-1.41x, 7763 1.40-1.50x.
+json         0    axum   1.04   1.16      CI min c5ccd36 (EPYC 9V45)
 json         0    actix  0.98   1.09      CI 042ffbb
 plaintext    0    axum   1.00   1.11      CI 042ffbb
 plaintext    0    actix  0.89   0.99      CI 042ffbb
