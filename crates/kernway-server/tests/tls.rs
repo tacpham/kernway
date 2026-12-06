@@ -242,3 +242,60 @@ fn a_silent_client_is_let_go_at_the_head_timeout_and_plaintext_is_refused() {
         assert_eq!(response(&mut tls).1, b"Hello, TLS!");
     });
 }
+
+/// A client offering `h2` by ALPN gets HTTP/2 over the TLS connection
+/// (KEP-0019); one offering only `http/1.1` gets that, as above.
+#[cfg(feature = "http2")]
+#[test]
+fn alpn_h2_speaks_http2_over_tls() {
+    use kernway_h2::frame::{self, flag, kind, Head, PREFACE};
+    let c = certs();
+    let (cert, key) = write_pems(&c, "h2");
+    let port = free_port();
+    with_server(port, app(port).tls_files(&cert, &key), || {
+        let tcp = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let mut config = (*client_config(Some(&c.ca_pem), CertCheck::Full).unwrap()).clone();
+        config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        let conn = ClientConnection::new(Arc::new(config), "localhost".try_into().unwrap()).unwrap();
+        let mut tls = StreamOwned::new(conn, tcp);
+        let mut out = PREFACE.to_vec();
+        frame::write_settings(&mut out, &[]);
+        let mut block = Vec::new();
+        kernway_h2::hpack::Encoder::new().encode(
+            [(&b":method"[..], &b"GET"[..]), (b":scheme", b"https"), (b":path", b"/hello"), (b":authority", b"localhost")],
+            &mut block,
+        );
+        frame::write_headers(&mut out, 1, &block, true, 16_384);
+        tls.write_all(&out).unwrap();
+        tls.flush().unwrap();
+        assert_eq!(tls.conn.alpn_protocol(), Some(&b"h2"[..]), "the server chose h2");
+        let mut dec = kernway_h2::hpack::Decoder::new(4096);
+        let (mut status, mut body) = (String::new(), Vec::new());
+        loop {
+            let mut h = [0u8; 9];
+            tls.read_exact(&mut h).unwrap();
+            let head = Head::parse(&h);
+            let mut payload = vec![0u8; head.len as usize];
+            tls.read_exact(&mut payload).unwrap();
+            if head.stream != 1 {
+                continue;
+            }
+            match head.kind {
+                kind::HEADERS => dec
+                    .decode(&payload, 1 << 16, |f| {
+                        if f.name == b":status" {
+                            status = String::from_utf8(f.value).unwrap();
+                        }
+                    })
+                    .unwrap(),
+                kind::DATA => body.extend_from_slice(&payload),
+                _ => {}
+            }
+            if head.has(flag::END_STREAM) {
+                break;
+            }
+        }
+        assert_eq!((status.as_str(), body.as_slice()), ("200", &b"Hello, TLS!"[..]));
+    });
+}
