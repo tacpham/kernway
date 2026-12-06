@@ -18,6 +18,7 @@ cargo-fuzz = true
 libfuzzer-sys = "0.4"
 kernway-http = { path = "../crates/kernway-http" }
 kernway-server = { path = "../crates/kernway-server", features = ["fuzzing"] }
+kernway-h2 = { path = "../crates/kernway-h2" }
 
 [workspace]
 members = ["."]
@@ -39,6 +40,20 @@ bench = false
 [[bin]]
 name = "multipart"
 path = "fuzz_targets/multipart.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "hpack"
+path = "fuzz_targets/hpack.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "h2_server"
+path = "fuzz_targets/h2_server.rs"
 test = false
 doc = false
 bench = false

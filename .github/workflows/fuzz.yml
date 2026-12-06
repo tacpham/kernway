@@ -1,6 +1,6 @@
 # Coverage-guided fuzzing (libFuzzer) of the decoders that read bytes from the
-# network: the request head parser, the chunked body decoder and the multipart
-# splitter. Each target checks properties, not just "no crash" — see fuzz/.
+# network: the request head parser, the chunked body decoder, the multipart
+# splitter, the HPACK decoder and the HTTP/2 connection state machine. Each target checks properties, not just "no crash" — see fuzz/.
 #
 # Every push to main fuzzes each target briefly; the nightly schedule fuzzes
 # longer. The corpus is cached between runs so each one starts where the last
@@ -14,7 +14,7 @@ name: fuzz
 on:
   push:
     branches: [main]
-    paths: ["crates/kernway-http/**", "crates/kernway-server/src/multipart.rs", "crates/kernway-core/**", "fuzz/**", ".github/workflows/fuzz.yml"]
+    paths: ["crates/kernway-http/**", "crates/kernway-h2/**", "crates/kernway-server/src/multipart.rs", "crates/kernway-core/**", "fuzz/**", ".github/workflows/fuzz.yml"]
   schedule:
     - cron: "17 3 * * *"
   workflow_dispatch:
@@ -33,7 +33,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [http_head, chunked, multipart]
+        target: [http_head, chunked, multipart, hpack, h2_server]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@nightly
