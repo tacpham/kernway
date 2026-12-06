@@ -7,8 +7,10 @@
 
 pub mod diff;
 pub mod model;
+mod status;
 pub mod sync;
 
 pub use diff::{diff, is_widening, Change, Safety};
 pub use model::{rename_hints, Column, ForeignKey, Index, SchemaModel, Table};
+pub use status::{DbStatus, SchemaStatus};
 pub use sync::{Desired, Plan, Report, SchemaConn, SchemaSync, DEFAULT_SCRATCH_PREFIX, OWN_TABLES};

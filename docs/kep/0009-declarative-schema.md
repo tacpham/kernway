@@ -456,7 +456,9 @@ existing tenants are the proof.
 - **`kernway db plan|apply`** in the CLI, on the same `SchemaSync`.
 - **Views and check constraints** as managed objects.
 - **A DDL parser fallback** for databases where a scratch namespace is not allowed.
-- **Schema status on `/health`** — "in sync", "N held back", "drifted" per database, so
-  a monitor sees a tenant stuck behind.
+- ~~**Schema status on `/health`** — "in sync", "N held back", "drifted" per database, so
+  a monitor sees a tenant stuck behind.~~ Done: `SchemaStatus` records each database's
+  last `apply` (in sync / held back / failed); `check()` is a readiness check that fails
+  only on a failed sync, and `dev_panel()` (feature `dev-panel`) lists them all.
 - **Generate the schema file from an existing database** (introspect → `CREATE TABLE`
   text), for adopting Kernway on a database built some other way.
