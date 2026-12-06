@@ -18,6 +18,9 @@ on:
       secs:
         description: Seconds profiled per server
         default: "8"
+      tls:
+        description: Over HTTPS (1) or plain HTTP (0)
+        default: "0"
 
 env:
   CARGO_TERM_COLOR: always
@@ -66,12 +69,13 @@ jobs:
           MODE: ${{ inputs.mode }}
           CONC: ${{ inputs.conc }}
           SECS: ${{ inputs.secs }}
+          TLS: ${{ inputs.tls }}
         run: ./profile.sh
       - name: Summary
         if: always()
         run: |
           {
-            echo "### ${{ inputs.mode }} on ${{ steps.hw.outputs.cpu }} (${{ steps.hw.outputs.flags }})"
+            echo "### ${{ inputs.mode }} (tls=${{ inputs.tls }}) on ${{ steps.hw.outputs.cpu }} (${{ steps.hw.outputs.flags }})"
             echo '```'
             cat profile-out/*.result 2>/dev/null
             echo '```'

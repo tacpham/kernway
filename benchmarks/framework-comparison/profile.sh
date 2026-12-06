@@ -6,6 +6,7 @@
 #
 #   MODE=upload CONC=64 SECS=8 ./profile.sh      # after a release build with
 #                                                 # frame pointers (see profile.yml)
+#   TLS=1 MODE=download ./profile.sh              # the same over HTTPS
 #
 # Output goes to $OUT (default profile-out/): <server>.result, <server>.pidstat,
 # <server>.perf.txt (flat, by symbol) and <server>.callers.txt (call graph).
@@ -25,6 +26,13 @@ NCPU=$(nproc)
 HALF=$((NCPU / 2))
 ON_SERVER="taskset -c 0-$((HALF - 1))"
 ON_LOAD="taskset -c $HALF-$((NCPU - 1))"
+
+# TLS=1: servers and driver speak HTTPS, as in interleave.sh.
+if [ "${TLS:-0}" = 1 ]; then
+  CERTS=$(mktemp -d)
+  "$BIN/gen_cert" "$CERTS"
+  export TLS=1 TLS_CERT=$CERTS/cert.pem TLS_KEY=$CERTS/key.pem
+fi
 
 wait_ready() {
   for _ in $(seq 1 200); do
