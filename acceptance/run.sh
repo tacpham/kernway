@@ -19,6 +19,7 @@
 #   acceptance/run.sh kafka    (Kafka 3.9 KRaft with SASL PLAIN / SCRAM and TLS, in Docker)
 #   acceptance/run.sh http-client (go-httpbin + Caddy, native; HTTPBIN_DOCKER=1 for Docker)
 #   acceptance/run.sh ssh      (OpenSSH in Docker; SSH_NATIVE=1 for sshd as this user, key logins only)
+#   acceptance/run.sh parity   (features of Spring Boot / axum / actix-web, each backed by Kernway tests)
 #   acceptance/run.sh security (attacks on a live Kernway server; session / ban stores on Redis in Docker)
 #   acceptance/run.sh ws       (WebSocket server: the Autobahn|Testsuite, all 517 cases, in Docker)
 #
@@ -27,7 +28,7 @@
 #   kernway-oracle  gvenzl/oracle-free:23-slim host ports 1521 / 2484 (TCPS)
 # Oracle TCPS needs a wallet once: crates/kernway-orm-oracle/tests/support/oracle-tcps-setup.sh
 set -euo pipefail
-DB="${1:?usage: $0 mysql|oracle|sqlite|redis|postgres|mongodb|mssql|nats|rabbitmq|meilisearch|kafka|mariadb|valkey|s3|http-client|ssh|security|ws}"
+DB="${1:?usage: $0 mysql|oracle|sqlite|redis|postgres|mongodb|mssql|nats|rabbitmq|meilisearch|kafka|mariadb|valkey|s3|http-client|ssh|security|ws|parity}"
 # CI workflow whose jobs for this commit are the cross-OS evidence.
 WORKFLOW=drivers.yml; IMAGE=""; EXTRA=()
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -308,7 +309,30 @@ SELECT banner_full FROM v\$version;' | sqlplus -s system/oracle_pw@//localhost:1
     VERSION="Autobahn Testsuite $(docker run --rm --entrypoint wstest "$IMAGE" --autobahnversion 2>/dev/null | sed -n 's/^AutobahnTestSuite //p')"
     CRATE=kernway-ws; FEATURES=(); TITLE="WebSocket server"; SKIP=()
     ;;
-  *) echo "unknown database: $DB (mysql | oracle | sqlite | redis | postgres | mongodb | mssql | nats | rabbitmq | meilisearch | kafka | mariadb | valkey | s3 | http-client | ssh | security | ws)" >&2; exit 2 ;;
+  parity)
+    # Feature parity with Spring Boot, axum and actix-web: the evidence is the
+    # workspace's own tests across the crates that make up a web app. No
+    # containers; the cross-OS evidence is the workspace CI run.
+    WORKFLOW=workspace.yml
+    C="none (the tests start what they need)"; IMAGE="none"
+    VERSION="Kernway (this commit) vs Spring Boot, axum, actix-web"
+    CRATE=kernway-server; TITLE="Framework parity"
+    # Tests that need a server of their own have their own reports
+    # (http-client against go-httpbin, ws against Autobahn, the SQL drivers'
+    # sqllogictest): left out here rather than counted as skipped.
+    SKIP=(--skip sqllogictest_suite --skip autobahn_fuzzingclient)
+    while read -r t; do SKIP+=(--skip "$t"); done < <(awk '/#\[test\]/ { t = 1; next } t && /^fn / { match($0, /fn [a-z0-9_]+/); print substr($0, RSTART + 3, RLENGTH - 3); t = 0 }' "$ROOT/crates/kernway-http-client/tests/live.rs")
+    FEATURES=(--all-features)
+    for p in kernway-security kernway-http kernway-web kernway-validation kernway-scheduler \
+        kernway-events kernway-resilience kernway-openapi kernway-ws kernway-sse kernway-cache-memory \
+        kernway-cache-core kernway-config kernway-i18n kernway-oauth2 di-core di-macro \
+        kernway-orm-sqlite kernway-orm-sql kernway-orm-macro kernway-orm-core kernway-metrics \
+        kernway-log kernway-htmx kernway-static kernway-compress kernway-cli kernway-core \
+        hello-controller kernway-orm-web kernway-tls kernway-http-client rt-net; do
+      FEATURES+=(-p "$p")
+    done
+    ;;
+  *) echo "unknown database: $DB (mysql | oracle | sqlite | redis | postgres | mongodb | mssql | nats | rabbitmq | meilisearch | kafka | mariadb | valkey | s3 | http-client | ssh | security | ws | parity)" >&2; exit 2 ;;
 esac
 
 # The SQL drivers also run SQLite's official sqllogictest suite, all 622

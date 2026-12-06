@@ -12,6 +12,13 @@ acceptance/run.sh mongodb  # -> docs/acceptance/mongodb.md (MongoDB 8.0: standal
 acceptance/run.sh mssql    # -> docs/acceptance/mssql.md (SQL Server 2022, TLS in every mode)
 ```
 
+`acceptance/run.sh parity` (-> `docs/acceptance/parity.md`) is the same report
+for the framework as a whole: each row is a feature Spring Boot, axum or
+actix-web gives an application, named in their words, with the Kernway tests
+that show it works here. What Kernway lacks is a `GAP` row. It needs no
+containers. Speed is compared separately, on every commit, by
+[`benchmarks/framework-comparison`](../benchmarks/framework-comparison/).
+
 The script creates or reuses the container (data is kept), waits for the
 database, prepares accounts and certificates, runs **every** test of the driver
 crate one at a time (`--test-threads=1 --nocapture`), and renders the report

@@ -16,14 +16,17 @@ meta = json.load(open(meta_path))
 results = OrderedDict()
 cur = None
 for raw in open(log_path, encoding="utf-8", errors="replace"):
-    line = raw.rstrip("\n")
+    line = re.sub(r"\x1b\[[0-9;]*m", "", raw.rstrip("\n"))
     m = re.match(r"^test (\S+) \.\.\. ?(.*)$", line)
-    if m:
+    # trybuild prints its cases as "test tests/ui/x.rs ... ok" inside its own
+    # test: a path is never a test name, so those lines stay its output.
+    if m and "/" not in m.group(1):
         cur = m.group(1)
         results[cur] = {"status": None, "out": []}
         rest = m.group(2).strip()
         if rest in ("ok", "FAILED") or rest.startswith("ignored"):
-            results[cur]["status"] = rest.split()[0]
+            # "ignored, <reason>" carries the #[ignore] reason after a comma.
+            results[cur]["status"] = rest.split()[0].rstrip(",")
         elif rest:
             results[cur]["out"].append(rest)
         continue
@@ -86,7 +89,9 @@ w = out.append
 w(f"# {title} — acceptance report")
 w("")
 container = meta.get("container", "")
-if container.startswith("none (native"):
+if container.startswith("none (the tests"):
+    where = "Kernway servers and clients the tests start themselves"
+elif container.startswith("none (native"):
     where = "real servers running natively"
 elif container.startswith("servers in Docker"):
     where = "real servers in Docker"
@@ -103,7 +108,9 @@ for k in ["generated", "server", "image", "container", "driver commit", "rustc",
     if k in meta:
         w(f"| {k} | {meta[k]} |")
 w("")
-verdict = "PASSED" if not (bad_evidence or any(v != "PASS" for v in all_status.values())) else "FAILED"
+# A test left #[ignore]d on purpose did not run; it fails the verdict only as
+# evidence (above). Everything that ran must have passed.
+verdict = "PASSED" if not (bad_evidence or any(v not in ("PASS", "IGNORED") for v in all_status.values())) else "FAILED"
 w(f"## Verdict: implemented features **{verdict}** · completeness **{counts['PASS']}/{complete}**"
   + (" — NOT complete" if counts["GAP"] else " — complete"))
 w("")

@@ -400,6 +400,8 @@ Progress follows the [walking-skeleton milestones](docs/design/MILESTONES.md) �
 | **M5** — hot reload | ⏳ | Template/static reload without restart; Rust changes via zero-downtime socket handover |
 | **M6** — production build | ⏳ | `kernway build` → one static binary, assets embedded, allocator decision |
 
+How Kernway lines up with Spring Boot, axum and actix-web feature by feature, each feature backed by a test, is in **[`docs/acceptance/parity.md`](docs/acceptance/parity.md)** (`acceptance/run.sh parity`); speed against axum and actix-web is measured on every commit by [`benchmarks/framework-comparison`](benchmarks/framework-comparison/).
+
 Every database and message-bus driver is accepted against a real server ([`acceptance/`](acceptance/README.md), reports in [`docs/acceptance/`](docs/acceptance/)). What the drivers do not do yet is listed in **[`docs/GAPS.md`](docs/GAPS.md)**, with how to request it.
 
 ---
