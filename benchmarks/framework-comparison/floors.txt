@@ -41,7 +41,12 @@ plaintext    0    actix  0.89   0.99      CI 042ffbb
 # local 4-vCPU run measured plaintext 1.21x axum / 1.15x actix, json 1.50x /
 # 1.15x; CI's next runs ratchet these floors up.
 download     1    axum   1.16   1.29      CI median a19418a 41a9380 d1cbc62
-download     1    actix  1.22   1.35      CI median a19418a 41a9380 d1cbc62
+# download vs actix: lowered from 1.22 (user's decision, 2026-12-06). Xeon
+# runners measure 1.15x (6973P-C, fc97c5d) and 1.16x (8370C, profile run
+# 47651992756) against 1.24-1.90x on EPYC: both servers spend their CPUs on
+# AES-GCM and copies, which no framework skips in user space. The floor is
+# the lowest ratio less 10 %; kTLS + sendfile is the way to lift it.
+download     1    actix  1.04   1.15      CI lowest fc97c5d (Xeon 6973P-C)
 upload       1    axum   1.31   1.46      CI min dcb72ea (EPYC 9V74, 9V45, Xeon 8573C)
 upload       1    actix  1.32   1.47      CI min dcb72ea (EPYC 9V74, 9V45, Xeon 8573C)
 plaintext    1    axum   0.87   0.97      CI median a19418a 41a9380 d1cbc62
