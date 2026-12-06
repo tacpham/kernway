@@ -92,6 +92,12 @@ two copies.
 So the session moves only when it is about to send a file large enough to
 gain — the design above. (c3ba2ee made the feature opt-in until it did.)
 
+CI (74eb8cc, EPYC 9V74, the hybrid design): HTTPS download 1.66x actix,
+upload 1.68x, json 1.10x, plaintext 1.03x — the file gain kept, small
+requests back to rustls's numbers. (48f63c3 had the design but dropped a
+session already in the kernel at its second large file; the mid-connection
+test in `kernway-tls` and the server's HTTPS test now cover a second file.)
+
 ## Safety
 
 - The keys are in the process's memory either way; the hand-over copies
