@@ -5,11 +5,11 @@
 
 | | |
 |---|---|
-| generated | 2026-12-06 02:15 UTC |
+| generated | 2026-12-06 02:50 UTC |
 | server | Kernway (this commit) vs Spring Boot, axum, actix-web |
 | image | none |
 | container | none (the tests start what they need) |
-| driver commit | ee89f6b on main |
+| driver commit | c4fb351 on main |
 | rustc | rustc 1.100.0 (0ef1bc386 2026-11-09) |
 | command | `cargo test -p kernway-server --all-features -p kernway-security -p kernway-http -p kernway-web -p kernway-validation -p kernway-scheduler -p kernway-events -p kernway-resilience -p kernway-openapi -p kernway-ws -p kernway-sse -p kernway-cache-memory -p kernway-cache-core -p kernway-config -p kernway-i18n -p kernway-oauth2 -p di-core -p di-macro -p kernway-orm-sqlite -p kernway-orm-sql -p kernway-orm-macro -p kernway-orm-core -p kernway-metrics -p kernway-log -p kernway-htmx -p kernway-static -p kernway-compress -p kernway-cli -p kernway-core -p hello-controller -p kernway-orm-web -p kernway-tls -p kernway-http-client -p rt-net --lib --tests -- --test-threads=1 --nocapture  --skip sqllogictest_suite --skip autobahn_fuzzingclient --skip requests_carry_their_headers_query_and_body --skip status_codes_and_bodiless_responses --skip redirects_are_followed_with_the_method_rules --skip credentials_never_follow_a_redirect_to_another_origin --skip basic_and_bearer_authentication --skip cookies_are_stored_sent_and_expired --skip compressed_responses_are_inflated --skip chunked_bodies_trailers_ranges_and_streaming --skip slow_servers_hit_the_timeout_and_the_client_recovers --skip ipv6_and_names_resolve_and_connect --skip tls_against_a_private_ca --skip mutual_tls_presents_the_client_certificate --skip a_keep_alive_the_server_closed_is_not_used_for_the_next_post --skip many_requests_share_the_pool_across_tasks` |
 
@@ -18,7 +18,7 @@
 - *Implemented features* passes only if every test ran and passed (no skips) in this run.
 - *Completeness* counts 🚧 gaps (listed below) against the full feature catalog.
 - Features verified: **69 / 72** (3 not implemented yet, 0 failing; 0 not applicable to Framework parity).
-- Tests run: 1142 — 1132 passed, 0 failed, 0 skipped (a skip is a failure here: the environment was incomplete), 10 ignored.
+- Tests run: 1147 — 1137 passed, 0 failed, 0 skipped (a skip is a failure here: the environment was incomplete), 10 ignored.
 - A feature is ✅ only when every test listed as its evidence ran and passed in this run.
 
 ## Routing
@@ -113,7 +113,7 @@
 | Entities mapped from structs: columns, keys, composite keys, many-to-one (Spring Data JPA @Entity · SeaORM · Diesel) | ✅ PASS | `every_field_becomes_a_column_in_declaration_order`<br>`column_types_are_inferred_from_the_rust_type`<br>`several_ids_form_a_tuple_key_in_declaration_order`<br>`many_to_one_records_the_relation_and_keeps_the_column` |
 | Derived query methods findBy / countBy / existsBy (Spring Data repositories) | ✅ PASS | `find_by_with_an_option_return_fetches_one`<br>`find_all_by_and_a_vec_return_fetch_every_match`<br>`every_operator_suffix_maps_to_its_filter`<br>`count_by_and_exists_by`<br>`misuse_is_rejected_at_compile_time` |
 | CRUD, filters, paging, batches and transactions across SQL dialects (Spring Data · SeaORM · sqlx) | ✅ PASS | `golden_crud_statements_for_every_dialect`<br>`filters_specs_and_pages_for_every_dialect`<br>`batches_for_every_dialect`<br>`transactions_bracket_their_work_for_every_dialect` |
-| Schema migrations: the database follows a schema file; destructive changes held back; renames keep data; one instance migrates at a time (Flyway / Liquibase · sqlx migrate · SeaORM migrations) | ✅ PASS | `an_empty_database_is_created_then_left_alone`<br>`a_destructive_change_is_classed_held_with_its_reason`<br>`a_rename_that_also_widens_keeps_the_data`<br>`two_instances_syncing_at_once_apply_each_change_once`<br>`a_dumped_schema_resolves_back_to_the_database_it_came_from` |
+| Schema migrations: the database follows a schema file; destructive changes held back; renames keep data; one instance migrates at a time; plan / apply / dump from the command line (Flyway / Liquibase · sqlx migrate · SeaORM migrations · Prisma migrate) | ✅ PASS | `an_empty_database_is_created_then_left_alone`<br>`a_destructive_change_is_classed_held_with_its_reason`<br>`a_rename_that_also_widens_keeps_the_data`<br>`two_instances_syncing_at_once_apply_each_change_once`<br>`a_dumped_schema_resolves_back_to_the_database_it_came_from`<br>`plan_apply_and_dump_follow_the_schema_file` |
 | REST paging, sorting and filtering from the query string with a field whitelist (Spring Data REST · Pageable) | ✅ PASS | `ui::tests::a_full_query_parses_into_filters_sort_and_paging`<br>`tests::rejects_fields_outside_the_whitelist`<br>`tests::page_size_is_clamped_to_max`<br>`ui::tests::pages_of_equal_rows_neither_repeat_nor_skip` |
 | Optimistic merge of concurrent edits field by field (no built-in elsewhere) | ✅ PASS | `merge::tests::edits_to_different_fields_are_both_kept`<br>`merge::tests::the_same_field_changed_twice_comes_back_as_a_conflict` |
 | Embedded SQLite in-process: WAL, foreign keys, cancellation, backup, no blocking of the event loop (Spring with xerial JDBC · sqlx sqlite) | ✅ PASS | `a_file_database_persists_uses_wal_and_enforces_foreign_keys`<br>`a_long_query_does_not_stall_the_reactor`<br>`a_cancelled_query_is_interrupted_and_the_connection_is_free_at_once`<br>`online_backup_copies_a_consistent_database` |
@@ -372,12 +372,17 @@
 | `config::tests::a_missing_name_or_port_is_an_error` | PASS | no |
 | `config::tests::a_project_reads_its_app_and_groups` | PASS | no |
 | `config::tests::the_project_and_includes_can_live_elsewhere` | PASS | no |
+| `db::tests::a_password_never_reaches_an_error` | PASS | no |
+| `db::tests::flags_are_read_and_repeatable` | PASS | no |
+| `db::tests::unknown_commands_flags_and_missing_values_are_refused` | PASS | no |
 | `deploy::tests::the_release_comes_from_the_tarball_name` | PASS | no |
 | `deploy::tests::the_unit_starts_through_current_and_reloads_by_handover` | PASS | yes |
 | `dev::tests::a_scan_sees_edits_additions_and_removals_but_not_build_output` | PASS | yes |
 | `dev::tests::browser_files_need_no_build_unless_compiled_in` | PASS | no |
 | `dev::tests::what_the_app_reads_at_start_restarts_it` | PASS | no |
 | `remote::tests::values_are_quoted_for_bash` | PASS | no |
+| `mistakes_are_reported_without_touching_the_database` | PASS | no |
+| `plan_apply_and_dump_follow_the_schema_file` | PASS | yes |
 | `tests::a_compression_bomb_stops_at_the_limit` | PASS | yes |
 | `tests::a_corrupt_stream_errors` | PASS | no |
 | `tests::compressible_types` | PASS | no |
