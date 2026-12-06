@@ -250,7 +250,13 @@ mod kernel_tls {
         async fn write_all(&mut self, buf: &[u8]) -> io::Result<()> {
             match &mut self.0 {
                 Session::User(s) => s.write_all(buf).await,
-                Session::Kernel(s) => s.write_all(buf).await,
+                Session::Kernel(s) => {
+                    let r = s.write_all(buf).await;
+                    if let Err(e) = &r {
+                        kernway_log::warn!(target: "kernway_server", "kTLS diag: write_all {} -> {e} ({:?})", buf.len(), e.raw_os_error());
+                    }
+                    r
+                }
                 Session::Lost => Err(lost()),
             }
         }
@@ -258,12 +264,19 @@ mod kernel_tls {
         async fn write_head_body(&mut self, head: &[u8], body: &[u8]) -> io::Result<()> {
             match &mut self.0 {
                 Session::User(s) => s.write_all_vectored(&[head, body]).await,
-                Session::Kernel(s) => s.write_head_body(head, body).await,
+                Session::Kernel(s) => {
+                    let r = s.write_head_body(head, body).await;
+                    if let Err(e) = &r {
+                        kernway_log::warn!(target: "kernway_server", "kTLS diag: write_head_body -> {e} ({:?})", e.raw_os_error());
+                    }
+                    r
+                }
                 Session::Lost => Err(lost()),
             }
         }
 
         async fn send_file(&mut self, file: &std::fs::File, offset: u64, len: usize) -> io::Result<Option<usize>> {
+            kernway_log::warn!(target: "kernway_server", "kTLS diag: send_file asked {len} at {offset}");
             if len >= KERNEL_FROM {
                 self.try_move()?;
             }
