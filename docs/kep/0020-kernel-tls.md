@@ -12,13 +12,14 @@ superseded-by:
 
 ## Summary
 
-On Linux, after rustls completes a server handshake, the session's record
-keys move to the kernel (`setsockopt(TCP_ULP, "tls")`, `SOL_TLS`
-`TLS_TX`/`TLS_RX`). From there the connection is plain TCP to Kernway: the
-kernel encrypts what is written and decrypts what is read, and `sendfile`
-works again — a file's pages are encrypted from the page cache and never
-copied through user space. Where the kernel cannot take a session, nothing
-changes: rustls carries it as today.
+On Linux, an HTTP/1.1 TLS session that is about to send a large file moves
+to the kernel: rustls's record keys go to it (`setsockopt(TCP_ULP, "tls")`,
+`SOL_TLS` `TLS_TX`/`TLS_RX`), and from there the connection is plain TCP to
+Kernway — the kernel encrypts what is written and decrypts what is read, and
+`sendfile` works again: the file's pages are encrypted from the page cache
+and never copied through user space. Requests and small responses stay with
+rustls, which is cheaper per record. Where the kernel cannot take a session,
+nothing changes.
 
 ## Motivation
 
@@ -38,18 +39,22 @@ data, in the kernel, from the page cache to the wire.
    1.3 × AES-128-GCM / AES-256-GCM / ChaCha20-Poly1305, install keys on both
    ends of a loopback pair and send a record each way. The result says which
    sessions may move; a kernel without the `tls` module moves none.
-2. **Handshake** (`ServerTlsStream::accept_for_kernel`): rustls runs it as
-   usual, but the socket is read one record at a time (header, then exactly
-   its body). Nothing the client sent after its `Finished` — typically the
-   first request — leaves the kernel's receive queue, so the kernel decrypts
-   it with the keys it is about to get.
-3. **Hand-over** (`ServerTlsStream::into_kernel`): only if the negotiated
+2. **Record boundaries**: as rustls reads the socket, the stream follows the
+   record framing over the bytes it hands over (the five-byte headers only;
+   no extra read, no extra copy), so it always knows whether everything read
+   so far ends a whole record.
+3. **When** (`AdaptiveTls` in the server): at the first `sendfile` of 64 KiB
+   or more. Earlier, small responses would pay the kernel's per-record cost
+   (see Measured); a connection that never sends a file never moves.
+4. **Whether** (`ServerTlsStream::into_kernel`): only if the negotiated
    version and cipher passed the probe, the config allows taking the keys
-   (`enable_secret_extraction`), every byte read was a whole record, no
-   plaintext or outgoing record is held in user space, and the socket does
-   not do completion I/O (io_uring receives may already hold the client's
-   next bytes). Otherwise the session stays with rustls, unchanged.
-4. **Install**: `TCP_ULP "tls"`, then `TLS_TX` and `TLS_RX` with the key, IV
+   (`enable_secret_extraction`), the bytes read end on a record boundary,
+   rustls owes the client nothing, and the socket does not do completion I/O
+   (io_uring receives may already hold the client's next bytes). Plaintext
+   rustls already decrypted (a pipelined request) moves too and is read
+   first. Otherwise the session stays with rustls and the file goes through
+   a buffer, as before; the next file tries again.
+5. **Install**: `TCP_ULP "tls"`, then `TLS_TX` and `TLS_RX` with the key, IV
    and next sequence number of each direction.
 
 ### After the hand-over (`KernelTlsStream`)
@@ -68,9 +73,10 @@ data, in the kernel, from the page cache to the wire.
 
 ### Configuration
 
-`server.tls.kernel = true` turns it on (Linux; ignored elsewhere); off by
-default until the hand-over waits for a file (see Measured). A `ServerConfig` built by hand moves only if
-it sets `enable_secret_extraction`; `server_config()` sets it on Linux.
+On by default (Linux; ignored elsewhere); `server.tls.kernel = false` keeps
+every session in rustls. A `ServerConfig` built by hand moves only if it sets
+`enable_secret_extraction`; `server_config()` sets it on Linux. HTTP/2
+sessions stay with rustls (their files go out as DATA frames).
 
 ## Measured
 
@@ -83,11 +89,8 @@ in-kernel AES (`os_xsave`), `tls_sw_recvmsg`/`tls_decrypt_sg`. A small
 response pays that per request; a file pays it per 16 KiB record and saves
 two copies.
 
-So the session should move only when it is about to send a file large
-enough to gain: the connection stays with rustls for requests, and the
-hand-over happens at the first large `sendfile`, if nothing is held in user
-space at that moment (rustls framed by us, whole records only). Until that
-lands the feature is opt-in.
+So the session moves only when it is about to send a file large enough to
+gain — the design above. (c3ba2ee made the feature opt-in until it did.)
 
 ## Safety
 
@@ -105,8 +108,10 @@ lands the feature is opt-in.
 `kernway-tls/tests/ktls.rs`: a rustls client against a kernel session for
 every version and cipher this kernel runs — a request sent behind the
 handshake, 100 KiB both ways, a 3 MiB file by `sendfile`, `close_notify` in
-both directions — and a session accepted the ordinary way staying in user
-space. CI loads the `tls` module and sets `KW_EXPECT_KTLS`, so a probe that
+both directions — a session holding part of a record staying in user space,
+and the record tracker against every way of cutting a record stream. The
+server's HTTPS test moves at a 3 MiB file and serves requests and the file
+again on the kernel's session. CI loads the `tls` module and sets `KW_EXPECT_KTLS`, so a probe that
 finds nothing fails the job instead of skipping.
 
 ## Drawbacks
@@ -114,7 +119,9 @@ finds nothing fails the job instead of skipping.
 - Linux only; macOS and Windows have no kernel TLS for TCP.
 - TLS 1.3 KeyUpdate ends the connection (rustls's `KernelConnection` API,
   which could follow it, needs the unbuffered connection; future work).
-- The handshake costs a few more reads (one per record header).
+- A session that holds part of a record when its first large file is due
+  (a client pipelining requests) sends that file through rustls; the next
+  file tries again.
 
 ## Alternatives
 

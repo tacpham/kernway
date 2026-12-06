@@ -813,10 +813,9 @@ impl AppBuilder {
         #[cfg(feature = "http2")]
         let http2 = http2_from_config(&config);
         #[cfg(feature = "tls")]
-        // Opt-in for now: the kernel wins on files and loses on small
-        // requests (KEP-0020, "Measured"), until sessions move only when a
-        // file is about to be sent.
-        let kernel_tls = config.get_str("server.tls.kernel").is_some_and(|v| v.trim() == "true");
+        // On unless `server.tls.kernel = false` (KEP-0020): a session moves
+        // only when it is about to send a large file.
+        let kernel_tls = !config.get_str("server.tls.kernel").is_some_and(|v| v.trim() == "false");
         let _ = self.context.register_instance::<Config>(Arc::new(config));
         // The application event bus (empty if no listener was added), as a bean.
         let bus = self.bus.take().or_else(|| self.events.take().map(kernway_events::EventBusBuilder::build));
@@ -1355,37 +1354,20 @@ impl KernwayApp {
             async move {
                 #[cfg(feature = "tls")]
                 if let Some(tls) = tls {
-                    // The session moves to the kernel after the handshake
-                    // where it can (KEP-0020); the handshake then reads one
-                    // record at a time.
-                    #[cfg(target_os = "linux")]
-                    if kernel_tls && !stream.is_completion() {
-                        let accept = kernway_tls::ServerTlsStream::accept_for_kernel(stream, tls);
-                        let Ok(Ok(stream)) = rt_core::timeout(conn.limits.head_timeout, accept).await else { return };
-                        match stream.into_kernel() {
-                            Ok(stream) => {
-                                let h2 = stream.alpn_protocol() == Some(b"h2");
-                                serve_tls(stream, h2, router, context, middlewares, static_files, conn, shutdown).await;
-                            }
-                            Err(kernway_tls::ktls::IntoKernel::Kept(stream)) => {
-                                let h2 = stream.alpn_protocol() == Some(b"h2");
-                                serve_tls(*stream, h2, router, context, middlewares, static_files, conn, shutdown).await;
-                            }
-                            // The keys were taken and the kernel refused
-                            // them: nothing can be sent safely; close.
-                            Err(kernway_tls::ktls::IntoKernel::Lost(e)) => {
-                                kernway_log::debug!(target: "kernway_server", "kernel TLS refused a session: {e}");
-                            }
-                        }
-                        return;
-                    }
                     // A client that stalls mid-handshake is let go like one
                     // that stalls mid-head.
                     let accept = kernway_tls::ServerTlsStream::accept(stream, tls);
-                    if let Ok(Ok(stream)) = rt_core::timeout(conn.limits.head_timeout, accept).await {
-                        let h2 = stream.alpn_protocol() == Some(b"h2");
-                        serve_tls(stream, h2, router, context, middlewares, static_files, conn, shutdown).await;
+                    let Ok(Ok(stream)) = rt_core::timeout(conn.limits.head_timeout, accept).await else { return };
+                    let h2 = stream.alpn_protocol() == Some(b"h2");
+                    // HTTP/1.1 sessions move to the kernel when they are
+                    // about to send a large file (KEP-0020).
+                    #[cfg(target_os = "linux")]
+                    if kernel_tls && !h2 {
+                        let stream = crate::conn::transport::AdaptiveTls::new(stream);
+                        serve_connection(stream, router, context, middlewares, static_files, conn, shutdown).await;
+                        return;
                     }
+                    serve_tls(stream, h2, router, context, middlewares, static_files, conn, shutdown).await;
                     return;
                 }
                 serve_connection(stream, router, context, middlewares, static_files, conn, shutdown).await;

@@ -47,11 +47,67 @@ pub struct TlsStream<C> {
     tls: Session<C>,
     /// Encrypted records on their way to the socket, reused write after write.
     outbox: Vec<u8>,
-    /// Every byte taken from the socket was a whole record fed on its own
-    /// (`accept_for_kernel`): rustls holds no partial record, so the session
-    /// can move to the kernel. Any other read clears it.
+    /// Where the bytes handed to rustls stand in the record stream: at a
+    /// boundary, rustls holds no partial record and the session can move to
+    /// the kernel (KEP-0020).
+    records: RecordTracker,
+}
+
+/// Follows TLS record framing over the bytes read from the socket — the
+/// five-byte headers only, as they pass — to tell whether everything read so
+/// far ends on a record boundary.
+#[derive(Default)]
+pub(crate) struct RecordTracker {
+    header: [u8; 5],
+    /// Header bytes seen of the record in progress (0..=5).
+    have: usize,
+    /// Body bytes still to come of the record in progress.
+    body_left: usize,
+}
+
+impl RecordTracker {
+    fn see(&mut self, mut bytes: &[u8]) {
+        while !bytes.is_empty() {
+            if self.have < 5 {
+                let n = (5 - self.have).min(bytes.len());
+                self.header[self.have..self.have + n].copy_from_slice(&bytes[..n]);
+                self.have += n;
+                bytes = &bytes[n..];
+                if self.have == 5 {
+                    self.body_left = usize::from(u16::from_be_bytes([self.header[3], self.header[4]]));
+                    if self.body_left == 0 {
+                        self.have = 0;
+                    }
+                }
+            } else {
+                let n = self.body_left.min(bytes.len());
+                self.body_left -= n;
+                bytes = &bytes[n..];
+                if self.body_left == 0 {
+                    self.have = 0;
+                }
+            }
+        }
+    }
+
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    record_exact: bool,
+    pub(crate) fn at_boundary(&self) -> bool {
+        self.have == 0
+    }
+}
+
+/// The socket as rustls reads it, every byte shown to the tracker.
+struct Tracked<'a> {
+    socket: &'a mut dyn io::Read,
+    records: &'a mut RecordTracker,
+}
+
+impl io::Read for Tracked<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.socket.read(buf)?;
+        self.records.see(&buf[..n]);
+        Ok(n)
+    }
 }
 
 /// The `rustls` connection and the plaintext already taken out of it.
@@ -155,7 +211,7 @@ impl AsyncTlsStream {
     /// (SQL Server's TDS 7.x carries the handshake inside PRELOGIN packets);
     /// from here on its records go straight over `tcp`.
     pub fn from_handshaken(tcp: AsyncTcpStream, conn: ClientConnection) -> Self {
-        Self { tcp, tls: Session::new(conn), outbox: Vec::new(), record_exact: false }
+        Self { tcp, tls: Session::new(conn), outbox: Vec::new(), records: RecordTracker::default() }
     }
 }
 
@@ -172,28 +228,7 @@ impl ServerTlsStream {
 
     pub(crate) fn new_server(tcp: AsyncTcpStream, config: Arc<ServerConfig>) -> io::Result<Self> {
         let conn = ServerConnection::new(config).map_err(to_io)?;
-        Ok(Self { tcp, tls: Session::new(conn), outbox: Vec::new(), record_exact: true })
-    }
-
-    #[cfg(target_os = "linux")]
-    pub(crate) fn is_handshaking(&self) -> bool {
-        self.tls.conn.is_handshaking()
-    }
-
-    #[cfg(target_os = "linux")]
-    pub(crate) async fn flush_records(&mut self) -> io::Result<()> {
-        self.flush_tls().await
-    }
-
-    #[cfg(target_os = "linux")]
-    pub(crate) fn socket_mut(&mut self) -> &mut AsyncTcpStream {
-        &mut self.tcp
-    }
-
-    /// Feed one whole record read from the socket.
-    #[cfg(target_os = "linux")]
-    pub(crate) fn feed_record(&mut self, record: &[u8]) -> io::Result<()> {
-        self.tls.feed(record)
+        Ok(Self { tcp, tls: Session::new(conn), outbox: Vec::new(), records: RecordTracker::default() })
     }
 
     /// The negotiated version and cipher suite, once the handshake is done.
@@ -202,29 +237,33 @@ impl ServerTlsStream {
         Some((self.tls.conn.protocol_version()?, self.tls.conn.negotiated_cipher_suite()?.suite()))
     }
 
-    /// Nothing is held in user space that the kernel would not see: no
-    /// partial record, no plaintext set aside, nothing left to send, no
-    /// close seen, and no receives already completed into our buffers.
+    /// Nothing is held in user space that the kernel would not see: every
+    /// byte read ends a whole record (plaintext rustls decrypted is carried
+    /// over), nothing is left to send, no close seen, and no receives already
+    /// completed into our buffers (io_uring).
     #[cfg(target_os = "linux")]
     pub(crate) fn clean_for_kernel(&self) -> bool {
-        self.record_exact
+        self.records.at_boundary()
             && !self.tls.conn.is_handshaking()
             && !self.tls.conn.wants_write()
-            && self.tls.inbox.is_empty()
             && !self.tls.closed
             && !self.tcp.is_completion()
     }
 
-    /// Give up the session's keys: the socket and the secrets for both
-    /// directions, with their next sequence numbers.
+    /// Give up the session's keys: the socket, the plaintext rustls already
+    /// decrypted (the kernel will not see those records again), and the
+    /// secrets for both directions with their next sequence numbers.
     #[cfg(target_os = "linux")]
-    pub(crate) fn take_secrets(self) -> io::Result<(AsyncTcpStream, rustls::ExtractedSecrets)> {
+    pub(crate) fn take_secrets(mut self) -> io::Result<(AsyncTcpStream, Vec<u8>, rustls::ExtractedSecrets)> {
+        self.tls.drain_plaintext()?;
+        let mut plaintext = std::mem::take(&mut self.tls.inbox);
+        plaintext.drain(..self.tls.inbox_pos);
         // The deprecated call is the one the buffered connection has; what
         // it lacks (KeyUpdate, client-side tickets) the kernel stream answers
         // by ending the connection.
         #[allow(deprecated)]
         let secrets = self.tls.conn.dangerous_extract_secrets().map_err(to_io)?;
-        Ok((self.tcp, secrets))
+        Ok((self.tcp, plaintext, secrets))
     }
 
     /// The host name the client asked for (SNI), if it sent one.
@@ -349,8 +388,8 @@ where
             // rustls holds no plaintext now, so its received-plaintext limit
             // cannot refuse the read: records go from the socket into its
             // buffer, are decrypted in place, and the loop hands them over.
-            let tls = &mut self.tls;
-            if self.tcp.read_with(|socket| tls.conn.read_tls(socket)).await? == 0 {
+            let (tls, records) = (&mut self.tls, &mut self.records);
+            if self.tcp.read_with(|socket| tls.conn.read_tls(&mut Tracked { socket, records })).await? == 0 {
                 tls.closed = true;
                 return Ok(0);
             }
@@ -441,9 +480,8 @@ where
     /// them, setting aside any plaintext. Returns the socket bytes read
     /// (`0` at EOF).
     async fn pump_from_socket(&mut self) -> io::Result<usize> {
-        self.record_exact = false;
-        let tls = &mut self.tls;
-        let n = self.tcp.read_with(|socket| tls.conn.read_tls(socket)).await?;
+        let (tls, records) = (&mut self.tls, &mut self.records);
+        let n = self.tcp.read_with(|socket| tls.conn.read_tls(&mut Tracked { socket, records })).await?;
         if n > 0 {
             tls.conn.process_new_packets().map_err(to_io)?;
             tls.drain_plaintext()?;
@@ -548,4 +586,41 @@ where
 /// Map a `rustls` error to `io::Error`.
 fn to_io(e: rustls::Error) -> io::Error {
     io::Error::other(e)
+}
+
+#[cfg(test)]
+mod record_tests {
+    use super::RecordTracker;
+
+    fn record(len: u16) -> Vec<u8> {
+        let mut r = vec![23, 3, 3];
+        r.extend(len.to_be_bytes());
+        r.extend(std::iter::repeat_n(0xAB, usize::from(len)));
+        r
+    }
+
+    #[test]
+    fn the_tracker_finds_boundaries_however_the_bytes_are_cut() {
+        let mut stream = Vec::new();
+        let mut ends = vec![0];
+        for len in [0u16, 1, 5, 300, 16_401, 2] {
+            stream.extend(record(len));
+            ends.push(stream.len());
+        }
+        for cut in 1..=stream.len().min(40) {
+            let mut t = RecordTracker::default();
+            let mut seen = 0;
+            for piece in stream.chunks(cut) {
+                t.see(piece);
+                seen += piece.len();
+                assert_eq!(t.at_boundary(), ends.contains(&seen), "cut {cut}, at {seen}");
+            }
+        }
+        // A byte at a time over the large record, too.
+        let mut t = RecordTracker::default();
+        for (i, b) in stream.iter().enumerate() {
+            t.see(std::slice::from_ref(b));
+            assert_eq!(t.at_boundary(), ends.contains(&(i + 1)), "at {}", i + 1);
+        }
+    }
 }

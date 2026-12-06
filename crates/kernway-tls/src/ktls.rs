@@ -3,16 +3,14 @@
 //! `sendfile` included, with the file's pages encrypted in the kernel and
 //! never copied through user space.
 //!
-//! The order matters, and each step is what keeps it safe:
-//! 1. [`ServerTlsStream::accept_for_kernel`] runs the handshake reading the
-//!    socket one record at a time, so no byte the client sent after its
-//!    `Finished` is taken out of the kernel: a request pipelined behind the
-//!    handshake is still in the socket, for the kernel to decrypt.
-//! 2. Everything rustls owes the client (its `Finished`, session tickets) is
-//!    written before the keys are taken; rustls refuses otherwise.
-//! 3. [`ServerTlsStream::into_kernel`] hands over only a version and cipher
-//!    [`rt_net::ktls::probe`] found working on this kernel, so the keys are
-//!    given up only where they will be taken.
+//! A session moves when it is clean: every byte read from the socket ends a
+//! whole record (the stream follows record framing as rustls reads, see
+//! `RecordTracker`), rustls owes the client nothing, and the socket does not
+//! do completion I/O. Plaintext rustls already decrypted moves with it, read
+//! first. Only a version and cipher [`rt_net::ktls::probe`] found working are
+//! handed over, so the keys are given up only where they will be taken. The
+//! server moves a session when it is about to send a large file: the
+//! kernel's per-record cost loses on small responses and wins on files.
 //!
 //! After the hand-over, a record that is not application data (the client's
 //! `close_notify`, or a TLS 1.3 KeyUpdate) ends the connection, and the
@@ -28,8 +26,6 @@ use rustls::{CipherSuite, ConnectionTrafficSecrets, ProtocolVersion, ServerConfi
 
 use crate::stream::ServerTlsStream;
 
-/// The largest TLS record on the wire: 2^14 plaintext + 256 of expansion.
-const MAX_RECORD: usize = (1 << 14) + 256;
 /// The most plaintext one record carries.
 const RECORD_PLAINTEXT: u64 = 1 << 14;
 
@@ -97,28 +93,9 @@ pub enum IntoKernel {
 }
 
 impl ServerTlsStream {
-    /// [`accept`](Self::accept), reading the handshake one record at a time
-    /// so that nothing after the client's `Finished` leaves the socket — the
-    /// condition for [`into_kernel`](Self::into_kernel). A few more reads per
-    /// handshake than `accept`.
-    pub async fn accept_for_kernel(tcp: AsyncTcpStream, config: std::sync::Arc<ServerConfig>) -> io::Result<Self> {
-        let mut stream = Self::new_server(tcp, config)?;
-        let mut record = Vec::with_capacity(MAX_RECORD);
-        while stream.is_handshaking() {
-            stream.flush_records().await?;
-            if !stream.is_handshaking() {
-                break;
-            }
-            read_record(stream.socket_mut(), &mut record).await?;
-            stream.feed_record(&record)?;
-        }
-        stream.flush_records().await?;
-        Ok(stream)
-    }
-
     /// Move the session to the kernel. [`IntoKernel::Kept`] if it cannot go
-    /// (a cipher this kernel lacks, a config that keeps its keys, bytes
-    /// already read past the handshake, completion I/O on the socket).
+    /// now (a cipher this kernel lacks, a config that keeps its keys, part of
+    /// a record already read, completion I/O on the socket).
     pub fn into_kernel(self) -> Result<KernelTlsStream, IntoKernel> {
         let Some(suite) = self.negotiated() else { return Err(IntoKernel::Kept(Box::new(self))) };
         let Some((version, cipher)) = kernel_suite(suite.0, suite.1) else {
@@ -128,7 +105,7 @@ impl ServerTlsStream {
             return Err(IntoKernel::Kept(Box::new(self)));
         }
         let alpn = self.alpn_protocol().map(<[u8]>::to_vec);
-        let (tcp, secrets) = match self.take_secrets() {
+        let (tcp, prefix, secrets) = match self.take_secrets() {
             Ok(v) => v,
             Err(e) => return Err(IntoKernel::Lost(e)),
         };
@@ -139,31 +116,8 @@ impl ServerTlsStream {
         let rx = Keys { key: rx_key, iv: rx_iv, seq: secrets.rx.0 };
         ktls::install(&tcp, version, cipher, tx, rx).map_err(IntoKernel::Lost)?;
         MOVED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        Ok(KernelTlsStream { tcp, records_left: record_budget(cipher), alpn, closed: false })
+        Ok(KernelTlsStream { tcp, records_left: record_budget(cipher), alpn, closed: false, prefix, prefix_pos: 0 })
     }
-}
-
-/// Read exactly one TLS record (header and body) from `tcp` into `out`.
-async fn read_record(tcp: &mut AsyncTcpStream, out: &mut Vec<u8>) -> io::Result<()> {
-    out.clear();
-    out.resize(5, 0);
-    read_exact(tcp, &mut out[..5]).await?;
-    let len = usize::from(u16::from_be_bytes([out[3], out[4]]));
-    if len > MAX_RECORD {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "TLS record too large"));
-    }
-    out.resize(5 + len, 0);
-    read_exact(tcp, &mut out[5..]).await
-}
-
-async fn read_exact(tcp: &mut AsyncTcpStream, mut buf: &mut [u8]) -> io::Result<()> {
-    while !buf.is_empty() {
-        match tcp.read(buf).await? {
-            0 => return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "peer closed during TLS handshake")),
-            n => buf = &mut buf[n..],
-        }
-    }
-    Ok(())
 }
 
 /// A TLS session the kernel encrypts and decrypts: to us, a TCP socket.
@@ -174,6 +128,9 @@ pub struct KernelTlsStream {
     alpn: Option<Vec<u8>>,
     /// A control record arrived; reads return end of stream from here.
     closed: bool,
+    /// Plaintext rustls decrypted before the hand-over, read first.
+    prefix: Vec<u8>,
+    prefix_pos: usize,
 }
 
 impl KernelTlsStream {
@@ -190,6 +147,16 @@ impl KernelTlsStream {
     /// Read decrypted application data; `Ok(0)` at end of stream, which
     /// includes a `close_notify` or any other record that is not data.
     pub async fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.prefix_pos < self.prefix.len() {
+            let n = buf.len().min(self.prefix.len() - self.prefix_pos);
+            buf[..n].copy_from_slice(&self.prefix[self.prefix_pos..self.prefix_pos + n]);
+            self.prefix_pos += n;
+            if self.prefix_pos == self.prefix.len() {
+                self.prefix = Vec::new();
+                self.prefix_pos = 0;
+            }
+            return Ok(n);
+        }
         if self.closed {
             return Ok(0);
         }
@@ -238,9 +205,11 @@ impl KernelTlsStream {
         let _ = self.tcp.shutdown(std::net::Shutdown::Write);
     }
 
-    /// The socket, for a protocol that takes it over (a WebSocket).
-    pub fn into_inner(self) -> AsyncTcpStream {
-        self.tcp
+    /// The socket, for a protocol that takes it over (a WebSocket). `None`
+    /// while plaintext carried over from rustls is still unread: the socket
+    /// alone would lose it.
+    pub fn into_inner(self) -> Option<AsyncTcpStream> {
+        (self.prefix_pos == self.prefix.len()).then_some(self.tcp)
     }
 }
 
@@ -274,7 +243,7 @@ mod tests {
                 (a, listener)
             })
             .unwrap();
-        let mut s = KernelTlsStream { tcp: a, records_left: 5, alpn: None, closed: false };
+        let mut s = KernelTlsStream { tcp: a, records_left: 5, alpn: None, closed: false, prefix: Vec::new(), prefix_pos: 0 };
         s.spend(1).unwrap(); // 2
         s.spend(16 * 1024 + 1).unwrap(); // 3
         assert!(s.spend(0).is_err(), "nothing left");

@@ -173,45 +173,126 @@ mod tls {
     }
 }
 
-/// HTTP over a TLS session the kernel carries (KEP-0020): to us a TCP
-/// socket, `sendfile` included — the kernel encrypts the file's pages.
+/// HTTP over TLS that moves to kernel TLS (KEP-0020) when it is about to
+/// send a large file: rustls carries requests and small responses, where
+/// the kernel's per-record cost loses; the kernel carries the file, by
+/// `sendfile` from the page cache, and the rest of the connection.
+#[cfg(all(feature = "tls", target_os = "linux"))]
+pub(crate) use kernel_tls::AdaptiveTls;
+
 #[cfg(all(feature = "tls", target_os = "linux"))]
 mod kernel_tls {
     use super::{SocketAddr, Transport, UpgradedRead, UpgradedWrite};
-    use kernway_tls::ktls::KernelTlsStream;
+    use kernway_tls::ktls::{IntoKernel, KernelTlsStream};
+    use kernway_tls::ServerTlsStream;
     use std::io;
 
-    impl Transport for KernelTlsStream {
+    /// The smallest file range worth moving the session for: below it the
+    /// kernel's per-record cost outweighs the copies it saves.
+    const KERNEL_FROM: usize = 64 * 1024;
+
+    pub(crate) struct AdaptiveTls(Session);
+
+    enum Session {
+        User(Box<ServerTlsStream>),
+        Kernel(KernelTlsStream),
+        /// The keys were taken and the kernel refused them: nothing more
+        /// may be sent or read.
+        Lost,
+    }
+
+    fn lost() -> io::Error {
+        io::Error::new(io::ErrorKind::BrokenPipe, "the TLS session was lost moving to the kernel")
+    }
+
+    impl AdaptiveTls {
+        pub(crate) fn new(stream: ServerTlsStream) -> Self {
+            Self(Session::User(Box::new(stream)))
+        }
+
+        /// Move to the kernel if the session is clean now; stay otherwise.
+        fn try_move(&mut self) -> io::Result<()> {
+            let Session::User(user) = std::mem::replace(&mut self.0, Session::Lost) else { return Ok(()) };
+            match user.into_kernel() {
+                Ok(kernel) => {
+                    self.0 = Session::Kernel(kernel);
+                    Ok(())
+                }
+                Err(IntoKernel::Kept(user)) => {
+                    self.0 = Session::User(user);
+                    Ok(())
+                }
+                Err(IntoKernel::Lost(e)) => {
+                    kernway_log::debug!(target: "kernway_server", "kernel TLS refused a session: {e}");
+                    Err(lost())
+                }
+            }
+        }
+    }
+
+    impl Transport for AdaptiveTls {
         async fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-            KernelTlsStream::read(self, buf).await
+            match &mut self.0 {
+                Session::User(s) => s.read(buf).await,
+                Session::Kernel(s) => s.read(buf).await,
+                Session::Lost => Err(lost()),
+            }
         }
 
         async fn write_all(&mut self, buf: &[u8]) -> io::Result<()> {
-            KernelTlsStream::write_all(self, buf).await
+            match &mut self.0 {
+                Session::User(s) => s.write_all(buf).await,
+                Session::Kernel(s) => s.write_all(buf).await,
+                Session::Lost => Err(lost()),
+            }
         }
 
         async fn write_head_body(&mut self, head: &[u8], body: &[u8]) -> io::Result<()> {
-            KernelTlsStream::write_head_body(self, head, body).await
+            match &mut self.0 {
+                Session::User(s) => s.write_all_vectored(&[head, body]).await,
+                Session::Kernel(s) => s.write_head_body(head, body).await,
+                Session::Lost => Err(lost()),
+            }
         }
 
         async fn send_file(&mut self, file: &std::fs::File, offset: u64, len: usize) -> io::Result<Option<usize>> {
-            match KernelTlsStream::send_file(self, file, offset, len).await {
-                Err(e) if e.kind() == io::ErrorKind::Unsupported => Ok(None),
-                other => other.map(Some),
+            if len >= KERNEL_FROM {
+                self.try_move()?;
+            }
+            match &mut self.0 {
+                // Through a buffer, encrypted by rustls.
+                Session::User(_) => Ok(None),
+                Session::Kernel(s) => match s.send_file(file, offset, len).await {
+                    Err(e) if e.kind() == io::ErrorKind::Unsupported => Ok(None),
+                    other => other.map(Some),
+                },
+                Session::Lost => Err(lost()),
             }
         }
 
         fn shutdown_write(&mut self) {
-            self.close_now();
+            match &mut self.0 {
+                Session::User(s) => s.close_now(),
+                Session::Kernel(s) => s.close_now(),
+                Session::Lost => {}
+            }
         }
 
         fn peer_addr(&self) -> Option<SocketAddr> {
-            self.get_ref().peer_addr().ok()
+            match &self.0 {
+                Session::User(s) => s.get_ref().peer_addr().ok(),
+                Session::Kernel(s) => s.get_ref().peer_addr().ok(),
+                Session::Lost => None,
+            }
         }
 
         fn upgrade(self) -> Option<(Box<dyn UpgradedRead>, Box<dyn UpgradedWrite>)> {
-            // The kernel keeps encrypting and decrypting the socket's halves.
-            Transport::upgrade(self.into_inner())
+            match self.0 {
+                Session::User(s) => Transport::upgrade(*s),
+                // The kernel keeps encrypting and decrypting the socket's halves.
+                Session::Kernel(s) => s.into_inner().and_then(Transport::upgrade),
+                Session::Lost => None,
+            }
         }
     }
 }

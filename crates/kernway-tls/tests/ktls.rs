@@ -1,6 +1,7 @@
 //! Kernel TLS against a real rustls client, for every version and cipher the
-//! kernel runs: a request sent right behind the handshake (still in the
-//! socket when the keys move), data both ways, a file by `sendfile`, and
+//! kernel runs: a request sent right behind the handshake (decrypted by
+//! rustls or still in the socket when the keys move), data both ways, a file
+//! by `sendfile`, and
 //! `close_notify` from each side. Where this kernel has no TLS (a container
 //! without the module) the probe says so and each case is skipped.
 #![cfg(target_os = "linux")]
@@ -88,7 +89,7 @@ fn serve(config: Arc<rustls::ServerConfig>, file: std::path::PathBuf) -> (Socket
         rt_core::Executor::new().unwrap().block_on(async move {
             let tcp = AsyncTcpStream::from_std(tcp)?;
             let completion = tcp.is_completion();
-            let tls = ServerTlsStream::accept_for_kernel(tcp, config).await?;
+            let tls = ServerTlsStream::accept(tcp, config).await?;
             let body = std::fs::read(&file)?;
             match tls.into_kernel() {
                 Ok(mut k) => {
@@ -182,7 +183,7 @@ fn a_session_handed_to_the_kernel_talks_to_rustls_for_every_cipher_it_runs() {
 }
 
 #[test]
-fn a_session_read_past_its_handshake_is_kept_in_user_space() {
+fn a_session_holding_part_of_a_record_is_kept_in_user_space() {
     if !rt_net::ktls::probe().any() {
         return;
     }
@@ -193,16 +194,30 @@ fn a_session_read_past_its_handshake_is_kept_in_user_space() {
     let server = std::thread::spawn(move || {
         let (tcp, _) = listener.accept().unwrap();
         rt_core::Executor::new().unwrap().block_on(async move {
-            // `accept` reads in chunks: rustls may hold bytes the kernel
-            // never saw, so the keys must not move.
-            let tls = ServerTlsStream::accept(AsyncTcpStream::from_std(tcp).unwrap(), config).await.unwrap();
+            let mut tls = ServerTlsStream::accept(AsyncTcpStream::from_std(tcp).unwrap(), config).await.unwrap();
+            let mut buf = [0u8; 4];
+            let mut got = 0;
+            while got < 4 {
+                got += tls.read(&mut buf[got..]).await.unwrap();
+            }
+            // The read took the start of the next record too: rustls holds
+            // bytes the kernel would never see, so the keys must not move.
             matches!(tls.into_kernel(), Err(IntoKernel::Kept(_)))
         })
     });
     let tcp = TcpStream::connect(addr).unwrap();
     let conn = ClientConnection::new(client(&id, Version::Tls13, Cipher::Aes128Gcm), "localhost".try_into().unwrap()).unwrap();
     let mut c = StreamOwned::new(conn, tcp);
-    c.write_all(b"ping").unwrap();
-    c.flush().unwrap();
+    while c.conn.is_handshaking() {
+        c.conn.complete_io(&mut c.sock).unwrap();
+    }
+    // One write: a whole record ("ping") and three bytes of the next header.
+    c.conn.writer().write_all(b"ping").unwrap();
+    let mut wire = Vec::new();
+    while c.conn.wants_write() {
+        c.conn.write_tls(&mut wire).unwrap();
+    }
+    wire.extend([23, 3, 3]);
+    c.sock.write_all(&wire).unwrap();
     assert!(server.join().unwrap().unwrap(), "kept");
 }
