@@ -23,6 +23,7 @@ kernway-security = { workspace = true }   # SecurityContext for #[require_role]
 kernway-compress = { workspace = true, optional = true } # dynamic response compression (feature)
 kernway-metrics  = { workspace = true, optional = true } # Prometheus /metrics + request metrics (feature)
 kernway-tls      = { workspace = true, optional = true } # HTTPS: rustls over the shard's socket (feature)
+kernway-h2       = { workspace = true, optional = true } # HTTP/2 (feature, KEP-0019)
 rt-net         = { workspace = true }
 rt-core        = { workspace = true }
 di-core        = { workspace = true }
@@ -49,11 +50,17 @@ metrics = ["dep:kernway-metrics", "kernway-scheduler/metrics"]
 # HTTPS: serve TLS directly (rustls, ring), from `server.tls.*` or
 # `AppBuilder::tls_files` / `tls_config`.
 tls = ["dep:kernway-tls"]
+# HTTP/2 (KEP-0019): `h2` offered by ALPN over TLS, and prior-knowledge h2c
+# on cleartext. On by default with the feature; `server.http2.enabled = false`
+# turns it off.
+http2 = ["dep:kernway-h2"]
 
 [dev-dependencies]
 criterion = { workspace = true }
 # tests/tls.rs: a client for the HTTPS tests, and certificates minted per run.
 kernway-tls = { workspace = true }
+# tests/http2.rs: a minimal HTTP/2 client from the codec.
+kernway-h2  = { workspace = true }
 rcgen       = { version = "0.13", default-features = false, features = ["ring", "pem"] }
 kernway-core = { workspace = true }
 # Benchmark-only: the radix-trie router axum uses, as the incumbent to measure

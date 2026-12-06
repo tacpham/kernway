@@ -171,6 +171,9 @@ struct Stream {
     end_queued: bool,
     /// Trailers to send after the queued data.
     trailers: Option<Vec<u8>>,
+    /// The server will not read the rest of the body: it is dropped as it
+    /// arrives, and the stream reset (`NO_ERROR`) once the response is out.
+    ignore_body: bool,
 }
 
 /// A header block being assembled from HEADERS + CONTINUATION.
@@ -216,7 +219,13 @@ pub struct Connection {
     ready: VecDeque<u32>,
     /// Empty frames received ([`Connection::idle_frame`]).
     idle_frames: u32,
+    /// Streams we reset lately: frames the client sent before it saw the
+    /// reset are still arriving, and are dropped without another reset.
+    reset_by_us: VecDeque<u32>,
 }
+
+/// How many of our own resets are remembered for that.
+const RECENT_RESETS: usize = 256;
 
 /// Empty frames a connection may send over its life.
 const MAX_IDLE_FRAMES: u32 = 1000;
@@ -269,6 +278,7 @@ impl Connection {
             completed: 0,
             ready: VecDeque::new(),
             idle_frames: 0,
+            reset_by_us: VecDeque::new(),
             config,
         }
     }
@@ -378,7 +388,12 @@ impl Connection {
             if head.stream > self.last_stream {
                 return Err(conn_err(Reason::ProtocolError, "DATA on an idle stream"));
             }
-            return Ok(()); // a stream already closed or reset: ignored
+            // In flight when we reset it: dropped. Otherwise the client is
+            // sending on a stream it knows is closed (§5.1).
+            if !self.reset_by_us.contains(&head.stream) {
+                self.reset_stream(head.stream, Reason::StreamClosed);
+            }
+            return Ok(());
         };
         if !stream.recv_open {
             self.conn_unreleased += head.len;
@@ -393,6 +408,17 @@ impl Connection {
             return Ok(());
         }
         stream.recv_window -= len;
+        if stream.ignore_body {
+            // Nobody reads it: the connection gets it back now. The stream's
+            // own window need not: it is reset when the response is out.
+            let end_stream = head.has(flag::END_STREAM);
+            self.conn_unreleased += head.len;
+            self.grant_connection();
+            if end_stream {
+                self.close_recv(head.stream);
+            }
+            return Ok(());
+        }
         // Padding is nobody's to take: grant it back at once.
         let padding = head.len - data.len() as u32;
         stream.unreleased += padding;
@@ -563,6 +589,7 @@ impl Connection {
                 queued_len: 0,
                 end_queued: false,
                 trailers: None,
+                ignore_body: false,
             },
         );
         self.events.push_back(Event::Request { stream: id, head: request, end_stream: block.end_stream });
@@ -814,6 +841,25 @@ impl Connection {
         Ok(())
     }
 
+    /// The server will not read the rest of `stream`'s body (it answered
+    /// without it): what arrives from now on is dropped, and once the response
+    /// is out the stream is reset with `NO_ERROR`, telling the client to stop
+    /// sending (RFC 9113 §8.1).
+    pub fn ignore_body(&mut self, stream: u32) {
+        let Some(s) = self.streams.get_mut(&stream) else { return };
+        if !s.recv_open {
+            return;
+        }
+        s.ignore_body = true;
+        let held = std::mem::take(&mut s.held);
+        let done = !s.send_open;
+        self.conn_unreleased += held;
+        self.grant_connection();
+        if done {
+            self.reset(stream, Reason::NoError);
+        }
+    }
+
     /// Body bytes queued on `stream` and not yet sent.
     pub fn queued(&self, stream: u32) -> usize {
         self.streams.get(&stream).map_or(0, |s| s.queued_len)
@@ -857,7 +903,7 @@ impl Connection {
     pub fn reset(&mut self, stream: u32, reason: Reason) {
         if self.streams.contains_key(&stream) {
             self.remove(stream);
-            frame::write_rst(&mut self.output, stream, reason);
+            self.write_rst(stream, reason);
         }
     }
 
@@ -963,6 +1009,11 @@ impl Connection {
             if !s.recv_open {
                 self.remove(id);
                 self.completed += 1;
+            } else if s.ignore_body {
+                // Answered; the rest of the body is not wanted.
+                self.remove(id);
+                self.completed += 1;
+                self.write_rst(id, Reason::NoError);
             }
         }
     }
@@ -983,11 +1034,15 @@ impl Connection {
             self.remove(id);
             self.events.push_back(Event::Reset { stream: id, reason });
         }
-        frame::write_rst(&mut self.output, id, reason);
+        self.write_rst(id, reason);
     }
 
     fn write_rst(&mut self, id: u32, reason: Reason) {
         frame::write_rst(&mut self.output, id, reason);
+        if self.reset_by_us.len() == RECENT_RESETS {
+            self.reset_by_us.pop_front();
+        }
+        self.reset_by_us.push_back(id);
     }
 
     fn fail(&mut self, reason: Reason) {
@@ -1067,6 +1122,13 @@ fn request_head(fields: Vec<Field>) -> Option<RequestHead> {
         regular.push(field);
     }
     let method = method?;
+    if method.is_empty() || !method.bytes().all(|c| c.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&c)) {
+        return None;
+    }
+    // The target as a request line would carry it: no spaces, no controls.
+    if path.as_ref().is_some_and(|p| p.bytes().any(|c| c < 0x21 || c == 0x7f)) {
+        return None;
+    }
     let path = if method == "CONNECT" {
         if scheme.is_some() || path.is_some() || authority.is_none() {
             return None;
@@ -1090,9 +1152,10 @@ fn valid_name(name: &[u8]) -> bool {
         })
 }
 
-/// A field value: no NUL, CR or LF, and no surrounding whitespace (§8.2.1).
+/// A field value: no control characters but tab (stricter than §8.2.1's NUL,
+/// CR and LF, and what HTTP/1.1 here accepts), and no surrounding whitespace.
 fn valid_value(value: &[u8]) -> bool {
-    !value.iter().any(|&c| c == 0 || c == b'\r' || c == b'\n')
+    !value.iter().any(|&c| (c < 0x20 && c != b'\t') || c == 0x7f)
         && !value.first().is_some_and(|&c| c == b' ' || c == b'\t')
         && !value.last().is_some_and(|&c| c == b' ' || c == b'\t')
 }

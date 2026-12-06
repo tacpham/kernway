@@ -810,6 +810,8 @@ impl AppBuilder {
         for register in std::mem::take(&mut self.config_beans) {
             register(&config, &mut self.context);
         }
+        #[cfg(feature = "http2")]
+        let http2 = http2_from_config(&config);
         let _ = self.context.register_instance::<Config>(Arc::new(config));
         // The application event bus (empty if no listener was added), as a bean.
         let bus = self.bus.take().or_else(|| self.events.take().map(kernway_events::EventBusBuilder::build));
@@ -903,6 +905,8 @@ impl AppBuilder {
                 access_log,
                 release: crate::release::header_value(),
                 dev: crate::dev::enabled(),
+                #[cfg(feature = "http2")]
+                http2,
                 ..ConnConfig::new(self.keep_alive, self.file_chunk, self.upload, limits)
             }),
             shard_init: self.shard_init,
@@ -912,6 +916,23 @@ impl AppBuilder {
             tls,
         }
     }
+}
+
+/// HTTP/2's settings from `server.http2.*` (KEP-0019): on unless
+/// `server.http2.enabled = false`; `max_concurrent_streams` per connection.
+#[cfg(feature = "http2")]
+fn http2_from_config(config: &Config) -> Option<kernway_h2::Config> {
+    if config.get_str("server.http2.enabled").is_some_and(|v| v.trim() == "false") {
+        return None;
+    }
+    let mut settings = kernway_h2::Config::default();
+    if let Some(text) = config.get_str("server.http2.max_concurrent_streams") {
+        match text.trim().parse::<u32>() {
+            Ok(n) if n > 0 => settings.max_concurrent_streams = n,
+            _ => kernway_log::warn!(target: "kernway_server", "server.http2.max_concurrent_streams: {text:?} is not a positive number; using {}", settings.max_concurrent_streams),
+        }
+    }
+    Some(settings)
 }
 
 /// `server.uring.*`, if any key is set. Unset keys keep their defaults.
@@ -1270,8 +1291,12 @@ impl KernwayApp {
         // Before the shards start: only executors created after this are watched.
         rt_core::watch_slow_polls(SLOW_POLL, report_slow_poll);
 
+        #[cfg(all(feature = "tls", feature = "http2"))]
+        let http2 = self.conn.http2.is_some();
+        #[cfg(all(feature = "tls", not(feature = "http2")))]
+        let http2 = false;
         #[cfg(feature = "tls")]
-        let tls = self.tls.map(crate::tls::TlsSource::resolve).transpose()?;
+        let tls = self.tls.map(|source| source.resolve(http2)).transpose()?;
         #[cfg(feature = "tls")]
         let scheme = if tls.is_some() { "https" } else { "http" };
         #[cfg(not(feature = "tls"))]
@@ -1324,6 +1349,12 @@ impl KernwayApp {
                     // that stalls mid-head.
                     let accept = kernway_tls::ServerTlsStream::accept(stream, tls);
                     if let Ok(Ok(stream)) = rt_core::timeout(conn.limits.head_timeout, accept).await {
+                        // The client chose HTTP/2 by ALPN (KEP-0019).
+                        #[cfg(feature = "http2")]
+                        if conn.http2.is_some() && stream.alpn_protocol() == Some(b"h2") {
+                            crate::conn::h2::serve_h2(stream, Vec::new(), router, context, middlewares, static_files, conn, shutdown).await;
+                            return;
+                        }
                         serve_connection(stream, router, context, middlewares, static_files, conn, shutdown).await;
                     }
                     return;

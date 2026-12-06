@@ -1,6 +1,8 @@
 //! Serving a connection: what every connection shares, and the protocols.
 
 pub(crate) mod h1;
+#[cfg(feature = "http2")]
+pub(crate) mod h2;
 pub(crate) mod spool;
 #[cfg(target_os = "linux")]
 pub(crate) mod spool_pool;
@@ -30,6 +32,9 @@ pub(crate) struct ConnConfig {
     pub(crate) release: Option<String>,
     /// Development mode (`KW_DEV`): HTML gets the reload script.
     pub(crate) dev: bool,
+    /// HTTP/2's settings, when it is on (KEP-0019).
+    #[cfg(feature = "http2")]
+    pub(crate) http2: Option<kernway_h2::Config>,
 }
 
 impl ConnConfig {
@@ -44,6 +49,8 @@ impl ConnConfig {
             access_log: None,
             release: None,
             dev: false,
+            #[cfg(feature = "http2")]
+            http2: Some(kernway_h2::Config::default()),
         }
     }
 }

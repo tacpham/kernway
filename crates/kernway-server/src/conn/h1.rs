@@ -80,7 +80,22 @@ pub(crate) async fn serve_connection<T: Transport>(
             // Read until the head (request line + headers) is buffered. The body is
             // handled separately below, so a multi-GB upload never grows this buffer.
             let (head_req, head_end, content_length, chunked) = loop {
-                match parse_head(&buf) {
+                // HTTP/2 with prior knowledge (h2c, KEP-0019): a connection
+                // that opens with the HTTP/2 preface is served as HTTP/2. Part
+                // of the preface is not yet a request either way: read on.
+                #[cfg(feature = "http2")]
+                let preface_part = served == 0 && conn.http2.is_some() && is_preface_start(&buf);
+                #[cfg(not(feature = "http2"))]
+                let preface_part = false;
+                #[cfg(feature = "http2")]
+                if preface_part && buf.len() >= kernway_h2::frame::PREFACE.len() {
+                    let buffered = buf.to_vec();
+                    drop(buf);
+                    drop(chunk);
+                    return Box::pin(super::h2::serve_h2(stream, buffered, router, context, middlewares, static_files, conn, shutdown)).await;
+                }
+                let parsed = if preface_part { Ok(ParsedHead::Incomplete) } else { parse_head(&buf) };
+                match parsed {
                     Ok(ParsedHead::Complete {
                         request,
                         head_end,
@@ -323,6 +338,14 @@ pub(crate) async fn serve_connection<T: Transport>(
     }
 }
 
+/// `buf` begins the HTTP/2 preface (all of it, or as much as has arrived).
+#[cfg(feature = "http2")]
+fn is_preface_start(buf: &[u8]) -> bool {
+    let preface = kernway_h2::frame::PREFACE;
+    let n = buf.len().min(preface.len());
+    n > 0 && buf[..n] == preface[..n]
+}
+
 /// A read buffer above this, once a request is done with it, is shrunk back.
 const READ_BUF_KEEP: usize = 4 * READ_CHUNK;
 
@@ -353,7 +376,7 @@ pub(crate) struct AccessFields {
 }
 
 impl AccessFields {
-    fn capture(&mut self, req: &Request) {
+    pub(crate) fn capture(&mut self, req: &Request) {
         fn keep(slot: &mut Option<String>, value: Option<&str>) {
             match (slot.as_mut(), value) {
                 (Some(s), Some(v)) => {
@@ -387,7 +410,7 @@ fn micros_since(started: Option<Instant>) -> u64 {
 }
 
 /// Log a request that was answered (`bytes: None` — the write failed).
-fn log_answer(conn: &ConnConfig, peer: Option<std::net::SocketAddr>, fields: Option<&AccessFields>, started: Option<Instant>, status: StatusCode, bytes: Option<u64>) {
+pub(crate) fn log_answer(conn: &ConnConfig, peer: Option<std::net::SocketAddr>, fields: Option<&AccessFields>, started: Option<Instant>, status: StatusCode, bytes: Option<u64>) {
     let (Some(log), Some(f)) = (&conn.access_log, fields) else { return };
     let version = if f.version == HttpVersion::Http10 { "HTTP/1.0" } else { "HTTP/1.1" };
     log.record(&crate::access_log::Entry {
@@ -573,7 +596,7 @@ pub(crate) fn new_spool(conn: &ConnConfig) -> kernway_core::request::SpooledBody
 /// reuse when the request ends (Linux; see `spool_pool`). A body broken off
 /// half-way is removed at once instead, so abandoned uploads never fill the
 /// pool.
-fn arrived(spool: kernway_core::request::SpooledBody) -> kernway_core::request::SpooledBody {
+pub(crate) fn arrived(spool: kernway_core::request::SpooledBody) -> kernway_core::request::SpooledBody {
     #[cfg(target_os = "linux")]
     let spool = {
         let mut spool = spool;
@@ -1034,7 +1057,7 @@ const HOT_WINDOW: usize = 1024 * 1024;
 type PoolRead = (Vec<u8>, std::io::Result<usize>);
 
 /// Start reading `want` bytes at `offset` into `buf` on the blocking pool.
-fn read_on_pool(file: &Arc<std::fs::File>, mut buf: Vec<u8>, want: usize, offset: u64) -> rt_core::Blocking<PoolRead> {
+pub(crate) fn read_on_pool(file: &Arc<std::fs::File>, mut buf: Vec<u8>, want: usize, offset: u64) -> rt_core::Blocking<PoolRead> {
     let file = Arc::clone(file);
     rt_core::spawn_blocking(move || {
         let got = read_full_at(&file, &mut buf[..want], offset);

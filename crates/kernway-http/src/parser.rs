@@ -460,7 +460,7 @@ pub fn parse_from_reader<R: BufRead>(mut reader: R) -> Result<Request, ParseErro
 /// `append` rather than `insert` for the same reason the header loop uses it:
 /// the string is walked in order, so a repeated parameter resolves to the last
 /// one through `QueryParams::get` without a duplicate check per pair.
-fn parse_query_string(query: &str) -> QueryParams {
+pub fn parse_query_string(query: &str) -> QueryParams {
     // An empty query allocates nothing — `Vec::with_capacity(0)` does not.
     let mut params = QueryParams::with_capacity(query.len(), estimated_params(query));
     for pair in query.split('&') {

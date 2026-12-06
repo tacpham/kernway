@@ -1288,6 +1288,7 @@ dependencies = [
  "kernway-config",
  "kernway-core",
  "kernway-events",
+ "kernway-h2",
  "kernway-http",
  "kernway-log",
  "kernway-metrics",

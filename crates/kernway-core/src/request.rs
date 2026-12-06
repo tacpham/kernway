@@ -197,10 +197,12 @@ mod spool_budget_tests {
 
 /// HTTP protocol version of a request.
 ///
-/// Only the two versions the framework speaks are modelled. The distinction is
-/// not cosmetic: it decides the default connection behaviour — HTTP/1.1 keeps
-/// the connection alive unless asked to close, HTTP/1.0 closes unless asked to
-/// keep it. Anything that is not exactly `HTTP/1.0` is treated as 1.1.
+/// The distinction is not cosmetic for HTTP/1: it decides the default
+/// connection behaviour — HTTP/1.1 keeps the connection alive unless asked to
+/// close, HTTP/1.0 closes unless asked to keep it. Anything that is not exactly
+/// `HTTP/1.0` is treated as 1.1. An HTTP/2 request (KEP-0019) arrived on a
+/// stream of a multiplexed connection, which the server keeps or closes on
+/// its own terms.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum HttpVersion {
     /// `HTTP/1.0` — connection closes by default.
@@ -208,6 +210,8 @@ pub enum HttpVersion {
     /// `HTTP/1.1` — connection is persistent by default (RFC 9112 §9.3).
     #[default]
     Http11,
+    /// `HTTP/2` — one stream of a multiplexed connection (RFC 9113).
+    Http2,
 }
 
 impl std::fmt::Display for HttpVersion {
@@ -215,6 +219,7 @@ impl std::fmt::Display for HttpVersion {
         f.write_str(match self {
             HttpVersion::Http10 => "HTTP/1.0",
             HttpVersion::Http11 => "HTTP/1.1",
+            HttpVersion::Http2 => "HTTP/2.0",
         })
     }
 }
@@ -301,7 +306,7 @@ impl Request {
         match self.header("connection") {
             Some(value) if has(value, "close") => false,
             Some(value) if has(value, "keep-alive") => true,
-            _ => self.version == HttpVersion::Http11,
+            _ => self.version != HttpVersion::Http10,
         }
     }
 

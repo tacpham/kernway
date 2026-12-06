@@ -31,6 +31,9 @@ pub use kernway_tls::rustls::ServerConfig;
 
 /// The protocols offered by ALPN when the server builds the config.
 pub(crate) const ALPN: &[&[u8]] = &[b"http/1.1"];
+/// The same with HTTP/2 offered first (KEP-0019): a client that speaks both
+/// picks it.
+pub(crate) const ALPN_H2: &[&[u8]] = &[b"h2", b"http/1.1"];
 
 /// Where the server's TLS comes from.
 #[derive(Clone)]
@@ -50,7 +53,9 @@ impl TlsSource {
 
     /// The config to accept with; a file that cannot be read or parsed is
     /// an error naming it — the server does not start half-configured.
-    pub(crate) fn resolve(self) -> io::Result<Arc<ServerConfig>> {
+    /// `http2`: offer `h2` by ALPN (a config built by the application keeps
+    /// its own protocol list).
+    pub(crate) fn resolve(self, http2: bool) -> io::Result<Arc<ServerConfig>> {
         match self {
             Self::Config(config) => Ok(config),
             Self::Files { cert, key, client_ca } => {
@@ -58,7 +63,7 @@ impl TlsSource {
                 let (cert_pem, key_pem) = (read(&cert)?, read(&key)?);
                 let ca_pem = client_ca.as_ref().map(read).transpose()?;
                 let identity = kernway_tls::ServerIdentity { cert_pem: &cert_pem, key_pem: &key_pem, client_ca_pem: ca_pem.as_deref() };
-                kernway_tls::server_config(identity, ALPN)
+                kernway_tls::server_config(identity, if http2 { ALPN_H2 } else { ALPN })
                     .map_err(|e| io::Error::new(e.kind(), format!("TLS {} / {}: {e}", cert.display(), key.display())))
             }
         }

@@ -347,6 +347,9 @@ fn malformed_requests_reset_their_stream_only() {
         &[(":method", "GET"), (":scheme", "http"), (":path", "/"), (":status", "200")],
         &[(":method", "GET"), (":scheme", "http"), (":path", "/"), ("x", " padded")],
         &[(":method", "GET"), (":scheme", "http"), (":path", "/"), ("content-length", "1"), ("content-length", "2")],
+        &[(":method", "GET"), (":scheme", "http"), (":path", "/a b")],
+        &[(":method", "G T"), (":scheme", "http"), (":path", "/")],
+        &[(":method", "GET"), (":scheme", "http"), (":path", "/"), ("x", "a\x01b")],
     ];
     let (mut conn, mut client) = open(Config::default());
     let mut id = 1;
@@ -609,4 +612,57 @@ fn streams_take_turns_on_the_connection() {
     let frames = output(&mut conn, &mut client);
     let order: Vec<u32> = frames.iter().filter(|f| f.head.kind == kind::DATA).map(|f| f.head.stream).collect();
     assert_eq!(&order[..4], [1, 3, 1, 3], "round robin, not one stream first");
+}
+
+#[test]
+fn an_answer_without_the_body_stops_the_client_sending_it() {
+    let config = Config { connection_window: 65_535, ..Config::default() };
+    let (mut conn, mut client) = open(config);
+    let mut bytes = client.headers(1, &[(":method", "POST"), (":scheme", "http"), (":path", "/")], false);
+    write_data(&mut bytes, 1, &[0; 16_000], false);
+    conn.receive(&bytes).unwrap();
+    events(&mut conn);
+    conn.ignore_body(1);
+    conn.send_headers(1, 413, &[], true).unwrap();
+    let frames = output(&mut conn, &mut client);
+    let kinds: Vec<_> = frames.iter().map(|f| f.head.kind).collect();
+    assert!(kinds.ends_with(&[kind::HEADERS, kind::RST_STREAM]), "{kinds:?}");
+    assert_eq!(frames.last().unwrap().rst_reason(), Reason::NoError);
+    // Body already in flight is dropped, and the connection window comes back.
+    let mut more = Vec::new();
+    for _ in 0..3 {
+        write_data(&mut more, 1, &[0; 16_000], false);
+    }
+    conn.receive(&more).unwrap();
+    assert!(events(&mut conn).is_empty());
+    let frames = output(&mut conn, &mut client);
+    assert!(frames.iter().any(|f| f.head.kind == kind::WINDOW_UPDATE && f.head.stream == 0));
+}
+
+#[test]
+fn data_on_a_closed_stream_is_refused_unless_we_closed_it() {
+    let (mut conn, mut client) = open(Config::default());
+    // Closed normally (both sides ended), then more DATA: STREAM_CLOSED.
+    conn.receive(&client.get(1, "/")).unwrap();
+    conn.send_headers(1, 204, &[], true).unwrap();
+    output(&mut conn, &mut client);
+    let mut bytes = Vec::new();
+    write_data(&mut bytes, 1, b"x", false);
+    conn.receive(&bytes).unwrap();
+    assert_eq!(output(&mut conn, &mut client)[0].rst_reason(), Reason::StreamClosed);
+    // Closed by the client's own reset: the same.
+    let mut bytes = client.headers(3, &[(":method", "POST"), (":scheme", "http"), (":path", "/")], false);
+    write_rst(&mut bytes, 3, Reason::Cancel);
+    write_data(&mut bytes, 3, b"x", false);
+    conn.receive(&bytes).unwrap();
+    assert_eq!(output(&mut conn, &mut client)[0].rst_reason(), Reason::StreamClosed);
+    // Reset by us: what was already on its way is dropped quietly.
+    let bytes = client.headers(5, &[(":method", "POST"), (":scheme", "http"), (":path", "/")], false);
+    conn.receive(&bytes).unwrap();
+    conn.reset(5, Reason::Cancel);
+    output(&mut conn, &mut client);
+    let mut bytes = Vec::new();
+    write_data(&mut bytes, 5, b"x", false);
+    conn.receive(&bytes).unwrap();
+    assert!(output(&mut conn, &mut client).iter().all(|f| f.head.kind != kind::RST_STREAM));
 }
