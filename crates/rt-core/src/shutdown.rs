@@ -66,6 +66,8 @@ impl Slots {
 
 struct State {
     triggered: AtomicBool,
+    // Lock: registering and removing a waiter, and the trigger; `triggered`
+    // answers the hot "has it fired?" check without it.
     waiters: Mutex<Slots>,
     /// Times `waiters` was locked — tests assert the hot path skips it.
     #[cfg(test)]

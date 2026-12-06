@@ -102,6 +102,8 @@ struct State<T> {
 }
 
 struct Inner<T> {
+    // Lock: one receiver, senders on other shards; each send and each batch
+    // receive holds it for one queue push or drain, so contention stays short.
     state: Mutex<State<T>>,
     capacity: usize,
     /// Live [`MailboxSender`]s. Zero plus an empty queue is end-of-stream.

@@ -97,6 +97,8 @@ pub struct MemoryBroker {
 }
 
 struct BrokerState {
+    // Lock: the in-process broker for tests and single-node use; a publish
+    // locks each subscriber's inbox once.
     channels: HashMap<String, Vec<Weak<Mutex<Inbox>>>>,
     capacity: usize,
 }

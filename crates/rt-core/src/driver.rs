@@ -183,6 +183,7 @@ impl fmt::Display for InvalidUringConfig {
 
 impl std::error::Error for InvalidUringConfig {}
 
+// Lock: set by configuration and read when a shard builds its driver.
 static URING: Mutex<Option<UringConfig>> = Mutex::new(None);
 
 /// Set the io_uring tuning for reactors created from now on (call before the

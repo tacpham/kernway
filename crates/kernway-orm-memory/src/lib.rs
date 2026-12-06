@@ -74,6 +74,8 @@ where
     T: Entity + Serialize + DeserializeOwned,
     T::Id: Default + PartialEq + Serialize + DeserializeOwned,
 {
+    // Lock: the in-memory backend is for tests and prototypes, not a
+    // production request path; one map behind one lock keeps it simple.
     store: Arc<Mutex<HashMap<T::Id, T>>>,
     filters: Vec<Filter>,
     spec: Option<kernway_orm_core::spec::Spec>,
@@ -479,6 +481,7 @@ where
     T: Entity + Serialize + DeserializeOwned,
     T::Id: Default + PartialEq + Serialize + DeserializeOwned,
 {
+    // Lock: for tests and prototypes (see MemoryQueryBuilder::store).
     store: Arc<Mutex<HashMap<T::Id, T>>>,
     next_id: AtomicU64,
 }

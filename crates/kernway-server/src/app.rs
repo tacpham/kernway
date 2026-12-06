@@ -881,6 +881,7 @@ const SLOW_POLL: Duration = Duration::from_millis(10);
 fn report_slow_poll(poll: &rt_core::SlowPoll) {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::Mutex;
+    // Lock: taken only when a poll was already slow, never on a normal request.
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
     static SUPPRESSED: AtomicU64 = AtomicU64::new(0);
     let mut last = LAST.lock().unwrap_or_else(std::sync::PoisonError::into_inner);

@@ -328,5 +328,7 @@ primitives are a few hundred lines without `unsafe`, and they encode the
 - A negative index for `SharedMap`.
 - `PerShard` aggregation helpers (`sum over shards`) for counters, if more than metrics
   needs them.
-- A lint (clippy-style, in the repo's `xtask`) flagging `Mutex`/`RwLock` in framework
-  crates without the justification comment.
+- ~~A lint (clippy-style, in the repo's `xtask`) flagging `Mutex`/`RwLock` in framework
+  crates without the justification comment.~~ Done as a test,
+  `crates/kernway/tests/lock_comments.rs`: every lock declared (field, `static`, `type`)
+  in non-test framework code carries a comment on or within three lines above it.

@@ -14,6 +14,8 @@ struct Shared<T> {
     closed: bool,
 }
 
+// Lock: one value handed once from the blocking thread to the shard; two
+// parties, each locking once or twice per query — never contended.
 pub(crate) struct Sender<T>(Arc<Mutex<Shared<T>>>);
 pub(crate) struct Receiver<T>(Arc<Mutex<Shared<T>>>);
 

@@ -330,6 +330,8 @@ struct Inner<C: SqlConnect> {
 struct JobMetrics {
     runs: kernway_metrics::HistogramVec,
     sizes: kernway_metrics::GaugeVec,
+    // Lock: once per finished job, on the worker; a job's own work (a
+    // database round trip at least) dwarfs it.
     resolved: Mutex<HashMap<(String, &'static str), kernway_metrics::Histogram>>,
 }
 

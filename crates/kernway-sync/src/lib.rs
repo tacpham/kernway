@@ -258,6 +258,7 @@ struct Inner<C: SqlConnect> {
     token: Option<String>,
     db: PerShard<RefCell<Option<SqlDb<C>>>>,
     kick: MailboxSender<()>,
+    // Lock: taken once, by the loop that runs the peer.
     inbox: Mutex<Option<MailboxReceiver<()>>>,
     /// Per puller, the scopes and cursors last written to `_puller` / `_pulled`,
     /// so a pull that brings nothing new writes nothing.

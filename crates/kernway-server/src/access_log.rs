@@ -96,6 +96,7 @@ struct Shared {
     wake: Mutex<Signal>,
     cond: Condvar,
     dropped: AtomicU64,
+    // Lock: read by the writer thread once per flush, set by configuration.
     interval: Mutex<Duration>,
     stopped: AtomicBool,
 }
@@ -111,6 +112,8 @@ struct Signal {
 
 #[derive(Default)]
 struct Slot {
+    // Lock: one slot per thread, so the logging thread never contends with
+    // another logger — only, briefly, with the writer taking the buffer.
     buf: Mutex<Vec<u8>>,
 }
 

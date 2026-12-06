@@ -38,6 +38,8 @@ pub struct LoginGuard {
     max_failures: u32,
     lockout_secs: u64,
     window_secs: u64,
+    // Lock: touched by login attempts only (a failure or a success), not by
+    // ordinary requests; a login does a password hash that dwarfs the lock.
     attempts: RwLock<HashMap<String, Attempts>>,
 }
 

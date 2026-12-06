@@ -97,6 +97,8 @@ impl Beat {
 static WATCHING: AtomicBool = AtomicBool::new(false);
 
 fn registry() -> &'static Mutex<Vec<Weak<Beat>>> {
+    // Lock: a shard registers once at start; the watchdog thread reads it
+    // on its own period, never on a request.
     static BEATS: OnceLock<Mutex<Vec<Weak<Beat>>>> = OnceLock::new();
     BEATS.get_or_init(Mutex::default)
 }

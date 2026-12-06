@@ -57,6 +57,8 @@ struct SlotIds {
     next: usize,
 }
 
+// Lock: taken when a PerShard is created or dropped (startup, shutdown),
+// never when one is read.
 static SLOT_IDS: Mutex<SlotIds> = Mutex::new(SlotIds {
     free: Vec::new(),
     next: 0,
@@ -216,6 +218,8 @@ impl<V: fmt::Debug> fmt::Debug for Entry<V> {
     }
 }
 
+// Lock: a SharedMap stripe is locked on inserts, removals and a shard's
+// first look at a key; hits after that come from the shard's own index.
 type Stripe<K, V> = Padded<Mutex<HashMap<K, Arc<Entry<V>>>>>;
 
 /// This shard's view of a [`SharedMap`]: the entries it has read.

@@ -42,6 +42,8 @@ use std::task::{Context, Poll, Waker};
 #[derive(Default)]
 pub(crate) struct Tracker {
     active: AtomicUsize,
+    // Lock: per shard (the tracker is thread-local), and a waiter registers
+    // only while the accept loop is at its limit or the shard drains.
     waiter: Mutex<Option<Waker>>,
 }
 
