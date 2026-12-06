@@ -146,6 +146,36 @@ fn a_failing_listener_is_retried_with_backoff_then_parked() {
         assert_eq!(row.rows[0][0].as_i64(), Some(2));
         assert!(row.rows[0][1].as_str().unwrap().contains("processor down"), "{:?}", row.rows[0][1]);
         assert!(row.rows[0][2].is_null(), "parked, not delivered: it stays for someone to look at");
+
+        // The dead letters: listed, replayed once the listener works, or discarded.
+        let parked = outbox.parked(10).await.unwrap();
+        assert_eq!(parked.len(), 1);
+        assert_eq!((parked[0].topic.as_str(), parked[0].attempts), ("refunded", 2));
+        assert!(parked[0].payload.contains("\"order\":7"), "{}", parked[0].payload);
+        assert!(parked[0].last_error.as_deref().unwrap().contains("processor down"));
+        let fixed_calls = Arc::new(AtomicUsize::new(0));
+        let f = Arc::clone(&fixed_calls);
+        let fixed = EventBus::builder()
+            .on("fixed", move |_: Rc<Refunded>| {
+                f.fetch_add(1, Ordering::SeqCst);
+                async { Ok(()) }
+            })
+            .build();
+        assert!(outbox.replay(parked[0].id).await.unwrap());
+        assert!(!outbox.replay(parked[0].id).await.unwrap(), "no longer parked");
+        assert!(outbox.parked(10).await.unwrap().is_empty());
+        assert_eq!(outbox.relay(&fixed).await.unwrap().delivered, 1, "due at once");
+        assert_eq!(fixed_calls.load(Ordering::SeqCst), 1);
+        assert!(!outbox.discard(parked[0].id).await.unwrap(), "delivered rows are not discarded");
+
+        // Another one parks and is discarded.
+        outbox.record_now(&Refunded { order: 8 }).await.unwrap();
+        let one_try = dir.outbox().max_attempts(1);
+        assert_eq!(one_try.relay(&bus).await.unwrap().failed, 1);
+        let parked = outbox.parked(10).await.unwrap();
+        assert_eq!(parked.len(), 1);
+        assert!(outbox.discard(parked[0].id).await.unwrap());
+        assert!(outbox.parked(10).await.unwrap().is_empty());
     });
 }
 
@@ -229,4 +259,36 @@ fn instances_relaying_at_once_deliver_each_event_once() {
     let mut all = seen.lock().unwrap().clone();
     all.sort_unstable();
     assert_eq!(all, (0..40).collect::<Vec<_>>(), "every event once, none twice");
+}
+
+#[test]
+fn the_dev_panel_lists_parked_events_and_replays_or_discards_one() {
+    let dir = Dir::new("panel");
+    let outbox = dir.outbox().max_attempts(1);
+    let bus = EventBus::builder().on("down", |_: Rc<Refunded>| async { Err("<processor down>".to_string()) }).build();
+    run(async {
+        outbox.ensure_table().await.unwrap();
+        outbox.record_now(&Refunded { order: 1 }).await.unwrap();
+        outbox.record_now(&Refunded { order: 2 }).await.unwrap();
+        assert_eq!(outbox.relay(&bus).await.unwrap().failed, 2);
+        let ids: Vec<i64> = outbox.parked(10).await.unwrap().iter().map(|p| p.id).collect();
+
+        let panel = outbox.dev_panel();
+        let page = panel(kernway_core::request::Request::new("GET", "/__kernway/outbox")).await;
+        let html = String::from_utf8(page.body_bytes().to_vec()).unwrap();
+        assert!(html.contains("&lt;processor down&gt;"), "escaped error: {html}");
+        assert!(html.contains(&format!("name=\"replay\" value=\"{}\"", ids[0])), "{html}");
+
+        let post = |body: String| {
+            let mut req = kernway_core::request::Request::new("POST", "/__kernway/outbox");
+            req.body = body.into_bytes();
+            req
+        };
+        let back = panel(post(format!("replay={}", ids[0]))).await;
+        assert_eq!(back.status.0, 303);
+        assert!(back.headers.get("location").unwrap().contains("is%20due%20again"), "{:?}", back.headers.get("location"));
+        let back = panel(post(format!("discard={}", ids[1]))).await;
+        assert!(back.headers.get("location").unwrap().contains("discarded"));
+        assert!(outbox.parked(10).await.unwrap().is_empty(), "one due again, one gone");
+    });
 }

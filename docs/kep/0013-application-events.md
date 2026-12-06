@@ -98,7 +98,7 @@ lets the app and the relay job share one bus built outside the builder.
 
 ## Unresolved questions
 
-- A dead-letter API (list / replay parked rows) beyond querying the table.
+- ~~A dead-letter API (list / replay parked rows) beyond querying the table.~~ Done: `Outbox::parked`, `replay`, `discard`, and `Outbox::dev_panel` (feature `dev-panel`) on the dev dashboard.
 
 ## Future possibilities
 

@@ -44,7 +44,7 @@ pub use job_lock::SqlJobLock;
 #[cfg(feature = "outbox")]
 pub mod outbox;
 #[cfg(feature = "outbox")]
-pub use outbox::{Outbox, RelayReport};
+pub use outbox::{Outbox, Parked, RelayReport};
 #[cfg(feature = "idempotency")]
 pub mod idempotency;
 #[cfg(feature = "idempotency")]

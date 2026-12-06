@@ -40,7 +40,7 @@ job-lock = ["kernway-scheduler", "rt-core"]
 outbox = ["kernway-events", "kernway-log", "rt-core"]
 # `Jobs`: durable background jobs in a table, enqueued in the transaction (KEP-0017).
 jobs = ["kernway-core", "kernway-log", "kernway-metrics", "rt-core", "rt-net"]
-# `SchemaStatus::dev_panel`: the schema page on the dev dashboard.
+# `SchemaStatus::dev_panel`, `Outbox::dev_panel`: pages on the dev dashboard.
 dev-panel = ["kernway-core"]
 # `SqlIdempotencyStore`: Idempotency-Key responses kept in the app's database.
 idempotency = ["kernway-core", "kernway-log", "rt-core"]

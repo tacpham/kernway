@@ -31,8 +31,12 @@
 //! `UPDATE` before it is published, so one instance delivers it per attempt. An
 //! event whose listeners keep failing is retried after 1 s, 2 s, 4 s … (at most an
 //! hour apart) and, after [`max_attempts`](Outbox::max_attempts), parked: it stays
-//! in the table (`delivered_at IS NULL`, `last_error` set) for someone to look at.
-//! Delivered rows are deleted after [`retention`](Outbox::retention).
+//! in the table (`delivered_at IS NULL`, `last_error` set) for someone to look at:
+//! [`parked`](Outbox::parked) lists them, [`replay`](Outbox::replay) sends one
+//! round again (after the listener is fixed), [`discard`](Outbox::discard) drops
+//! one for good; with feature `dev-panel`, [`dev_panel`](Outbox::dev_panel) does
+//! all three on the dev dashboard. Delivered rows are deleted after
+//! [`retention`](Outbox::retention).
 
 use std::any::TypeId;
 use std::cell::RefCell;
@@ -82,6 +86,23 @@ impl<C: SqlConnect> Clone for Outbox<C> {
     fn clone(&self) -> Self {
         Self { inner: Arc::clone(&self.inner) }
     }
+}
+
+/// An event the relay gave up on ([`Outbox::parked`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Parked {
+    /// The row id: what [`Outbox::replay`] and [`Outbox::discard`] take.
+    pub id: i64,
+    /// The event's topic.
+    pub topic: String,
+    /// The event, as JSON.
+    pub payload: String,
+    /// Delivery attempts made.
+    pub attempts: i64,
+    /// When it was recorded (Unix milliseconds).
+    pub created_at_ms: i64,
+    /// The last listener error.
+    pub last_error: Option<String>,
 }
 
 /// What one [`Outbox::relay`] pass did.
@@ -326,6 +347,149 @@ impl<C: SqlConnect> Outbox<C> {
         let cleanup = format!("DELETE FROM {t} WHERE {delivered_at} IS NOT NULL AND {delivered_at} < {}", p(1));
         let _ = db.execute_with(&cleanup, &[Param::from(horizon)]).await;
         Ok(report)
+    }
+}
+
+impl<C: SqlConnect> Outbox<C> {
+    /// Parked events, oldest first, at most `limit`.
+    pub async fn parked(&self, limit: u64) -> Result<Vec<Parked>, OrmError> {
+        let d = <C::Sql as SqlConn>::dialect();
+        let q = |n: &str| d.quote_identifier(n);
+        let sql = format!(
+            "SELECT {}, {}, {}, {}, {}, {} FROM {} WHERE {} IS NULL AND {} = {} ORDER BY {}{}",
+            q("id"),
+            q("topic"),
+            q("payload"),
+            q("attempts"),
+            q("created_at"),
+            q("last_error"),
+            q(&self.inner.table),
+            q("delivered_at"),
+            q("next_attempt_at"),
+            d.placeholder(1),
+            q("id"),
+            d.limit_offset(Some(limit), 0)
+        );
+        let rows = self.db().await?.query(&sql, &[Param::from(PARKED)]).await?;
+        rows.rows
+            .iter()
+            .map(|row| match (row[0].as_i64(), row[1].as_str(), row[2].as_str(), row[3].as_i64(), row[4].as_i64()) {
+                (Some(id), Some(topic), Some(payload), Some(attempts), Some(created_at_ms)) => Ok(Parked {
+                    id,
+                    topic: topic.to_string(),
+                    payload: payload.to_string(),
+                    attempts,
+                    created_at_ms,
+                    last_error: row[5].as_str().map(str::to_string),
+                }),
+                _ => Err(OrmError::Query(format!("{} has an unexpected shape", self.inner.table))),
+            })
+            .collect()
+    }
+
+    /// Send parked event `id` round again: due now, with a fresh set of
+    /// [`max_attempts`](Self::max_attempts). `false` if it is not parked
+    /// (delivered, discarded, or still being retried).
+    pub async fn replay(&self, id: i64) -> Result<bool, OrmError> {
+        let d = <C::Sql as SqlConn>::dialect();
+        let (q, p) = (|n: &str| d.quote_identifier(n), |i: usize| d.placeholder(i));
+        let sql = format!(
+            "UPDATE {} SET {} = 0, {} = {}, {} = 0 WHERE {} = {} AND {} IS NULL AND {} = {}",
+            q(&self.inner.table),
+            q("attempts"),
+            q("next_attempt_at"),
+            p(1),
+            q("claimed_until"),
+            q("id"),
+            p(2),
+            q("delivered_at"),
+            q("next_attempt_at"),
+            p(3)
+        );
+        let changed = self.db().await?.execute_with(&sql, &[Param::from(now_ms()), Param::from(id), Param::from(PARKED)]).await?;
+        Ok(changed > 0)
+    }
+
+    /// Drop parked event `id` for good. `false` if it is not parked.
+    pub async fn discard(&self, id: i64) -> Result<bool, OrmError> {
+        let d = <C::Sql as SqlConn>::dialect();
+        let (q, p) = (|n: &str| d.quote_identifier(n), |i: usize| d.placeholder(i));
+        let sql = format!(
+            "DELETE FROM {} WHERE {} = {} AND {} IS NULL AND {} = {}",
+            q(&self.inner.table),
+            q("id"),
+            p(1),
+            q("delivered_at"),
+            q("next_attempt_at"),
+            p(2)
+        );
+        let changed = self.db().await?.execute_with(&sql, &[Param::from(id), Param::from(PARKED)]).await?;
+        Ok(changed > 0)
+    }
+
+    /// A handler for `AppBuilder::dev_panel` (feature `dev-panel`): the parked
+    /// events, each with Replay and Discard buttons.
+    #[cfg(feature = "dev-panel")]
+    pub fn dev_panel(
+        &self,
+    ) -> impl Fn(kernway_core::request::Request) -> Pin<Box<dyn Future<Output = kernway_core::response::Response>>> + Send + Sync + 'static
+    {
+        let outbox = self.clone();
+        move |req: kernway_core::request::Request| {
+            let outbox = outbox.clone();
+            Box::pin(async move { outbox.dev_page(req).await })
+        }
+    }
+
+    #[cfg(feature = "dev-panel")]
+    async fn dev_page(&self, req: kernway_core::request::Request) -> kernway_core::response::Response {
+        use kernway_core::dev_page::{escape, page};
+        if req.method == "POST" {
+            let body = req.body_bytes();
+            let field = |name: &str| kernway_core::url::form_field(&body, name);
+            let (replay, discard) = (field("replay"), field("discard"));
+            let note = match (replay.parse::<i64>(), discard.parse::<i64>()) {
+                (Ok(id), _) => match self.replay(id).await {
+                    Ok(true) => format!("Event {id} is due again."),
+                    Ok(false) => format!("Event {id} is not parked."),
+                    Err(e) => format!("Cannot replay {id}: {e}"),
+                },
+                (_, Ok(id)) => match self.discard(id).await {
+                    Ok(true) => format!("Event {id} is discarded."),
+                    Ok(false) => format!("Event {id} is not parked."),
+                    Err(e) => format!("Cannot discard {id}: {e}"),
+                },
+                _ => "Nothing to do.".to_string(),
+            };
+            let mut back = kernway_core::response::Response::new(kernway_core::error::StatusCode(303));
+            back.headers.insert("location", &format!("{}?note={}", req.path, kernway_core::url::percent_encode(&note)));
+            return back;
+        }
+        let mut body = String::new();
+        if let Some(note) = req.query.get("note") {
+            body.push_str(&format!("<p><b>{}</b></p>", escape(note)));
+        }
+        body.push_str("<h2>Parked events</h2>");
+        match self.parked(100).await {
+            Ok(parked) if parked.is_empty() => body.push_str("<p>None.</p>"),
+            Ok(parked) => {
+                body.push_str("<table><tr><th>Id</th><th>Topic</th><th>Attempts</th><th>Last error</th><th>Payload</th><th></th></tr>");
+                for p in parked {
+                    body.push_str(&format!(
+                        "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td><code>{}</code></td><td><form method=\"post\"><button name=\"replay\" value=\"{id}\">Replay</button> <button name=\"discard\" value=\"{id}\">Discard</button></form></td></tr>",
+                        p.id,
+                        escape(&p.topic),
+                        p.attempts,
+                        escape(p.last_error.as_deref().unwrap_or("")),
+                        escape(&p.payload),
+                        id = p.id
+                    ));
+                }
+                body.push_str("</table>");
+            }
+            Err(e) => body.push_str(&format!("<p>Cannot read the outbox: {}</p>", escape(&e.to_string()))),
+        }
+        page("Outbox", &body)
     }
 }
 
