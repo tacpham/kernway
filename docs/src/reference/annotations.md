@@ -64,6 +64,7 @@ async fn export() -> Csv<Vec<User>> { }    // → CSV   (custom)
 | `#[qualifier("name")]` | `@Qualifier` | ❌ | ❌ | Select a specific bean |
 | `#[route(METHOD, path)]` | `@GetMapping` / `@PostMapping` / ... | `Router::route` | `web::get()` | Route handler |
 | `#[scheduled(...)]` | `@Scheduled` | ❌ | ❌ | Scheduled job |
+| `#[event_listener]` | `@EventListener` | ❌ | ❌ | Application event listener |
 | `#[transactional]` | `@Transactional` | ❌ | ❌ | DB transaction |
 | `#[require_role("R")]` | `@PreAuthorize("hasRole('R')")` | ❌ | ❌ | Authorization |
 | `#[validated]` | `@Validated` / `@Valid` | ❌ | ❌ | Input validation |
@@ -253,6 +254,20 @@ impl Reports {
 - `cron` takes 5 or 6 fields and `L`, `W`, `#`; no `zone` is UTC; `every` takes `ms`, `s`, `m`, `h`, `d`
 - Runs once per process (shard 0); with `AppBuilder::job_lock`, once across instances
 - A bad expression or unknown zone panics at startup, naming the method
+
+#### `#[event_listener]`
+
+```rust
+#[controller("/ledger")]
+impl Ledger {
+    #[event_listener]                       // name = "tally" to name it in logs
+    async fn tally(&self, event: Rc<Paid>) -> Result<(), String> { /* ... */ Ok(()) }
+}
+```
+
+- Listens for an application event ([KEP-0013](https://github.com/tacpham/kernway/blob/main/docs/kep/0013-application-events.md)); the event type comes from the `Rc<E>` parameter
+- Equivalent to: `@EventListener`
+- Mounted by the same `controller(..)` call; handlers publish with `scope.get::<EventBus>()?.publish(event).await`
 
 ---
 

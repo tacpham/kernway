@@ -484,6 +484,13 @@ pub fn inject(args: TokenStream, input: TokenStream) -> TokenStream {
 /// A bad cron expression or an unknown zone panics when the controller is
 /// mounted, naming the method — at startup, not at the first run.
 ///
+/// A method marked `#[event_listener]` listens for an application event
+/// ([KEP-0013]): `async fn name(&self, event: Rc<E>) -> Result<(), String>`,
+/// registered with `AppBuilder::on` by the same call. `#[event_listener(name =
+/// "tally")]` names it in logs (default: the method's name).
+///
+/// [KEP-0013]: https://github.com/tacpham/kernway/blob/main/docs/kep/0013-application-events.md
+///
 /// [KEP-0012]: https://github.com/tacpham/kernway/blob/main/docs/kep/0012-scheduled-jobs.md
 ///
 /// ```rust,ignore
@@ -534,10 +541,18 @@ fn controller_impl(args: &str, mut item_impl: ItemImpl) -> TokenStream {
         let route = extract_route(&method.attrs);
         let role = extract_role(&method.attrs);
         let scheduled = method.attrs.iter().find(|a| a.path().is_ident("scheduled")).cloned();
+        let listener = method.attrs.iter().find(|a| a.path().is_ident("event_listener")).cloned();
         // Strip the helper attributes so they do not re-expand on the output.
         method.attrs.retain(|a| {
-            !a.path().is_ident("route") && !a.path().is_ident("require_role") && !a.path().is_ident("scheduled")
+            !["route", "require_role", "scheduled", "event_listener"].iter().any(|name| a.path().is_ident(name))
         });
+        if let Some(attr) = listener {
+            match listener_registration(method, &attr) {
+                Ok(tokens) => registrations.push(tokens),
+                Err(e) => return e.to_compile_error().into(),
+            }
+            continue;
+        }
         if let Some(attr) = scheduled {
             match scheduled_registration(&self_ty, method, &attr) {
                 Ok(tokens) => registrations.push(tokens),
@@ -738,6 +753,40 @@ fn scheduled_registration(
     }
 }
 
+/// One `#[event_listener]` method → `.on(name, listener)` on the builder; the
+/// event type comes from the parameter (`Rc<E>`).
+fn listener_registration(method: &syn::ImplItemFn, attr: &Attribute) -> Result<TokenStream2, syn::Error> {
+    let ident = &method.sig.ident;
+    let shape = "#[event_listener] methods are `async fn name(&self, event: Rc<E>) -> Result<(), String>`";
+    if method.sig.asyncness.is_none() {
+        return Err(syn::Error::new_spanned(&method.sig, shape));
+    }
+    let mut inputs = method.sig.inputs.iter();
+    let (Some(FnArg::Receiver(_)), Some(FnArg::Typed(event)), None) = (inputs.next(), inputs.next(), inputs.next()) else {
+        return Err(syn::Error::new_spanned(&method.sig.inputs, shape));
+    };
+    let event_ty = &event.ty;
+    let mut name = ident.to_string();
+    if !matches!(attr.meta, Meta::Path(_)) {
+        let args = attr.parse_args_with(Punctuated::<syn::MetaNameValue, Comma>::parse_terminated)?;
+        for arg in &args {
+            match (&arg.path, &arg.value) {
+                (path, Expr::Lit(syn::ExprLit { lit: Lit::Str(value), .. })) if path.is_ident("name") => name = value.value(),
+                _ => return Err(syn::Error::new_spanned(arg, "expected `name = \"..\"`")),
+            }
+        }
+    }
+    Ok(quote! {
+        __app = {
+            let __this = ::std::sync::Arc::clone(&self);
+            __app.on(#name, move |__event: #event_ty| {
+                let __this = ::std::sync::Arc::clone(&__this);
+                async move { __this.#ident(__event).await }
+            })
+        };
+    })
+}
+
 /// `"500ms"`, `"30s"`, `"5m"`, `"2h"`, `"1d"` → milliseconds.
 fn parse_period(text: &str) -> Result<u64, String> {
     let text = text.trim();
@@ -797,6 +846,18 @@ pub fn scheduled(_args: TokenStream, input: TokenStream) -> TokenStream {
     let item = TokenStream2::from(input);
     quote! {
         ::std::compile_error!("#[scheduled] works on a method of a #[controller] impl block");
+        #item
+    }
+    .into()
+}
+
+/// An application-event listener — read by `#[controller]` on a method of its
+/// `impl` block (see [`macro@controller`]). Anywhere else it is an error.
+#[proc_macro_attribute]
+pub fn event_listener(_args: TokenStream, input: TokenStream) -> TokenStream {
+    let item = TokenStream2::from(input);
+    quote! {
+        ::std::compile_error!("#[event_listener] works on a method of a #[controller] impl block");
         #item
     }
     .into()

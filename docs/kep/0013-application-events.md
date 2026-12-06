@@ -102,5 +102,5 @@ lets the app and the relay job share one bus built outside the builder.
 
 ## Future possibilities
 
-- `#[event_listener]` attribute registering through the same builder call.
+- ~~`#[event_listener]` attribute registering through the same builder call.~~ Done: on a method of a `#[controller]` impl, `async fn name(&self, event: Rc<E>) -> Result<(), String>`, mounted by `controller(..)`.
 - Listener ordering hints beyond registration order.

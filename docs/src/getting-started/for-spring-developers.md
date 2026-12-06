@@ -232,7 +232,7 @@ struct OrderService {
 | `@Bean` in `@Configuration` | `#[component]` directly on the struct |
 | `@Scope("prototype")` | `fn() -> T` factory function |
 | `@Lazy` | Not supported yet (v1.0+) |
-| `ApplicationEvent` / `@EventListener` | Not supported yet (v1.0+) |
+| `ApplicationEvent` / `@EventListener` | Any type as the event, `EventBus::publish`; `#[event_listener]` on a `#[controller]` method, or `AppBuilder::on` |
 | `@Scheduled` | `#[scheduled(cron = "...")]` / `#[scheduled(every = "30s")]` on a `#[controller]` method, or `AppBuilder::schedule` / `every` |
 | Spring Security filter chain | `Layer` trait + middleware builder |
 | `MockMvc` | `TestApp` + `.get()` `.post()` |
