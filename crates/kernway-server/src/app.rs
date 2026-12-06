@@ -494,7 +494,9 @@ impl AppBuilder {
     /// `http_request_duration_seconds`, plus the process metrics. Anything
     /// the app registers in [`kernway_metrics::global`] is exported with them.
     #[cfg(feature = "metrics")]
-    pub fn metrics(self, path: &str) -> Self {
+    pub fn metrics(mut self, path: &str) -> Self {
+        // The scheduled jobs report on the same registry (runs, skips, last success).
+        self.scheduler = std::mem::take(&mut self.scheduler).metrics(kernway_metrics::global());
         self.layer(crate::metrics::RequestMetrics::global())
             .get(path, |_req: kernway_core::request::Request, _scope: &RequestScope| async { crate::metrics::scrape() })
     }

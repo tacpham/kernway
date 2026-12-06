@@ -1245,6 +1245,7 @@ name = "kernway-scheduler"
 version = "0.1.0"
 dependencies = [
  "kernway-log",
+ "kernway-metrics",
  "rt-core",
 ]
 

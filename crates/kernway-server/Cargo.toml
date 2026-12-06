@@ -45,7 +45,7 @@ fuzzing = []
 compression = ["dep:kernway-compress"]
 # `AppBuilder::metrics(path)`: the Prometheus registry served at a path, plus
 # per-request counts (by status class) and a latency histogram.
-metrics = ["dep:kernway-metrics"]
+metrics = ["dep:kernway-metrics", "kernway-scheduler/metrics"]
 # HTTPS: serve TLS directly (rustls, ring), from `server.tls.*` or
 # `AppBuilder::tls_files` / `tls_config`.
 tls = ["dep:kernway-tls"]

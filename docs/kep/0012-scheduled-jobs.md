@@ -134,5 +134,5 @@ Quartz (misfire policies — not adopted: no catch-up).
 ## Future possibilities
 
 - A `#[scheduled]` attribute that registers through the same builder call.
-- Job metrics (runs, failures, duration) through `kernway-metrics`.
+- ~~Job metrics (runs, failures, duration) through `kernway-metrics`.~~ Done: `Scheduler::metrics` (feature `metrics`), turned on by kernway-server's `.metrics(path)`.
 - Catch-up policies per job.

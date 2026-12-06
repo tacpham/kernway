@@ -22,6 +22,13 @@
 //! - **`every` is aligned to the Unix epoch** (every 30 s fires at :00 and :30), so every
 //!   instance agrees on the occurrence — which is what the lease is keyed by.
 //!
+//! - **Metrics** (feature `metrics`): [`Scheduler::metrics`] registers
+//!   `kernway_scheduler_run_seconds{job, outcome}` (outcome `ok`, `failed`,
+//!   `panicked`), `kernway_scheduler_skipped_total{job, reason}` (`overlap`,
+//!   `other_instance`, `lock_error`) and
+//!   `kernway_scheduler_last_success_timestamp_seconds{job}`. kernway-server's
+//!   `.metrics(path)` turns them on for its scheduler.
+//!
 //! [KEP-0012]: https://github.com/tacpham/kernway/blob/main/docs/kep/0012-scheduled-jobs.md
 
 pub mod cron;
@@ -135,6 +142,44 @@ struct Job {
 pub struct Scheduler {
     jobs: Vec<Job>,
     lock: Option<Arc<dyn JobLock>>,
+    #[cfg(feature = "metrics")]
+    metrics: Option<Arc<Metrics>>,
+}
+
+/// What [`Scheduler::metrics`] registered.
+#[cfg(feature = "metrics")]
+struct Metrics {
+    runs: kernway_metrics::HistogramVec,
+    skipped: kernway_metrics::CounterVec,
+    last_success: kernway_metrics::GaugeVec,
+}
+
+/// Where a run's outcome is reported: the metrics if any, else nowhere.
+#[derive(Clone, Default)]
+struct Report {
+    #[cfg(feature = "metrics")]
+    metrics: Option<Arc<Metrics>>,
+}
+
+impl Report {
+    #[allow(unused_variables)]
+    fn ran(&self, job: &str, outcome: &str, took: Duration) {
+        #[cfg(feature = "metrics")]
+        if let Some(m) = &self.metrics {
+            m.runs.with(&[job, outcome]).record_duration(took);
+            if outcome == "ok" {
+                m.last_success.with(&[job]).set(now_secs());
+            }
+        }
+    }
+
+    #[allow(unused_variables)]
+    fn skipped(&self, job: &str, reason: &str) {
+        #[cfg(feature = "metrics")]
+        if let Some(m) = &self.metrics {
+            m.skipped.with(&[job, reason]).inc();
+        }
+    }
 }
 
 impl Scheduler {
@@ -192,6 +237,45 @@ impl Scheduler {
         self
     }
 
+    /// Report runs, skips and the last success of each job on `registry` (see
+    /// the [crate docs](crate)).
+    ///
+    /// # Panics
+    /// If `registry` already has one of these names registered differently.
+    #[cfg(feature = "metrics")]
+    #[must_use]
+    pub fn metrics(mut self, registry: &kernway_metrics::Registry) -> Self {
+        let conflict = |name: &str| format!("{name} is registered differently in this registry");
+        self.metrics = Some(Arc::new(Metrics {
+            runs: registry
+                .histogram_vec(
+                    "kernway_scheduler_run_seconds",
+                    "How long scheduled jobs ran, by job and outcome (ok, failed, panicked).",
+                    &["job", "outcome"],
+                    kernway_metrics::HistogramConfig::latency_seconds(),
+                )
+                .unwrap_or_else(|_| panic!("{}", conflict("kernway_scheduler_run_seconds"))),
+            skipped: registry
+                .counter_vec(
+                    "kernway_scheduler_skipped_total",
+                    "Occurrences not run here, by job and reason (overlap, other_instance, lock_error).",
+                    &["job", "reason"],
+                )
+                .unwrap_or_else(|_| panic!("{}", conflict("kernway_scheduler_skipped_total"))),
+            last_success: registry
+                .gauge_vec("kernway_scheduler_last_success_timestamp_seconds", "When each job last ran without error (Unix seconds).", &["job"])
+                .unwrap_or_else(|_| panic!("{}", conflict("kernway_scheduler_last_success_timestamp_seconds"))),
+        }));
+        self
+    }
+
+    fn report(&self) -> Report {
+        Report {
+            #[cfg(feature = "metrics")]
+            metrics: self.metrics.clone(),
+        }
+    }
+
     /// The registered job names.
     #[must_use]
     pub fn job_names(&self) -> Vec<&str> {
@@ -207,6 +291,7 @@ impl Scheduler {
     /// Run the jobs until `shutdown` triggers. Must be spawned on an rt-core executor;
     /// each run is spawned as its own task on the same shard.
     pub async fn run(self, shutdown: Shutdown) {
+        let report = self.report();
         let mut state: Vec<(Job, Option<i64>, Rc<Cell<bool>>)> = self
             .jobs
             .into_iter()
@@ -229,9 +314,10 @@ impl Scheduler {
                 *next = job.schedule.next_after(now.max(due));
                 if running.get() {
                     kernway_log::warn!(target: "kernway_scheduler", "job {}: previous run still going, skipping the {due} run", job.name);
+                    report.skipped(&job.name, "overlap");
                     continue;
                 }
-                rt_core::spawn(run_once(job.clone(), due, self.lock.clone(), Rc::clone(running)));
+                rt_core::spawn(run_once(job.clone(), due, self.lock.clone(), Rc::clone(running), report.clone()));
             }
             let wake = state.iter().filter_map(|(_, next, _)| *next).min();
             let nap = wake.map_or(MAX_SLEEP, |w| Duration::from_secs(u64::try_from(w - now_secs()).unwrap_or(0)).min(MAX_SLEEP));
@@ -243,7 +329,7 @@ impl Scheduler {
 }
 
 /// One occurrence: take the lease (if any), run, log the outcome.
-async fn run_once(job: Job, due: i64, lock: Option<Arc<dyn JobLock>>, running: Rc<Cell<bool>>) {
+async fn run_once(job: Job, due: i64, lock: Option<Arc<dyn JobLock>>, running: Rc<Cell<bool>>, report: Report) {
     running.set(true);
     struct Done(Rc<Cell<bool>>);
     impl Drop for Done {
@@ -260,20 +346,32 @@ async fn run_once(job: Job, due: i64, lock: Option<Arc<dyn JobLock>>, running: R
             Ok(true) => {}
             Ok(false) => {
                 kernway_log::debug!(target: "kernway_scheduler", "job {}: occurrence {due} taken by another instance", job.name);
+                report.skipped(&job.name, "other_instance");
                 return;
             }
             Err(e) => {
                 kernway_log::warn!(target: "kernway_scheduler", "job {}: lock unavailable ({e}); skipping occurrence {due}", job.name);
+                report.skipped(&job.name, "lock_error");
                 return;
             }
         }
     }
     let started = std::time::Instant::now();
-    match (CatchUnwind { inner: (job.run)() }).await {
-        Ok(Ok(())) => kernway_log::debug!(target: "kernway_scheduler", "job {} ran in {:?}", job.name, started.elapsed()),
-        Ok(Err(e)) => kernway_log::warn!(target: "kernway_scheduler", "job {} failed: {e}", job.name),
-        Err(()) => kernway_log::error!(target: "kernway_scheduler", "job {} panicked", job.name),
-    }
+    let outcome = match (CatchUnwind { inner: (job.run)() }).await {
+        Ok(Ok(())) => {
+            kernway_log::debug!(target: "kernway_scheduler", "job {} ran in {:?}", job.name, started.elapsed());
+            "ok"
+        }
+        Ok(Err(e)) => {
+            kernway_log::warn!(target: "kernway_scheduler", "job {} failed: {e}", job.name);
+            "failed"
+        }
+        Err(()) => {
+            kernway_log::error!(target: "kernway_scheduler", "job {} panicked", job.name);
+            "panicked"
+        }
+    };
+    report.ran(&job.name, outcome, started.elapsed());
 }
 
 /// Turns a panic while polling into `Err(())`, so one bad job cannot take the shard down.
@@ -353,6 +451,31 @@ mod tests {
             let n = n.load(Ordering::SeqCst);
             assert!((2..=3).contains(&n), "{name} ran {n} times in 2.6 s");
         }
+    }
+
+    #[cfg(feature = "metrics")]
+    #[test]
+    fn metrics_count_runs_by_outcome_and_skips() {
+        let registry = kernway_metrics::Registry::new();
+        let s = Scheduler::new()
+            .every("ok", Duration::from_secs(1), || async { Ok(()) })
+            .every("failing", Duration::from_secs(1), || async { Err("boom".to_string()) })
+            .every("slow", Duration::from_secs(1), || async {
+                rt_core::sleep(Duration::from_millis(1_500)).await;
+                Ok(())
+            })
+            .metrics(&registry);
+        drive(s, Duration::from_millis(2_300));
+        let text = kernway_metrics::exposition(&registry);
+        for needle in [
+            "kernway_scheduler_run_seconds_count{job=\"ok\",outcome=\"ok\"}",
+            "kernway_scheduler_run_seconds_count{job=\"failing\",outcome=\"failed\"}",
+            "kernway_scheduler_skipped_total{job=\"slow\",reason=\"overlap\"}",
+            "kernway_scheduler_last_success_timestamp_seconds{job=\"ok\"}",
+        ] {
+            assert!(text.contains(needle), "missing {needle} in:\n{text}");
+        }
+        assert!(!text.contains("kernway_scheduler_last_success_timestamp_seconds{job=\"failing\"}"), "{text}");
     }
 
     #[test]

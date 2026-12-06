@@ -12,6 +12,11 @@ rust-version.workspace = true
 [dependencies]
 rt-core     = { workspace = true }   # timers, spawn, Shutdown
 kernway-log = { workspace = true }   # run outcomes
+# `Scheduler::metrics` (feature `metrics`): runs, skips, last success per job.
+kernway-metrics = { workspace = true, optional = true }
+
+[features]
+metrics = ["dep:kernway-metrics"]
 
 [lints]
 workspace = true
