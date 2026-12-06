@@ -20,12 +20,13 @@
 //! The handshake runs on the connection's shard, bounded by
 //! [`ServerLimits::head_timeout`](crate::ServerLimits::head_timeout).
 //!
-//! On Linux the session then moves to the kernel (kernel TLS, KEP-0020) where
-//! it can: the kernel encrypts and decrypts the records, and a file goes out
+//! On Linux, with `server.tls.kernel = true`, the session then moves to the
+//! kernel (kernel TLS, KEP-0020) where it can: the kernel encrypts and decrypts the records, and a file goes out
 //! by `sendfile`, encrypted from the page cache. That needs the kernel's
 //! `tls` module (`modprobe tls`) and a cipher it runs; a session it cannot
 //! take stays with rustls, where files and uploads pass through user space.
-//! `server.tls.kernel = false` keeps every session with rustls. A
+//! It is off by default: measured, the kernel wins on large files and loses
+//! on small requests. A
 //! [`ServerConfig`](kernway_tls::rustls::ServerConfig) built by hand moves only if it sets
 //! `enable_secret_extraction`.
 

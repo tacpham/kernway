@@ -68,9 +68,26 @@ data, in the kernel, from the page cache to the wire.
 
 ### Configuration
 
-`server.tls.kernel = true` by default (Linux; ignored elsewhere). `false`
-keeps every session in rustls. A `ServerConfig` built by hand moves only if
+`server.tls.kernel = true` turns it on (Linux; ignored elsewhere); off by
+default until the hand-over waits for a file (see Measured). A `ServerConfig` built by hand moves only if
 it sets `enable_secret_extraction`; `server_config()` sets it on Linux.
+
+## Measured
+
+CI (affdbb1, EPYC 9V74, every session moved at the handshake): HTTPS
+download 1.80x actix (1.27x with rustls), upload 1.68x (1.40x) — and small
+requests lost: json 0.84x, plaintext 0.77x actix (1.10x / 1.03x with
+rustls). The json profile (47657612590) puts the difference in the kernel's
+per-record path: pinning user pages (`gup_fast`), saving FPU state for
+in-kernel AES (`os_xsave`), `tls_sw_recvmsg`/`tls_decrypt_sg`. A small
+response pays that per request; a file pays it per 16 KiB record and saves
+two copies.
+
+So the session should move only when it is about to send a file large
+enough to gain: the connection stays with rustls for requests, and the
+hand-over happens at the first large `sendfile`, if nothing is held in user
+space at that moment (rustls framed by us, whole records only). Until that
+lands the feature is opt-in.
 
 ## Safety
 

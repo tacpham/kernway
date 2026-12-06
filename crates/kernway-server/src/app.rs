@@ -813,7 +813,10 @@ impl AppBuilder {
         #[cfg(feature = "http2")]
         let http2 = http2_from_config(&config);
         #[cfg(feature = "tls")]
-        let kernel_tls = !config.get_str("server.tls.kernel").is_some_and(|v| v.trim() == "false");
+        // Opt-in for now: the kernel wins on files and loses on small
+        // requests (KEP-0020, "Measured"), until sessions move only when a
+        // file is about to be sent.
+        let kernel_tls = config.get_str("server.tls.kernel").is_some_and(|v| v.trim() == "true");
         let _ = self.context.register_instance::<Config>(Arc::new(config));
         // The application event bus (empty if no listener was added), as a bean.
         let bus = self.bus.take().or_else(|| self.events.take().map(kernway_events::EventBusBuilder::build));
