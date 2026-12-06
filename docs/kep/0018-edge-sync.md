@@ -167,4 +167,8 @@ outside the database belong in a job (KEP-0017) enqueued in that same `tx`.
    Pruning `_ops`: an own op once every hub has acked it, any op once every
    node pulling its scope has pulled it (the hub keeps each puller's cursor in
    `_puller` / `_pulled`), and only past a `keep` age. **Done.**
-3. Metrics: lag per origin and ops pending per peer; shown on the dev dashboard.
+3. Metrics (`SyncLog::metrics`): ops not yet acknowledged per hub
+   (`kernway_sync_unacked`), the time of the last op applied per origin
+   (`kernway_sync_applied_timestamp_seconds`, lag = `time() - …`), rounds and
+   ops per hub. **Done.** Showing them on the dev dashboard comes with the
+   dashboard.

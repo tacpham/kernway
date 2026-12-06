@@ -26,6 +26,7 @@ rt-core           = { workspace = true }
 kernway-scheduler = { workspace = true }
 kernway-events    = { workspace = true }
 kernway-orm-web   = { workspace = true }
+kernway-metrics   = { workspace = true }
 
 [lints]
 workspace = true

@@ -15,6 +15,7 @@ kernway-orm-core    = { workspace = true }
 kernway-orm-sql     = { workspace = true }
 kernway-http-client = { workspace = true }   # an edge pushes to and pulls from its hub
 kernway-log         = { workspace = true }
+kernway-metrics     = { workspace = true }   # SyncLog::metrics: unacked ops, lag, rounds
 kernway-codec       = { workspace = true, features = ["digest"] } # constant-time token check
 rt-core             = { workspace = true }
 serde               = { workspace = true }

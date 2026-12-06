@@ -132,3 +132,20 @@ is not settled", not "charge 10 dollars".
 The statements are portable SQL and are tested against SQLite, PostgreSQL and
 MySQL; SQL Server and Oracle use the same statements but are not yet covered by
 a live test.
+
+## Metrics
+
+Pass the registry your app serves `/metrics` from:
+
+```rust
+let jobs = Jobs::new(move || MySqlConnect(cfg.clone()))
+    .metrics(kernway_metrics::global())
+    .job("send-receipt", send_receipt);
+```
+
+- `kernway_jobs_run_seconds{kind, outcome}`: how long each run took, by kind
+  and outcome (`done`, `retry`, `dead`). Its `_count` is the number of runs.
+- `kernway_jobs_queue_size{queue, state}`: jobs each queue holds, `queued`,
+  `running` or `dead`. The worker reads it every 5 s.
+
+Alert on a growing `dead` count, or on `queued` that keeps rising.

@@ -396,3 +396,42 @@ fn prune_drops_only_what_every_node_that_needs_it_holds() {
         assert_eq!(count(&hub_db, "SELECT COUNT(*) FROM tickets").await, 4);
     });
 }
+
+#[test]
+fn metrics_show_the_backlog_rounds_and_lag() {
+    let dir = Dir::new("metrics");
+    let (hub_cfg, edge_cfg) = (dir.config("hub.db"), dir.config("edge.db"));
+    let (hub_reg, edge_reg) = (kernway_metrics::Registry::new(), kernway_metrics::Registry::new());
+    let hub_log = log(hub_cfg.clone(), "cloud").metrics(&hub_reg);
+    let edge_log = log(edge_cfg.clone(), "shop-17-edge").metrics(&edge_reg);
+    run(async {
+        schema(&hub_cfg).await;
+        let edge_db = schema(&edge_cfg).await;
+        hub_log.ensure_tables().await.unwrap();
+        edge_log.ensure_tables().await.unwrap();
+        pay(&edge_db, &edge_log, 1, 4500, true).await.unwrap();
+        pay(&edge_db, &edge_log, 2, 3000, true).await.unwrap();
+
+        // The hub is down: the round fails, the two ops wait.
+        let gone = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let offline = edge_log.peer(&format!("http://127.0.0.1:{gone}/_sync"), &["shop-17"]);
+        assert!(offline.sync_once().await.is_err());
+        let text = kernway_metrics::exposition(&edge_reg);
+        let at = |peer: &str, rest: &str| format!("{{peer=\"{peer}\"{rest}}}");
+        let down = format!("http://127.0.0.1:{gone}/_sync");
+        assert!(text.contains(&format!("kernway_sync_unacked{} 2\n", at(&down, ""))), "{text}");
+        assert!(text.contains(&format!("kernway_sync_rounds_total{} 1\n", at(&down, ",result=\"error\""))), "{text}");
+
+        let hub = Hub::start(hub_log.clone());
+        edge_log.peer(&hub.url, &["shop-17"]).sync_once().await.unwrap();
+        let text = kernway_metrics::exposition(&edge_reg);
+        assert!(text.contains(&format!("kernway_sync_unacked{} 0\n", at(&hub.url, ""))), "{text}");
+        assert!(text.contains(&format!("kernway_sync_ops_total{} 2\n", at(&hub.url, ",direction=\"pushed\""))), "{text}");
+        assert!(text.contains(&format!("kernway_sync_rounds_total{} 1\n", at(&hub.url, ",result=\"ok\""))), "{text}");
+        let hub_text = kernway_metrics::exposition(&hub_reg);
+        let line = hub_text.lines().find(|l| l.starts_with("kernway_sync_applied_timestamp_seconds{origin=\"shop-17-edge\"}")).expect("the edge's lag");
+        let secs: i64 = line.rsplit(' ').next().unwrap().parse().unwrap();
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+        assert!((now - secs).abs() <= 5, "written just now: {line}");
+    });
+}

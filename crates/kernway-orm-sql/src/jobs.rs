@@ -41,6 +41,12 @@
 //!   key is still waiting or running: enqueue `close-day:2026-12-05` from every
 //!   instance and it runs once.
 //!
+//! - **Metrics.** [`metrics`](Jobs::metrics) registers, on a
+//!   `kernway_metrics::Registry`, the run time of each job by kind and outcome
+//!   (`kernway_jobs_run_seconds{kind, outcome}`, outcome `done`, `retry` or
+//!   `dead`) and how many jobs each queue holds (`kernway_jobs_queue_size{queue,
+//!   state}`, state `queued`, `running` or `dead`, read every 5 s by the worker).
+//!
 //! [KEP-0017]: https://github.com/tacpham/kernway/blob/main/docs/kep/0017-durable-jobs.md
 
 use std::any::TypeId;
@@ -317,7 +323,26 @@ struct Inner<C: SqlConnect> {
     kick: MailboxSender<()>,
     inbox: Mutex<Option<MailboxReceiver<()>>>,
     running: AtomicBool,
+    metrics: Option<JobMetrics>,
 }
+
+/// The families [`Jobs::metrics`] registered, and the handles resolved so far.
+struct JobMetrics {
+    runs: kernway_metrics::HistogramVec,
+    sizes: kernway_metrics::GaugeVec,
+    resolved: Mutex<HashMap<(String, &'static str), kernway_metrics::Histogram>>,
+}
+
+impl JobMetrics {
+    fn record(&self, kind: &str, outcome: &'static str, took: Duration) {
+        let mut resolved = self.resolved.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let handle = resolved.entry((kind.to_string(), outcome)).or_insert_with(|| self.runs.with(&[kind, outcome]));
+        handle.record_duration(took);
+    }
+}
+
+/// How often the worker reads queue sizes for [`Jobs::metrics`].
+const SIZES_EVERY_MS: i64 = 5_000;
 
 /// Durable jobs in a SQL table ([module docs](self)). Cheap to clone; `Send + Sync`.
 pub struct Jobs<C: SqlConnect> {
@@ -352,6 +377,7 @@ impl<C: SqlConnect> Jobs<C> {
                 kick,
                 inbox: Mutex::new(Some(inbox)),
                 running: AtomicBool::new(false),
+                metrics: None,
             }),
         }
     }
@@ -453,6 +479,28 @@ impl<C: SqlConnect> Jobs<C> {
     #[must_use]
     pub fn retention(self, d: Duration) -> Self {
         self.configure(|inner| inner.retention = d)
+    }
+
+    /// Record run times and queue sizes on `registry` (see the [module docs](self)).
+    /// Use the same registry the app serves `/metrics` from.
+    ///
+    /// # Panics
+    /// If `registry` already has `kernway_jobs_run_seconds` or
+    /// `kernway_jobs_queue_size` registered with other labels or help.
+    #[must_use]
+    pub fn metrics(self, registry: &kernway_metrics::Registry) -> Self {
+        let runs = registry
+            .histogram_vec(
+                "kernway_jobs_run_seconds",
+                "How long jobs ran, by kind and outcome (done, retry, dead).",
+                &["kind", "outcome"],
+                kernway_metrics::HistogramConfig::latency_seconds(),
+            )
+            .expect("kernway_jobs_run_seconds is registered differently in this registry");
+        let sizes = registry
+            .gauge_vec("kernway_jobs_queue_size", "Jobs each queue holds, by state (queued, running, dead).", &["queue", "state"])
+            .expect("kernway_jobs_queue_size is registered differently in this registry");
+        self.configure(|i| i.metrics = Some(JobMetrics { runs, sizes, resolved: Mutex::new(HashMap::new()) }))
     }
 
     /// The `CREATE TABLE` statement in `C`'s dialect — for a migration or a
@@ -621,6 +669,7 @@ impl<C: SqlConnect> Jobs<C> {
         let queues = self.worked_queues();
         let busy: Rc<RefCell<HashMap<String, usize>>> = Rc::default();
         let mut last_sweep = 0;
+        let mut last_sizes = 0;
         loop {
             if shutdown.is_triggered() {
                 break;
@@ -651,6 +700,10 @@ impl<C: SqlConnect> Jobs<C> {
                 last_sweep = now;
                 self.sweep().await;
             }
+            if self.inner.metrics.is_some() && now - last_sizes >= SIZES_EVERY_MS {
+                last_sizes = now;
+                self.read_sizes(&queues).await;
+            }
             // Wait for a kick (an enqueue here, a job finishing) or the next poll.
             let wait = rt_core::timeout(self.inner.poll, inbox.recv());
             if rt_core::until_shutdown(&shutdown, wait).await.is_none() {
@@ -659,6 +712,25 @@ impl<C: SqlConnect> Jobs<C> {
         }
         self.inner.running.store(false, Ordering::Release);
         *self.inner.inbox.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(inbox);
+    }
+
+    /// Set the queue-size gauges from [`counts`](Self::counts): every queue this
+    /// process works, and any other the table holds.
+    async fn read_sizes(&self, worked: &[(String, usize)]) {
+        let Some(m) = &self.inner.metrics else { return };
+        match self.counts().await {
+            Ok(mut counts) => {
+                for (queue, _) in worked {
+                    counts.entry(queue.clone()).or_default();
+                }
+                for (queue, c) in &counts {
+                    for (state, n) in [("queued", c.queued), ("running", c.running), ("dead", c.dead)] {
+                        m.sizes.with(&[queue.as_str(), state]).set(i64::try_from(n).unwrap_or(i64::MAX));
+                    }
+                }
+            }
+            Err(e) => kernway_log::warn!(target: "kernway_jobs", "cannot read queue sizes: {e}"),
+        }
     }
 
     fn worked_queues(&self) -> Vec<(String, usize)> {
@@ -726,6 +798,14 @@ impl<C: SqlConnect> Jobs<C> {
                 Ok(run) => self.supervise(&job.ctx.id, run, kind.timeout).await,
             },
         };
+        if let Some(m) = &self.inner.metrics {
+            let label = match &outcome {
+                Ok(()) => "done",
+                Err(e) if e.kind == ErrorKind::Fail || job.ctx.attempt >= job.max_attempts => "dead",
+                Err(_) => "retry",
+            };
+            m.record(&job.ctx.kind, label, started.elapsed());
+        }
         let s = self.sql();
         let id = job.ctx.id.as_str();
         let result = match outcome {

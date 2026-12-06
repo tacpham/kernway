@@ -440,3 +440,34 @@ fn the_worker_stops_claiming_on_shutdown() {
         stop.trigger();
     });
 }
+
+#[test]
+fn metrics_count_runs_by_kind_and_outcome_and_show_queue_sizes() {
+    let dir = Dir::new("metrics");
+    let log = Log::default();
+    let registry = kernway_metrics::Registry::new();
+    let jobs = dir.jobs(&log).metrics(&registry);
+    run(async {
+        jobs.ensure_table().await.unwrap();
+        jobs.enqueue_now(&Receipt { order: 1 }).await.unwrap();
+        jobs.enqueue_now(&Flaky { fail_times: 1 }).await.unwrap();
+        jobs.enqueue_now(&Doomed).await.unwrap();
+        let stop = start(&jobs);
+        until("four runs", || log.lines().len() == 4).await;
+        rt_core::sleep(Duration::from_millis(50)).await;
+        stop.trigger();
+        let text = kernway_metrics::exposition(&registry);
+        for line in [
+            "kernway_jobs_run_seconds_count{kind=\"receipt\",outcome=\"done\"} 1",
+            "kernway_jobs_run_seconds_count{kind=\"flaky\",outcome=\"retry\"} 1",
+            "kernway_jobs_run_seconds_count{kind=\"flaky\",outcome=\"done\"} 1",
+            "kernway_jobs_run_seconds_count{kind=\"doomed\",outcome=\"dead\"} 1",
+        ] {
+            assert!(text.contains(line), "missing {line} in:\n{text}");
+        }
+        for state in ["queued", "running", "dead"] {
+            let series = format!("kernway_jobs_queue_size{{queue=\"default\",state=\"{state}\"}}");
+            assert!(text.contains(&series), "missing {series} in:\n{text}");
+        }
+    });
+}

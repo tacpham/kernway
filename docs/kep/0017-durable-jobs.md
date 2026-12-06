@@ -175,5 +175,7 @@ cuts a job.
 2. Server-side `Idempotency-Key` for handlers (payments retried by a client run
    once) — shares the "at least once, keyed" model: `kernway_server::Idempotency`,
    `MemoryIdempotencyStore`, `kernway_orm_sql::SqlIdempotencyStore`. **Done.**
-3. Metrics: queue depth and run time per kind through `kernway-metrics`.
+3. Metrics (`Jobs::metrics`): run time per kind and outcome
+   (`kernway_jobs_run_seconds{kind, outcome}`) and queue sizes by state
+   (`kernway_jobs_queue_size{queue, state}`, read every 5 s). **Done.**
 4. The dev dashboard (`/__kernway/`) shows queues, dead jobs and a retry button.

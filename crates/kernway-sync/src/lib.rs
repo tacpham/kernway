@@ -47,6 +47,18 @@
 //!   origin, and only for a scope that origin may write
 //!   ([`authorize`](SyncLog::authorize)).
 //!
+//! # Metrics
+//!
+//! [`metrics`](SyncLog::metrics) registers, on a `kernway_metrics::Registry`:
+//!
+//! - `kernway_sync_unacked{peer}`: this node's ops the hub at `peer` has not
+//!   acknowledged yet (an edge's backlog while offline).
+//! - `kernway_sync_applied_timestamp_seconds{origin}`: when the last op applied
+//!   from `origin` was written. `time() - …` is how far behind that origin
+//!   this node is (while the origin keeps writing).
+//! - `kernway_sync_rounds_total{peer, result}`: sync rounds, `ok` or `error`.
+//! - `kernway_sync_ops_total{peer, direction}`: ops `pushed` and `pulled`.
+//!
 //! # Keeping the log small
 //!
 //! Every op stays in `_ops` until [`prune`](SyncLog::prune) removes it. An op
@@ -250,6 +262,15 @@ struct Inner<C: SqlConnect> {
     /// Per puller, the scopes and cursors last written to `_puller` / `_pulled`,
     /// so a pull that brings nothing new writes nothing.
     pulls: Mutex<HashMap<String, Pulled>>,
+    metrics: Option<SyncMetrics>,
+}
+
+/// The families [`SyncLog::metrics`] registered.
+struct SyncMetrics {
+    unacked: kernway_metrics::GaugeVec,
+    applied_at: kernway_metrics::GaugeVec,
+    rounds: kernway_metrics::CounterVec,
+    ops: kernway_metrics::CounterVec,
 }
 
 #[derive(Default, Clone)]
@@ -288,6 +309,7 @@ impl<C: SqlConnect + 'static> SyncLog<C> {
                 kick,
                 inbox: Mutex::new(Some(inbox)),
                 pulls: Mutex::new(HashMap::new()),
+                metrics: None,
             }),
         }
     }
@@ -343,6 +365,31 @@ impl<C: SqlConnect + 'static> SyncLog<C> {
     #[must_use]
     pub fn authorize(self, check: impl Fn(&Request, &str, &str) -> bool + Send + Sync + 'static) -> Self {
         self.configure(|inner| inner.authorize = Some(Arc::new(check)))
+    }
+
+    /// Report sync on `registry` (see [Metrics](crate#metrics)); use the registry
+    /// the app serves `/metrics` from.
+    ///
+    /// # Panics
+    /// If `registry` already has one of these names registered differently.
+    #[must_use]
+    pub fn metrics(self, registry: &kernway_metrics::Registry) -> Self {
+        let conflict = |name: &str| format!("{name} is registered differently in this registry");
+        let m = SyncMetrics {
+            unacked: registry
+                .gauge_vec("kernway_sync_unacked", "This node's ops the hub has not acknowledged yet.", &["peer"])
+                .unwrap_or_else(|_| panic!("{}", conflict("kernway_sync_unacked"))),
+            applied_at: registry
+                .gauge_vec("kernway_sync_applied_timestamp_seconds", "When the last op applied from each origin was written (Unix seconds).", &["origin"])
+                .unwrap_or_else(|_| panic!("{}", conflict("kernway_sync_applied_timestamp_seconds"))),
+            rounds: registry
+                .counter_vec("kernway_sync_rounds_total", "Sync rounds with a hub, by result (ok, error).", &["peer", "result"])
+                .unwrap_or_else(|_| panic!("{}", conflict("kernway_sync_rounds_total"))),
+            ops: registry
+                .counter_vec("kernway_sync_ops_total", "Ops pushed to and pulled from a hub.", &["peer", "direction"])
+                .unwrap_or_else(|_| panic!("{}", conflict("kernway_sync_ops_total"))),
+        };
+        self.configure(|i| i.metrics = Some(m))
     }
 
     /// Use `prefix` for the table names instead of [`DEFAULT_PREFIX`].
@@ -549,6 +596,9 @@ impl<C: SqlConnect + 'static> SyncLog<C> {
                 })
             })
             .await?;
+        if let (Some(m), Ingested::Applied | Ingested::Rejected) = (&self.inner.metrics, outcome) {
+            m.applied_at.with(&[op.origin.as_str()]).set(op.at / 1000);
+        }
         if op.epoch > writer.as_ref().map_or(0, |w| w.epoch) {
             // Written under a newer epoch than we knew: its origin is the writer.
             self.adopt(&op.scope, &Writer { epoch: op.epoch, writer: op.origin.clone() }).await?;
@@ -839,6 +889,35 @@ impl<C: SqlConnect + 'static> Peer<C> {
 
     /// Push what the hub lacks, then pull what this node lacks — once.
     pub async fn sync_once(&self) -> Result<Round, String> {
+        let result = self.round().await;
+        if let Some(m) = &self.log.inner.metrics {
+            let peer = self.url.as_str();
+            match &result {
+                Ok(round) => {
+                    m.rounds.with(&[peer, "ok"]).inc();
+                    m.ops.with(&[peer, "pushed"]).add(round.pushed as u64);
+                    m.ops.with(&[peer, "pulled"]).add(round.pulled as u64);
+                }
+                Err(_) => m.rounds.with(&[peer, "error"]).inc(),
+            }
+            if let Ok(unacked) = self.unacked().await {
+                m.unacked.with(&[peer]).set(unacked);
+            }
+        }
+        result
+    }
+
+    /// This node's ops the hub has not acknowledged.
+    async fn unacked(&self) -> Result<i64, OrmError> {
+        let log = &self.log;
+        let db = log.db().await?;
+        let s = log.sql();
+        let acked = int(db.query(&s.acked(), &[Param::from(self.url.as_str())]).await?.rows.first().map(|r| &r[0])).unwrap_or(0);
+        let own = int(db.query(&s.applied_of(), &[Param::from(log.node())]).await?.rows.first().map(|r| &r[0])).unwrap_or(0);
+        Ok((own - acked).max(0))
+    }
+
+    async fn round(&self) -> Result<Round, String> {
         let mut round = Round::default();
         let log = &self.log;
         let node = log.node().to_string();

@@ -93,3 +93,14 @@ holds pruning back.
   in that same `tx`.
 - A handler error rolls the op back. The op is retried, and that origin's later
   ops wait behind it.
+
+## Metrics
+
+`.metrics(kernway_metrics::global())` on the `SyncLog` reports:
+
+- `kernway_sync_unacked{peer}`: on an edge, its ops the hub has not
+  acknowledged yet. This is its backlog while it is offline.
+- `kernway_sync_applied_timestamp_seconds{origin}`: when the last op applied
+  from each origin was written. `time() - kernway_sync_applied_timestamp_seconds`
+  is how far behind that origin this node is.
+- `kernway_sync_rounds_total{peer, result}` and `kernway_sync_ops_total{peer, direction}`.
