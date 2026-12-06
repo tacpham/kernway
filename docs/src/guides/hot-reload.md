@@ -34,6 +34,20 @@ mode the server:
   with another id — a new build;
 - serves every static file `no-cache` (with its ETag), `/r/<release>/…` too,
   so an edit is never hidden by the browser cache.
+- serves the dashboard at `/__kernway/`: every route of the app, and the
+  panels added with `.dev_panel(name, title, panel)`. Kernway's crates offer
+  ready ones:
+
+  ```rust
+  KernwayApp::builder()
+      .dev_panel("jobs", "Jobs", jobs.dev_panel())   // queues, dead jobs, Retry
+      .dev_panel("sync", "Edge sync", sync.dev_panel()) // writers, cursors, pullers
+  ```
+
+  A panel answers `GET` with its page and `POST` with its buttons. A `POST`
+  from another site (its `Origin` or `Sec-Fetch-Site` says so) is refused with
+  `403`. Your own panel can use `kernway_core::dev_page::page` for the same
+  look.
 
 Nothing of this exists without `KW_DEV`: a production server has no
 `/__kernway/` routes and adds no script.

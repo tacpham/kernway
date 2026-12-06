@@ -435,3 +435,30 @@ fn metrics_show_the_backlog_rounds_and_lag() {
         assert!((now - secs).abs() <= 5, "written just now: {line}");
     });
 }
+
+#[test]
+fn the_dev_panel_shows_writers_cursors_and_pullers() {
+    let dir = Dir::new("panel");
+    let (hub_cfg, edge_cfg) = (dir.config("hub.db"), dir.config("edge.db"));
+    let hub_log = log(hub_cfg.clone(), "cloud");
+    let edge_log = log(edge_cfg.clone(), "shop-17-edge");
+    run(async {
+        schema(&hub_cfg).await;
+        let edge_db = schema(&edge_cfg).await;
+        hub_log.ensure_tables().await.unwrap();
+        edge_log.ensure_tables().await.unwrap();
+        let hub = Hub::start(hub_log.clone());
+        pay(&edge_db, &edge_log, 1, 4500, true).await.unwrap();
+        hub_log.take_over("shop-17").await.unwrap();
+        let peer = edge_log.peer(&hub.url, &["shop-17"]);
+        peer.sync_once().await.unwrap();
+        peer.sync_once().await.unwrap();
+
+        let page = hub_log.dev_panel()(kernway_core::request::Request::new("GET", "/__kernway/sync")).await;
+        let html = String::from_utf8(page.body_bytes().to_vec()).unwrap();
+        assert!(html.contains("<h1>Edge sync · cloud</h1>"), "{html}");
+        assert!(html.contains("<td>shop-17</td><td>1</td><td>cloud</td>"), "the writer: {html}");
+        assert!(html.contains("<td>shop-17-edge</td><td>1</td>"), "held from the edge: {html}");
+        assert!(html.contains("<td>shop-17-edge</td><td>[&quot;shop-17&quot;]</td>"), "the puller: {html}");
+    });
+}

@@ -170,5 +170,5 @@ outside the database belong in a job (KEP-0017) enqueued in that same `tx`.
 3. Metrics (`SyncLog::metrics`): ops not yet acknowledged per hub
    (`kernway_sync_unacked`), the time of the last op applied per origin
    (`kernway_sync_applied_timestamp_seconds`, lag = `time() - …`), rounds and
-   ops per hub. **Done.** Showing them on the dev dashboard comes with the
-   dashboard.
+   ops per hub. **Done.** The dev dashboard panel (`sync.dev_panel()`) shows
+   writers, cursors, hub acks and pullers. **Done.**

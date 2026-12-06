@@ -122,6 +122,8 @@ pub struct AppBuilder {
     readiness: Vec<crate::health::Check>,
     readiness_timeout: Duration,
     health_paths: Option<(String, String)>,
+    /// Pages of the development dashboard, mounted only when `KW_DEV` is on.
+    dev_panels: Vec<crate::dev::Panel>,
     /// Set with `limits`; otherwise read from `server.limits.*` at `build`.
     limits: Option<ServerLimits>,
     /// Beans to swap in at `build`, after every other registration (`override_bean`).
@@ -183,6 +185,7 @@ impl AppBuilder {
             readiness: Vec::new(),
             readiness_timeout: crate::health::DEFAULT_CHECK_TIMEOUT,
             health_paths: None,
+            dev_panels: Vec::new(),
             limits: None,
             overrides: Vec::new(),
             config: None,
@@ -598,6 +601,31 @@ impl AppBuilder {
         self
     }
 
+    /// Add a page to the development dashboard at `/__kernway/{name}`, listed on
+    /// `/__kernway/` as `title`. It is mounted only in development mode
+    /// (`KW_DEV`, which `kernway dev` sets): in production this does nothing.
+    ///
+    /// `panel` answers both `GET` (the page) and `POST` (its buttons, such as
+    /// retrying a dead job). A `POST` from another site is refused with `403`.
+    /// Crates offer ready panels: `jobs.dev_panel()`, `sync.dev_panel()`.
+    #[must_use]
+    pub fn dev_panel<F, Fut>(mut self, name: &str, title: &str, panel: F) -> Self
+    where
+        F: Fn(kernway_core::request::Request) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = kernway_core::response::Response> + 'static,
+    {
+        let panel = Arc::new(panel);
+        let handler: crate::router::Handler = Arc::new(move |req: kernway_core::request::Request, _scope: &RequestScope| {
+            if req.method == "POST" && !crate::dev::same_origin(&req) {
+                return Box::pin(async { kernway_core::response::Response::new(kernway_core::error::StatusCode::FORBIDDEN).body(b"cross-site request refused".to_vec()) })
+                    as kernway_core::layer::BoxFuture<'static, kernway_core::response::Response>;
+            }
+            Box::pin(panel(req))
+        });
+        self.dev_panels.push(crate::dev::Panel { name: name.trim_matches('/').to_string(), title: title.to_string(), handler });
+        self
+    }
+
     /// Register a GET route.
     pub fn get<M>(mut self, pattern: &str, handler: impl crate::router::IntoHandler<M>) -> Self {
         self.router.add("GET", pattern, handler.into_handler());
@@ -732,6 +760,23 @@ impl AppBuilder {
             if let Some(sf) = &static_files {
                 crate::dev::watch(sf.root());
             }
+            let mut listed = Vec::new();
+            for panel in std::mem::take(&mut self.dev_panels) {
+                let path = format!("{}{}", crate::dev::DASHBOARD_PATH, panel.name);
+                self.router.add("GET", &path, Arc::clone(&panel.handler));
+                self.router.add("POST", &path, panel.handler);
+                listed.push((panel.name, panel.title));
+            }
+            let routes: Vec<(String, String)> = self.router.routes().iter().filter(|(_, p)| !p.starts_with("/__kernway/")).cloned().collect();
+            let body: Arc<str> = crate::dev::dashboard(&listed, &routes).into();
+            self.router.add(
+                "GET",
+                crate::dev::DASHBOARD_PATH,
+                crate::router::IntoHandler::<()>::into_handler(move |_req: kernway_core::request::Request, _scope: &RequestScope| {
+                    let body = Arc::clone(&body);
+                    async move { crate::dev::page("Dashboard", &body) }
+                }),
+            );
             kernway_log::info!(target: "kernway_server", "development mode ({}): pages reload on change", crate::dev::ENV);
         }
         let shutdown = Shutdown::new();

@@ -471,3 +471,31 @@ fn metrics_count_runs_by_kind_and_outcome_and_show_queue_sizes() {
         }
     });
 }
+
+#[test]
+fn the_dev_panel_lists_dead_jobs_and_retries_one() {
+    let dir = Dir::new("panel");
+    let log = Log::default();
+    let jobs = dir.jobs(&log);
+    run(async {
+        jobs.ensure_table().await.unwrap();
+        let doomed = jobs.enqueue_now(&Doomed).await.unwrap();
+        let stop = start(&jobs);
+        until("dead", || log.lines().len() == 1).await;
+        rt_core::sleep(Duration::from_millis(50)).await;
+        stop.trigger();
+
+        let panel = jobs.dev_panel();
+        let page = panel(kernway_core::request::Request::new("GET", "/__kernway/jobs")).await;
+        let html = String::from_utf8(page.body_bytes().to_vec()).unwrap();
+        assert!(html.contains("the order no longer exists"), "{html}");
+        assert!(html.contains(&format!("value=\"{}\"", doomed.as_str())), "a retry button: {html}");
+
+        let mut post = kernway_core::request::Request::new("POST", "/__kernway/jobs");
+        post.body = format!("retry={}", doomed.as_str()).into_bytes();
+        let back = panel(post).await;
+        assert_eq!(back.status.0, 303);
+        assert!(back.headers.get("location").unwrap().starts_with("/__kernway/jobs?note=Job%20"));
+        assert_eq!(state(&jobs, &doomed).await, JobState::Queued);
+    });
+}

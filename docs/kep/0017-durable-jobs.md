@@ -178,4 +178,5 @@ cuts a job.
 3. Metrics (`Jobs::metrics`): run time per kind and outcome
    (`kernway_jobs_run_seconds{kind, outcome}`) and queue sizes by state
    (`kernway_jobs_queue_size{queue, state}`, read every 5 s). **Done.**
-4. The dev dashboard (`/__kernway/`) shows queues, dead jobs and a retry button.
+4. The dev dashboard (`/__kernway/`, `AppBuilder::dev_panel`) shows queues,
+   dead jobs and a retry button (`jobs.dev_panel()`). **Done.**

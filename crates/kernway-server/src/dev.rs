@@ -231,3 +231,73 @@ mod tests {
         assert_ne!(added, edited);
     }
 }
+
+/// The development dashboard's home.
+pub use kernway_core::dev_page::DASHBOARD_PATH;
+
+/// A page of the dashboard: a crate's own view (jobs, sync …), added with
+/// [`AppBuilder::dev_panel`](crate::AppBuilder::dev_panel).
+pub(crate) struct Panel {
+    pub(crate) name: String,
+    pub(crate) title: String,
+    pub(crate) handler: crate::router::Handler,
+}
+
+pub use kernway_core::dev_page::{escape, page};
+
+/// `GET /__kernway/`: the panels, then every route of the app.
+pub(crate) fn dashboard(panels: &[(String, String)], routes: &[(String, String)]) -> String {
+    let mut body = String::from("<h2>Panels</h2>");
+    if panels.is_empty() {
+        body.push_str("<p>None added. A crate adds one with <code>.dev_panel(…)</code>: <code>jobs.dev_panel()</code>, <code>sync.dev_panel()</code>.</p>");
+    } else {
+        body.push_str("<ul>");
+        for (name, title) in panels {
+            body.push_str(&format!("<li><a href=\"{DASHBOARD_PATH}{n}\">{t}</a></li>", n = escape(name), t = escape(title)));
+        }
+        body.push_str("</ul>");
+    }
+    body.push_str(&format!("<h2>Routes ({})</h2><table><tr><th>Method</th><th>Path</th></tr>", routes.len()));
+    for (method, path) in routes {
+        body.push_str(&format!("<tr><td><code>{}</code></td><td><code>{}</code></td></tr>", escape(method), escape(path)));
+    }
+    body.push_str("</table>");
+    body
+}
+
+/// Whether a request that changes something comes from the dashboard's own
+/// pages: a form another site posts to `localhost` is refused.
+pub(crate) fn same_origin(req: &kernway_core::request::Request) -> bool {
+    if let Some(site) = req.header("sec-fetch-site") {
+        if !matches!(site, "same-origin" | "none") {
+            return false;
+        }
+    }
+    match (req.header("origin"), req.header("host")) {
+        (None, _) => true,
+        (Some(origin), Some(host)) => origin.split_once("://").is_some_and(|(_, h)| h.eq_ignore_ascii_case(host)),
+        (Some(_), None) => false,
+    }
+}
+
+#[cfg(test)]
+mod dashboard_tests {
+    use super::*;
+
+    fn request(headers: &[(&str, &str)]) -> kernway_core::request::Request {
+        let mut req = kernway_core::request::Request::new("POST", "/__kernway/jobs");
+        for (k, v) in headers {
+            req.headers.insert(k, v);
+        }
+        req
+    }
+
+    #[test]
+    fn only_the_dashboards_own_pages_may_post() {
+        assert!(same_origin(&request(&[("host", "localhost:8080")])));
+        assert!(same_origin(&request(&[("host", "localhost:8080"), ("origin", "http://localhost:8080")])));
+        assert!(!same_origin(&request(&[("host", "localhost:8080"), ("origin", "https://evil.example")])));
+        assert!(!same_origin(&request(&[("host", "localhost:8080"), ("sec-fetch-site", "cross-site")])));
+    }
+
+}

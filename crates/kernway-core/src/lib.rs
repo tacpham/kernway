@@ -105,6 +105,7 @@
 #![forbid(unsafe_code)]
 
 pub mod db;
+pub mod dev_page;
 pub mod error;
 pub mod fields;
 pub mod idempotency;

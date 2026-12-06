@@ -39,7 +39,7 @@ job-lock = ["kernway-scheduler", "rt-core"]
 # `Outbox`: events written in the transaction, delivered to listeners by a job.
 outbox = ["kernway-events", "kernway-log", "rt-core"]
 # `Jobs`: durable background jobs in a table, enqueued in the transaction (KEP-0017).
-jobs = ["kernway-log", "kernway-metrics", "rt-core", "rt-net"]
+jobs = ["kernway-core", "kernway-log", "kernway-metrics", "rt-core", "rt-net"]
 # `SqlIdempotencyStore`: Idempotency-Key responses kept in the app's database.
 idempotency = ["kernway-core", "kernway-log", "rt-core"]
 

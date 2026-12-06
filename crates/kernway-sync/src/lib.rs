@@ -773,6 +773,63 @@ impl<C: SqlConnect + 'static> SyncLog<C> {
         Ok(gone)
     }
 
+    /// A read-only page for the development dashboard: who writes each scope,
+    /// how far this node holds each origin, what each hub acknowledged, how far
+    /// each puller got, and the ops held.
+    ///
+    /// ```ignore
+    /// KernwayApp::builder().dev_panel("sync", "Edge sync", sync.dev_panel())
+    /// ```
+    pub fn dev_panel(&self) -> impl Fn(Request) -> Pin<Box<dyn Future<Output = Response>>> + Send + Sync + 'static {
+        let log = self.clone();
+        move |_req: Request| {
+            let log = log.clone();
+            Box::pin(async move {
+                let body = log.dev_body().await.unwrap_or_else(|e| format!("<p>Cannot read: {}</p>", kernway_core::dev_page::escape(&e.to_string())));
+                kernway_core::dev_page::page(&format!("Edge sync · {}", log.node()), &body)
+            })
+        }
+    }
+
+    async fn dev_body(&self) -> Result<String, OrmError> {
+        use kernway_core::dev_page::escape;
+        let db = self.db().await?;
+        let s = self.sql();
+        let cell = |v: Option<&Value>| match v {
+            Some(Value::Null) | None => String::new(),
+            Some(v) => escape(&v.as_str().map_or_else(|| int(Some(v)).map_or_else(|| format!("{v:?}"), |n| n.to_string()), str::to_string)),
+        };
+        let table = |title: &str, heads: &[&str], rows: &[Vec<Value>]| {
+            let mut out = format!("<h2>{}</h2>", escape(title));
+            if rows.is_empty() {
+                out.push_str("<p>None.</p>");
+                return out;
+            }
+            out.push_str("<table><tr>");
+            for h in heads {
+                out.push_str(&format!("<th>{}</th>", escape(h)));
+            }
+            out.push_str("</tr>");
+            for row in rows {
+                out.push_str("<tr>");
+                for i in 0..heads.len() {
+                    out.push_str(&format!("<td>{}</td>", cell(row.get(i))));
+                }
+                out.push_str("</tr>");
+            }
+            out.push_str("</table>");
+            out
+        };
+        let mut body = String::new();
+        body.push_str(&table("Writers", &["Scope", "Epoch", "Writer"], &db.query(&s.all_writers(), &[]).await?.rows));
+        body.push_str(&table("Held, per origin", &["Origin", "Highest seq"], &db.query(&s.all_applied(), &[]).await?.rows));
+        body.push_str(&table("Ops kept, per origin", &["Origin", "Ops", "Lowest seq", "Highest seq"], &db.query(&s.ops_per_origin(), &[]).await?.rows));
+        body.push_str(&table("Hubs this node pushes to", &["Hub", "Acknowledged up to"], &db.query(&s.all_peers(), &[]).await?.rows));
+        body.push_str(&table("Nodes pulling from this one", &["Node", "Scopes", "Last change (ms)"], &db.query(&s.all_pullers_seen(), &[]).await?.rows));
+        body.push_str(&table("How far each puller holds", &["Node", "Origin", "Seq"], &db.query(&s.all_pulled(), &[]).await?.rows));
+        Ok(body)
+    }
+
     /// Stop waiting for `node` before pruning: for a node retired for good. If it
     /// pulls again it is counted again, from where it then is.
     pub async fn forget_puller(&self, node: &str) -> Result<(), OrmError> {
@@ -1337,6 +1394,23 @@ impl Sql {
             t = self.peer,
             pe = self.q("peer"),
         )
+    }
+
+    fn all_writers(&self) -> String {
+        format!("SELECT {}, {}, {} FROM {} ORDER BY {}", self.q("scope"), self.q("epoch"), self.q("writer"), self.epoch, self.q("scope"))
+    }
+
+    fn all_peers(&self) -> String {
+        format!("SELECT {}, {} FROM {}", self.q("peer"), self.q("acked"), self.peer)
+    }
+
+    fn all_pullers_seen(&self) -> String {
+        format!("SELECT {}, {}, {} FROM {}", self.q("node"), self.q("scopes"), self.q("seen"), self.puller)
+    }
+
+    fn ops_per_origin(&self) -> String {
+        let (o, s) = (self.q("origin"), self.q("seq"));
+        format!("SELECT {o}, COUNT(*), MIN({s}), MAX({s}) FROM {} GROUP BY {o} ORDER BY {o}", self.ops)
     }
 
     fn all_acked(&self) -> String {

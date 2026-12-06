@@ -131,6 +131,8 @@ impl Node {
 /// Method + path routing table, backed by a radix trie.
 pub struct Router {
     root: Node,
+    /// Every route added, `(method, pattern)`, in order: for the dev dashboard.
+    added: Vec<(String, String)>,
 }
 
 impl Router {
@@ -138,6 +140,7 @@ impl Router {
     pub fn new() -> Self {
         Self {
             root: Node::default(),
+            added: Vec::new(),
         }
     }
 
@@ -165,6 +168,12 @@ impl Router {
             };
         }
         node.handlers.push((method.to_uppercase(), handler));
+        self.added.push((method.to_uppercase(), pattern.to_string()));
+    }
+
+    /// Every route added, `(method, pattern)`, in the order they were added.
+    pub fn routes(&self) -> &[(String, String)] {
+        &self.added
     }
 
     /// Find a route matching the method and path.

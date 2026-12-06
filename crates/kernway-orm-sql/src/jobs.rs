@@ -714,6 +714,74 @@ impl<C: SqlConnect> Jobs<C> {
         *self.inner.inbox.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(inbox);
     }
 
+    /// A page for the development dashboard: each queue's counts, and the dead
+    /// jobs with their last error and a button that retries one.
+    ///
+    /// ```ignore
+    /// KernwayApp::builder().dev_panel("jobs", "Jobs", jobs.dev_panel())
+    /// ```
+    ///
+    /// It is mounted only in development mode (`KW_DEV`).
+    pub fn dev_panel(&self) -> impl Fn(kernway_core::request::Request) -> Pin<Box<dyn Future<Output = kernway_core::response::Response>>> + Send + Sync + 'static {
+        let jobs = self.clone();
+        move |req: kernway_core::request::Request| {
+            let jobs = jobs.clone();
+            Box::pin(async move { jobs.dev_page(req).await })
+        }
+    }
+
+    async fn dev_page(&self, req: kernway_core::request::Request) -> kernway_core::response::Response {
+        use kernway_core::dev_page::{escape, page};
+        if req.method == "POST" {
+            let id = kernway_core::url::form_field(&req.body_bytes(), "retry");
+            let note = match self.retry_dead(&JobId::new(id.clone())).await {
+                Ok(true) => format!("Job {id} is queued again."),
+                Ok(false) => format!("Job {id} is not dead."),
+                Err(e) => format!("Cannot retry {id}: {e}"),
+            };
+            let mut back = kernway_core::response::Response::new(kernway_core::error::StatusCode(303));
+            back.headers.insert("location", &format!("{}?note={}", req.path, kernway_core::url::percent_encode(&note)));
+            return back;
+        }
+        let mut body = String::new();
+        if let Some(note) = req.query.get("note") {
+            body.push_str(&format!("<p><b>{}</b></p>", escape(note)));
+        }
+        body.push_str("<h2>Queues</h2><table><tr><th>Queue</th><th>Queued</th><th>Running</th><th>Dead</th></tr>");
+        match self.counts().await {
+            Ok(counts) => {
+                let mut queues: Vec<_> = counts.into_iter().collect();
+                queues.sort_by(|a, b| a.0.cmp(&b.0));
+                for (queue, c) in queues {
+                    body.push_str(&format!("<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>", escape(&queue), c.queued, c.running, c.dead));
+                }
+            }
+            Err(e) => body.push_str(&format!("<tr><td colspan=\"4\">cannot read: {}</td></tr>", escape(&e.to_string()))),
+        }
+        body.push_str("</table><h2>Dead jobs</h2>");
+        match self.dead(100).await {
+            Ok(dead) if dead.is_empty() => body.push_str("<p>None.</p>"),
+            Ok(dead) => {
+                body.push_str("<table><tr><th>Job</th><th>Kind</th><th>Queue</th><th>Attempts</th><th>Last error</th><th>Payload</th><th></th></tr>");
+                for job in dead {
+                    body.push_str(&format!(
+                        "<tr><td><code>{id}</code></td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td><code>{}</code></td>\
+<td><form method=\"post\"><button name=\"retry\" value=\"{id}\">Retry</button></form></td></tr>",
+                        escape(&job.kind),
+                        escape(&job.queue),
+                        job.attempts,
+                        escape(job.last_error.as_deref().unwrap_or("")),
+                        escape(&job.payload),
+                        id = escape(job.id.as_str()),
+                    ));
+                }
+                body.push_str("</table>");
+            }
+            Err(e) => body.push_str(&format!("<p>Cannot read: {}</p>", escape(&e.to_string()))),
+        }
+        page("Jobs", &body)
+    }
+
     /// Set the queue-size gauges from [`counts`](Self::counts): every queue this
     /// process works, and any other the table holds.
     async fn read_sizes(&self, worked: &[(String, usize)]) {
