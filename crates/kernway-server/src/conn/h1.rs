@@ -567,10 +567,23 @@ pub(crate) fn new_spool(conn: &ConnConfig) -> kernway_core::request::SpooledBody
     }
 }
 
-/// Create the spool's temp file on the blocking pool.
+/// Create a temp file for an upload the way `mkstemp`, Go's `os.CreateTemp` and
+/// Python's `tempfile` do: readable by this user only (0600), and only if
+/// nothing is at `path` yet — in a shared directory such as `/tmp`, a name
+/// another user created first (a symlink to a file of ours, say) is refused
+/// instead of followed and overwritten.
+pub(crate) fn create_private(path: &std::path::Path) -> io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(path)
+}
+
+/// Create the spool's temp file on the blocking pool (see [`create_private`]).
 pub(crate) async fn create_spool_file(spool: &kernway_core::request::SpooledBody) -> io::Result<std::fs::File> {
     let path = spool.path.clone();
-    rt_core::spawn_blocking(move || std::fs::File::create(&path))
+    rt_core::spawn_blocking(move || create_private(&path))
         .await
         .unwrap_or_else(|| Err(io::Error::other("blocking pool unavailable")))
 }
@@ -1614,5 +1627,47 @@ mod keep_alive_tests {
             }
             kernway_http::Parsed::Incomplete => panic!("expected a complete request"),
         }
+    }
+}
+
+#[cfg(test)]
+mod temp_file_tests {
+    use super::create_private;
+
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("kw-private-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn an_upload_file_is_readable_by_this_user_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch("mode");
+        let path = dir.join("upload.tmp");
+        drop(create_private(&path).unwrap());
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_name_someone_else_took_first_is_refused_not_followed() {
+        let dir = scratch("symlink");
+        let victim = dir.join("victim");
+        std::fs::write(&victim, b"keep me").unwrap();
+        let planted = dir.join("upload.tmp");
+        std::os::unix::fs::symlink(&victim, &planted).unwrap();
+        let err = create_private(&planted).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&victim).unwrap(), b"keep me");
+        // A plain file planted there is refused too, not truncated.
+        let taken = dir.join("taken.tmp");
+        std::fs::write(&taken, b"theirs").unwrap();
+        assert!(create_private(&taken).is_err());
+        assert_eq!(std::fs::read(&taken).unwrap(), b"theirs");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

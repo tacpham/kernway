@@ -108,6 +108,10 @@ impl UploadFile {
     /// pool so the shard never stalls on the move. Point `upload_temp_dir` at your
     /// storage volume to keep this a rename.
     ///
+    /// The temp file is created readable by this user only (0600, like
+    /// `mkstemp`), and a rename keeps that: set the permissions at `dest` if
+    /// another user (a separate web server, say) must read the file.
+    ///
     /// # Errors
     /// Returns any I/O error from the rename or copy.
     pub async fn persist(self, dest: impl Into<PathBuf>) -> std::io::Result<()> {

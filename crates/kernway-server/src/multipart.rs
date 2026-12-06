@@ -235,7 +235,10 @@ impl Part {
         let path = part_temp_path(&self.spool_dir);
         let len = bytes.len() as u64;
         let write_path = path.clone();
-        let written = rt_core::spawn_blocking(move || std::fs::write(&write_path, &bytes)).await;
+        let written = rt_core::spawn_blocking(move || {
+            std::io::Write::write_all(&mut crate::conn::h1::create_private(&write_path)?, &bytes)
+        })
+        .await;
         match written {
             Some(Ok(())) => Ok(UploadFile::from_spooled(path, len)),
             Some(Err(e)) => Err(MultipartError::Io(e)),
