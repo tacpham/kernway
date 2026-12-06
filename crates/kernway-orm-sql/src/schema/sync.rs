@@ -369,6 +369,30 @@ impl SchemaSync {
     }
 }
 
+/// The schema of the database behind `connect` as a schema file: the
+/// `CREATE TABLE` / `CREATE INDEX` statements that build it, in its dialect —
+/// for adopting [`SchemaSync`] on a database built some other way ([KEP-0009]).
+/// Kernway's own tables and `ignore` are left out.
+///
+/// The file resolves back to the same model, so a sync against the database it
+/// came from plans nothing. It carries no `kw: renamed-from` hints and no
+/// comments; review it before committing it.
+///
+/// [KEP-0009]: https://github.com/tacpham/kernway/blob/main/docs/kep/0009-declarative-schema.md
+pub async fn dump<C>(connect: &C, ignore: &[&str]) -> Result<String, OrmError>
+where
+    C: SqlConnect,
+    C::Sql: SchemaConn,
+{
+    let mut conn = connect.connect().await?;
+    let mut actual = conn.introspect(None).await?;
+    actual.tables.retain(|name, _| !OWN_TABLES.contains(&name.as_str()) && !ignore.contains(&name.as_str()));
+    let empty = SchemaModel::default();
+    let changes = diff(&actual, &empty, &[]);
+    let statements = <C::Sql as SchemaConn>::render_all(&changes, &actual, &empty);
+    Ok(statements.iter().map(|s| format!("{s};\n")).collect::<Vec<_>>().join("\n"))
+}
+
 fn truncate(s: &str, max: usize) -> String {
     match s.char_indices().nth(max) {
         Some((i, _)) => s[..i].to_string(),

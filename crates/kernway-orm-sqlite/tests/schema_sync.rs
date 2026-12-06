@@ -382,3 +382,30 @@ fn the_schema_lock_has_one_holder_and_a_waiter_times_out() {
         }
     });
 }
+
+#[test]
+fn a_dumped_schema_resolves_back_to_the_database_it_came_from() {
+    run(async {
+        let dir = Dir::new("dump");
+        let db = dir.db("legacy.db");
+        {
+            let mut c = db.connect().await.unwrap();
+            for sql in [
+                "CREATE TABLE shop (id INTEGER PRIMARY KEY, name VARCHAR(80) NOT NULL, opened INT NULL DEFAULT 0)",
+                "CREATE TABLE orders (id INTEGER PRIMARY KEY, shop_id INT NOT NULL REFERENCES shop(id) ON DELETE CASCADE, total NUMERIC(10,2) NOT NULL, note TEXT NULL)",
+                "CREATE INDEX orders_by_shop ON orders (shop_id, total)",
+                "CREATE UNIQUE INDEX shop_name ON shop (name)",
+                "CREATE TABLE audit (id INTEGER PRIMARY KEY, what TEXT NOT NULL)",
+            ] {
+                c.execute(sql, &[]).await.unwrap();
+            }
+        }
+        let file = kernway_orm_sql::schema::dump(&db, &["audit"]).await.unwrap();
+        assert!(file.contains("CREATE TABLE") && file.contains("orders_by_shop"), "{file}");
+        assert!(!file.contains("audit"), "ignored tables are left out: {file}");
+        let sync = SchemaSync::new(file.clone()).ignore_tables(["audit"]);
+        let desired = sync.prepare(&scratch()).await.unwrap_or_else(|e| panic!("{e}\n{file}"));
+        let plan = sync.plan(&desired, &db).await.unwrap();
+        assert!(plan.is_empty(), "the dump plans nothing against its own database:\n{plan}\n--- file:\n{file}");
+    });
+}

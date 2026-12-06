@@ -460,5 +460,7 @@ existing tenants are the proof.
   a monitor sees a tenant stuck behind.~~ Done: `SchemaStatus` records each database's
   last `apply` (in sync / held back / failed); `check()` is a readiness check that fails
   only on a failed sync, and `dev_panel()` (feature `dev-panel`) lists them all.
-- **Generate the schema file from an existing database** (introspect → `CREATE TABLE`
-  text), for adopting Kernway on a database built some other way.
+- ~~**Generate the schema file from an existing database** (introspect → `CREATE TABLE`
+  text), for adopting Kernway on a database built some other way.~~ Done:
+  `schema::dump(connect, ignore)`; the file resolves back to a model that plans nothing
+  against its source (tested on SQLite, PostgreSQL, MySQL).

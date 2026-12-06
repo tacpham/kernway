@@ -253,3 +253,30 @@ fn a_user_granted_by_name_pattern_resolves_in_a_scratch_named_for_it() {
         c.execute("DROP USER 'kw_prefixed'@'%'", &[]).await.unwrap();
     });
 }
+
+#[test]
+fn a_dumped_schema_resolves_back_to_the_database_it_came_from() {
+    let _turn = serial();
+    run(async {
+        let db = fresh("kw_schema_dump").await;
+        {
+            let mut c = db.connect().await.unwrap();
+            for sql in [
+                // Created child first: the dump must still run in order.
+                "CREATE TABLE shop (id BIGINT AUTO_INCREMENT PRIMARY KEY, name VARCHAR(80) NOT NULL, opened INT NULL DEFAULT 0)",
+                "CREATE TABLE orders (id BIGINT AUTO_INCREMENT PRIMARY KEY, shop_id BIGINT NOT NULL, total NUMERIC(10,2) NOT NULL, note TEXT NULL, CONSTRAINT orders_shop FOREIGN KEY (shop_id) REFERENCES shop (id) ON DELETE CASCADE)",
+                "CREATE INDEX orders_by_shop ON orders (shop_id, total)",
+                "CREATE UNIQUE INDEX shop_name ON shop (name)",
+                "CREATE TABLE audit (id BIGINT AUTO_INCREMENT PRIMARY KEY, what TEXT NOT NULL)",
+            ] {
+                c.execute(sql, &[]).await.unwrap();
+            }
+        }
+        let file = kernway_orm_sql::schema::dump(&db, &["audit"]).await.unwrap();
+        assert!(!file.contains("audit"), "ignored tables are left out: {file}");
+        let sync = SchemaSync::new(file.clone()).ignore_tables(["audit"]);
+        let desired = sync.prepare(&db).await.unwrap_or_else(|e| panic!("{e}\n{file}"));
+        let plan = sync.plan(&desired, &db).await.unwrap();
+        assert!(plan.is_empty(), "the dump plans nothing against its own database:\n{plan}\n--- file:\n{file}");
+    });
+}
