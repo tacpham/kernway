@@ -83,6 +83,13 @@ impl AsyncTcpStream {
         })
     }
 
+    /// Whether this stream does completion I/O (io_uring receives). Such a
+    /// stream may hold bytes the kernel already handed over, so its session
+    /// cannot move to kernel TLS mid-stream.
+    pub fn is_completion(&self) -> bool {
+        self.completion
+    }
+
     /// Count this socket as one of the shard's connections for as long as it
     /// (or either half of it) is alive.
     pub(crate) fn track_as_connection(&mut self) {
@@ -797,6 +804,13 @@ fn libc_einprogress() -> i32 {
     #[cfg(not(unix))]
     {
         -1 // never matches a real errno on this platform
+    }
+}
+
+#[cfg(unix)]
+impl std::os::fd::AsRawFd for AsyncTcpStream {
+    fn as_raw_fd(&self) -> std::os::fd::RawFd {
+        self.inner.as_raw_fd()
     }
 }
 

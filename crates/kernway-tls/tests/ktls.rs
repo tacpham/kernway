@@ -1,0 +1,190 @@
+//! Kernel TLS against a real rustls client, for every version and cipher the
+//! kernel runs: a request sent right behind the handshake (still in the
+//! socket when the keys move), data both ways, a file by `sendfile`, and
+//! `close_notify` from each side. Where this kernel has no TLS (a container
+//! without the module) the probe says so and each case is skipped.
+#![cfg(target_os = "linux")]
+
+use std::io::{self, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::Arc;
+
+use kernway_tls::ktls::{IntoKernel, KernelTlsStream};
+use kernway_tls::rustls::{self, ClientConnection, StreamOwned};
+use kernway_tls::{server_config, ServerIdentity, ServerTlsStream};
+use rt_net::ktls::{Cipher, Version};
+use rt_net::AsyncTcpStream;
+
+struct Identity {
+    ca_der: Vec<u8>,
+    cert_pem: Vec<u8>,
+    key_pem: Vec<u8>,
+}
+
+fn identity() -> Identity {
+    let ca_key = rcgen::KeyPair::generate().unwrap();
+    let mut p = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+    p.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    let ca = p.self_signed(&ca_key).unwrap();
+    let key = rcgen::KeyPair::generate().unwrap();
+    let leaf = rcgen::CertificateParams::new(vec!["localhost".to_string()]).unwrap().signed_by(&key, &ca, &ca_key).unwrap();
+    Identity { ca_der: ca.der().to_vec(), cert_pem: leaf.pem().into_bytes(), key_pem: key.serialize_pem().into_bytes() }
+}
+
+/// A client limited to one version and one cipher suite.
+fn client(id: &Identity, version: Version, cipher: Cipher) -> Arc<rustls::ClientConfig> {
+    let base = rustls::crypto::ring::default_provider();
+    let suites = base
+        .cipher_suites
+        .iter()
+        .copied()
+        .filter(|s| {
+            let name = format!("{:?}", s.suite());
+            let v = match s.version().version {
+                rustls::ProtocolVersion::TLSv1_3 => Version::Tls13,
+                _ => Version::Tls12,
+            };
+            let c = if name.contains("AES_128_GCM") {
+                Cipher::Aes128Gcm
+            } else if name.contains("AES_256_GCM") {
+                Cipher::Aes256Gcm
+            } else {
+                Cipher::Chacha20Poly1305
+            };
+            v == version && c == cipher
+        })
+        .collect();
+    let provider = rustls::crypto::CryptoProvider { cipher_suites: suites, ..base };
+    let versions: &[&rustls::SupportedProtocolVersion] = match version {
+        Version::Tls13 => &[&rustls::version::TLS13],
+        Version::Tls12 => &[&rustls::version::TLS12],
+    };
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(rustls::pki_types::CertificateDer::from(id.ca_der.clone())).unwrap();
+    let config = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+        .with_protocol_versions(versions)
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Arc::new(config)
+}
+
+fn pattern(len: usize) -> Vec<u8> {
+    (0..len as u32).map(|i| (i.wrapping_mul(31) % 251) as u8).collect()
+}
+
+const FILE_LEN: usize = 3 * 1024 * 1024 + 17;
+
+/// Serve one connection on a thread of its own: hand the session to the
+/// kernel, answer "ping" with "pong" + 100 KiB, send a file, then read until
+/// the client's close_notify. `Ok(false)`: the kernel kept nothing.
+fn serve(config: Arc<rustls::ServerConfig>, file: std::path::PathBuf) -> (SocketAddr, std::thread::JoinHandle<io::Result<bool>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let h = std::thread::spawn(move || {
+        let (tcp, _) = listener.accept().unwrap();
+        rt_core::Executor::new().unwrap().block_on(async move {
+            let tcp = AsyncTcpStream::from_std(tcp)?;
+            let tls = ServerTlsStream::accept_for_kernel(tcp, config).await?;
+            let mut k: KernelTlsStream = match tls.into_kernel() {
+                Ok(k) => k,
+                Err(IntoKernel::Kept(_)) => return Ok(false),
+                Err(IntoKernel::Lost(e)) => return Err(e),
+            };
+            let mut buf = [0u8; 4];
+            let mut got = 0;
+            while got < 4 {
+                let n = k.read(&mut buf[got..]).await?;
+                assert!(n > 0, "the pipelined request arrives through the kernel");
+                got += n;
+            }
+            assert_eq!(&buf, b"ping");
+            k.write_head_body(b"pong", &pattern(100 * 1024)).await?;
+            let f = std::fs::File::open(&file)?;
+            let mut sent = 0;
+            while sent < FILE_LEN {
+                sent += k.send_file(&f, sent as u64, FILE_LEN - sent).await?;
+            }
+            let mut rest = [0u8; 16];
+            assert_eq!(k.read(&mut rest).await?, 0, "the client's close_notify is the end");
+            k.close_now();
+            Ok(true)
+        })?
+    });
+    (addr, h)
+}
+
+#[test]
+fn a_session_handed_to_the_kernel_talks_to_rustls_for_every_cipher_it_runs() {
+    let support = rt_net::ktls::probe();
+    assert!(support.any() || std::env::var_os("KW_EXPECT_KTLS").is_none(), "the tls module is loaded, yet the probe found nothing");
+    if !support.any() {
+        eprintln!("no kernel TLS here: skipped");
+        return;
+    }
+    let id = identity();
+    let config = server_config(ServerIdentity { cert_pem: &id.cert_pem, key_pem: &id.key_pem, client_ca_pem: None }, &[]).unwrap();
+    let dir = std::env::temp_dir().join(format!("kw-ktls-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("body");
+    let content = pattern(FILE_LEN);
+    std::fs::write(&file, &content).unwrap();
+    let mut ran = 0;
+    for version in [Version::Tls13, Version::Tls12] {
+        for cipher in [Cipher::Aes128Gcm, Cipher::Aes256Gcm, Cipher::Chacha20Poly1305] {
+            if !support.has(version, cipher) {
+                eprintln!("{version:?} {cipher:?}: not in this kernel");
+                continue;
+            }
+            let (addr, server) = serve(Arc::clone(&config), file.clone());
+            let tcp = TcpStream::connect(addr).unwrap();
+            tcp.set_read_timeout(Some(std::time::Duration::from_secs(10))).unwrap();
+            let conn = ClientConnection::new(client(&id, version, cipher), "localhost".try_into().unwrap()).unwrap();
+            let mut c = StreamOwned::new(conn, tcp);
+            // The request goes out with the client's Finished, before the
+            // server has moved anything to the kernel.
+            c.write_all(b"ping").unwrap();
+            c.flush().unwrap();
+            let mut want = b"pong".to_vec();
+            want.extend(pattern(100 * 1024));
+            want.extend(&content);
+            let mut got = vec![0u8; want.len()];
+            c.read_exact(&mut got).unwrap();
+            assert!(got == want, "{version:?} {cipher:?}: the bytes differ");
+            c.conn.send_close_notify();
+            c.flush().unwrap();
+            let mut end = [0u8; 1];
+            assert_eq!(c.read(&mut end).unwrap(), 0, "{version:?} {cipher:?}: the server's close_notify");
+            assert!(server.join().unwrap().unwrap(), "{version:?} {cipher:?}: the kernel kept the session");
+            ran += 1;
+        }
+    }
+    std::fs::remove_dir_all(&dir).ok();
+    assert!(ran > 0);
+}
+
+#[test]
+fn a_session_read_past_its_handshake_is_kept_in_user_space() {
+    if !rt_net::ktls::probe().any() {
+        return;
+    }
+    let id = identity();
+    let config = server_config(ServerIdentity { cert_pem: &id.cert_pem, key_pem: &id.key_pem, client_ca_pem: None }, &[]).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let (tcp, _) = listener.accept().unwrap();
+        rt_core::Executor::new().unwrap().block_on(async move {
+            // `accept` reads in chunks: rustls may hold bytes the kernel
+            // never saw, so the keys must not move.
+            let tls = ServerTlsStream::accept(AsyncTcpStream::from_std(tcp).unwrap(), config).await.unwrap();
+            matches!(tls.into_kernel(), Err(IntoKernel::Kept(_)))
+        })
+    });
+    let tcp = TcpStream::connect(addr).unwrap();
+    let conn = ClientConnection::new(client(&id, Version::Tls13, Cipher::Aes128Gcm), "localhost".try_into().unwrap()).unwrap();
+    let mut c = StreamOwned::new(conn, tcp);
+    c.write_all(b"ping").unwrap();
+    c.flush().unwrap();
+    assert!(server.join().unwrap().unwrap(), "kept");
+}

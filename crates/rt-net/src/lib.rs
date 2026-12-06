@@ -30,6 +30,8 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 pub mod activity;
+#[cfg(target_os = "linux")]
+pub mod ktls;
 pub mod listener;
 pub mod mesh;
 mod placement;

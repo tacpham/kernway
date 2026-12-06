@@ -32,6 +32,12 @@ jobs:
       # Meilisearch, presence, …) is built, linted and tested too.
       - name: Clippy (warnings are errors)
         run: cargo clippy --workspace --all-features --all-targets -- -D warnings
+      # Kernel TLS (KEP-0020): the tests hand sessions to the kernel only if
+      # the `tls` module is loaded. KW_EXPECT_KTLS makes a probe that finds
+      # nothing a failure here, not a silent skip.
+      - name: Kernel TLS module
+        if: runner.os == 'Linux'
+        run: sudo modprobe tls && echo "KW_EXPECT_KTLS=1" >> "$GITHUB_ENV"
       - name: Every crate's tests
         run: cargo test --workspace --all-features
 

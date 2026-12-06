@@ -93,6 +93,7 @@ to keep.
 | [0017](0017-durable-jobs.md) | Durable jobs — a queue in the app's own database, enqueued in the transaction | Draft |
 | [0018](0018-edge-sync.md) | Edge ↔ cloud sync — an op log applied once and in order, with writer fencing | Draft |
 | [0019](0019-http2.md) | HTTP/2 in the server — our own codec, one connection task, the same handlers | Draft |
+| [0020](0020-kernel-tls.md) | Kernel TLS — rustls shakes hands, the kernel carries the records | Draft |
 
 ## The first two are different from the rest
 

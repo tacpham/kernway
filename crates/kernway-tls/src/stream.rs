@@ -47,6 +47,11 @@ pub struct TlsStream<C> {
     tls: Session<C>,
     /// Encrypted records on their way to the socket, reused write after write.
     outbox: Vec<u8>,
+    /// Every byte taken from the socket was a whole record fed on its own
+    /// (`accept_for_kernel`): rustls holds no partial record, so the session
+    /// can move to the kernel. Any other read clears it.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    record_exact: bool,
 }
 
 /// The `rustls` connection and the plaintext already taken out of it.
@@ -150,7 +155,7 @@ impl AsyncTlsStream {
     /// (SQL Server's TDS 7.x carries the handshake inside PRELOGIN packets);
     /// from here on its records go straight over `tcp`.
     pub fn from_handshaken(tcp: AsyncTcpStream, conn: ClientConnection) -> Self {
-        Self { tcp, tls: Session::new(conn), outbox: Vec::new() }
+        Self { tcp, tls: Session::new(conn), outbox: Vec::new(), record_exact: false }
     }
 }
 
@@ -160,10 +165,66 @@ impl ServerTlsStream {
     /// stops mid-handshake is otherwise waited for as long as it keeps the
     /// socket open.
     pub async fn accept(tcp: AsyncTcpStream, config: Arc<ServerConfig>) -> io::Result<Self> {
-        let conn = ServerConnection::new(config).map_err(to_io)?;
-        let mut stream = Self { tcp, tls: Session::new(conn), outbox: Vec::new() };
+        let mut stream = Self::new_server(tcp, config)?;
         stream.handshake().await?;
         Ok(stream)
+    }
+
+    pub(crate) fn new_server(tcp: AsyncTcpStream, config: Arc<ServerConfig>) -> io::Result<Self> {
+        let conn = ServerConnection::new(config).map_err(to_io)?;
+        Ok(Self { tcp, tls: Session::new(conn), outbox: Vec::new(), record_exact: true })
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn is_handshaking(&self) -> bool {
+        self.tls.conn.is_handshaking()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn flush_records(&mut self) -> io::Result<()> {
+        self.flush_tls().await
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn socket_mut(&mut self) -> &mut AsyncTcpStream {
+        &mut self.tcp
+    }
+
+    /// Feed one whole record read from the socket.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn feed_record(&mut self, record: &[u8]) -> io::Result<()> {
+        self.tls.feed(record)
+    }
+
+    /// The negotiated version and cipher suite, once the handshake is done.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn negotiated(&self) -> Option<(rustls::ProtocolVersion, rustls::CipherSuite)> {
+        Some((self.tls.conn.protocol_version()?, self.tls.conn.negotiated_cipher_suite()?.suite()))
+    }
+
+    /// Nothing is held in user space that the kernel would not see: no
+    /// partial record, no plaintext set aside, nothing left to send, no
+    /// close seen, and no receives already completed into our buffers.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn clean_for_kernel(&self) -> bool {
+        self.record_exact
+            && !self.tls.conn.is_handshaking()
+            && !self.tls.conn.wants_write()
+            && self.tls.inbox.is_empty()
+            && !self.tls.closed
+            && !self.tcp.is_completion()
+    }
+
+    /// Give up the session's keys: the socket and the secrets for both
+    /// directions, with their next sequence numbers.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn take_secrets(self) -> io::Result<(AsyncTcpStream, rustls::ExtractedSecrets)> {
+        // The deprecated call is the one the buffered connection has; what
+        // it lacks (KeyUpdate, client-side tickets) the kernel stream answers
+        // by ending the connection.
+        #[allow(deprecated)]
+        let secrets = self.tls.conn.dangerous_extract_secrets().map_err(to_io)?;
+        Ok((self.tcp, secrets))
     }
 
     /// The host name the client asked for (SNI), if it sent one.
@@ -380,6 +441,7 @@ where
     /// them, setting aside any plaintext. Returns the socket bytes read
     /// (`0` at EOF).
     async fn pump_from_socket(&mut self) -> io::Result<usize> {
+        self.record_exact = false;
         let tls = &mut self.tls;
         let n = self.tcp.read_with(|socket| tls.conn.read_tls(socket)).await?;
         if n > 0 {

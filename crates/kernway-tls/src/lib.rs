@@ -22,6 +22,8 @@
 //! server's*. That protects against passive sniffing, not an active man-in-the-middle.
 
 mod stream;
+#[cfg(target_os = "linux")]
+pub mod ktls;
 
 use std::io;
 use std::sync::Arc;
@@ -182,6 +184,9 @@ pub fn server_config(identity: ServerIdentity<'_>, alpn: &[&[u8]]) -> io::Result
     config.alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect();
     config.ticketer = rustls::crypto::ring::Ticketer::new().map_err(io::Error::other)?;
     config.session_storage = rustls::server::ServerSessionMemoryCache::new(4096);
+    // Lets a session's record keys move to the kernel after the handshake
+    // (kernel TLS, Linux). The keys are in this process's memory either way.
+    config.enable_secret_extraction = cfg!(target_os = "linux");
     Ok(Arc::new(config))
 }
 
