@@ -135,4 +135,7 @@ Quartz (misfire policies — not adopted: no catch-up).
 
 - ~~A `#[scheduled]` attribute that registers through the same builder call.~~ Done: `#[scheduled(cron = .., zone = ..)]` / `#[scheduled(every = "30s")]` on a method of a `#[controller]` impl, mounted by `controller(..)`.
 - ~~Job metrics (runs, failures, duration) through `kernway-metrics`.~~ Done: `Scheduler::metrics` (feature `metrics`), turned on by kernway-server's `.metrics(path)`.
-- Catch-up policies per job.
+- ~~Catch-up policies per job.~~ Decided: no catch-up, as Spring `@Scheduled`, Go cron
+  libraries and plain cron do — a run missed while no instance was up is skipped, and
+  the next occurrence runs on time. Work that must happen once per period goes on the
+  durable job queue (KEP-0017), which keeps it until it has run.

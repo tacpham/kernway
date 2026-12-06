@@ -120,9 +120,12 @@ server-side request timeout.
 
 ## Unresolved questions
 
-- Whether `KernwayApp` should install `RequestTimeout` by default (with
-  `DEFAULT_TIMEOUT_SECS` = 30) rather than leave it opt-in. Leaning: opt-in until it has
-  run in an app, then default.
+- ~~Whether `KernwayApp` should install `RequestTimeout` by default.~~ Decided: opt-in,
+  as in the frameworks people come from — axum (tower `Timeout` is a layer you add),
+  actix-web (no handler timeout, only `client_request_timeout` for the head) and Spring
+  MVC (`spring.mvc.async.request-timeout` unset) bound no handler by default. An app
+  turns it on with `RequestTimeout::from_config` (`DEFAULT_TIMEOUT_SECS` = 30 when the
+  key is absent).
 
 ## Future possibilities
 
@@ -132,5 +135,10 @@ server-side request timeout.
   (`a_statement_whose_future_is_dropped_is_cancelled_on_the_server`). MySQL: done — a
   connection dropped mid-command sends `KILL QUERY` from a side connection
   (`a_query_whose_future_is_dropped_is_killed_on_the_server`). MSSQL: not yet.
-- A `grpc-timeout`/`deadline` header on Kernway's HTTP client, set from a `Deadline`.
+- ~~A `grpc-timeout`/`deadline` header on Kernway's HTTP client, set from a `Deadline`.~~
+  Not adopted for HTTP: no common HTTP client sends one (reqwest, Spring `RestClient` /
+  `WebClient`, OkHttp, Go `net/http`) and no HTTP server reads one; deadlines travel on
+  the wire only in gRPC (`grpc-timeout`). A handler bounds a downstream call with
+  `Deadline::within`, and dropping the request drops the call. Revisit with a gRPC
+  client, where the header is the protocol's.
 - Per-route timeouts once routes carry metadata.
