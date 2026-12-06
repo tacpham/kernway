@@ -82,6 +82,8 @@ aside. `authorize(|req, node, scope| …)` limits each node to its own scopes.
 | `_applied` | `origin` PK, `seq` | Per origin, the highest seq held. For this node's own origin, it is the counter |
 | `_epoch` | `scope` PK, `epoch`, `writer` | Who writes each scope |
 | `_peer` | `peer` PK, `acked` | How far each hub has acknowledged this node's ops |
+| `_puller` | `node` PK, `scopes`, `seen` | On a hub: each node that pulls, and its scopes |
+| `_pulled` | `node`, `origin` (PK), `seq` | On a hub: how far each puller holds each origin |
 
 **Numbering.** `record` increments this node's `_applied` row inside the caller's
 transaction (`UPDATE … SET seq = seq + 1`) and reads the new value back. The row
@@ -134,7 +136,10 @@ outside the database belong in a job (KEP-0017) enqueued in that same `tx`.
   unknown to an older build) holds back that origin's later ops until it is
   fixed. This is deliberate, because applying out of order is worse. The error
   is logged and returned in `stopped`.
-- The `_ops` table is not pruned yet. Pruning needs every peer's `acked`.
+- Pruning (`prune(keep)`) deletes an op once every node that needs it holds it.
+  A pruned op cannot be sent again: a node that joins after it starts from a
+  copy of the database, and a hub restored from a backup older than `keep`
+  cannot get those ops back from the edges.
 - Payloads are JSON in a text column. Oracle limits that to 4000 bytes.
 
 ## Rationale and alternatives
@@ -159,5 +164,7 @@ outside the database belong in a job (KEP-0017) enqueued in that same `tx`.
 1. `SyncLog` (record, ingest, take over/assign, late policy, auth), the
    push/pull handlers and `Peer`. SQLite tests over real HTTP. **Done.**
 2. A hub on PostgreSQL and MySQL (edge on SQLite), in the drivers CI. **Done.**
-   Pruning `_ops` once every peer has acked.
+   Pruning `_ops`: an own op once every hub has acked it, any op once every
+   node pulling its scope has pulled it (the hub keeps each puller's cursor in
+   `_puller` / `_pulled`), and only past a `keep` age. **Done.**
 3. Metrics: lag per origin and ops pending per peer; shown on the dev dashboard.

@@ -60,7 +60,7 @@ async fn schema<C: SqlConnect + 'static>(db: &SqlDb<C>, tag: &str) {
 
 async fn drop_all<C: SqlConnect + 'static>(db: &SqlDb<C>, tag: &str) {
     let d = <C::Sql as SqlConn>::dialect();
-    for t in ["tickets", "prices", "sync_ops", "sync_applied", "sync_epoch", "sync_peer"] {
+    for t in ["tickets", "prices", "sync_ops", "sync_applied", "sync_epoch", "sync_peer", "sync_puller", "sync_pulled"] {
         let _ = db.execute(&format!("DROP TABLE {}", d.quote_identifier(&format!("{tag}_{t}")))).await;
     }
 }
@@ -186,6 +186,12 @@ fn scenario<C: SqlConnect + 'static>(hub_connect: impl Fn() -> C + Send + Sync +
         pay(5, true).await.unwrap();
         peer.sync_once().await.unwrap();
         assert_eq!(count(&hub_db, &q("tickets")).await, 4);
+
+        // Pruning: the edge's next pull tells the hub it holds everything.
+        peer.sync_once().await.unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        assert!(hub_log.prune(std::time::Duration::ZERO).await.unwrap() > 0);
+        assert_eq!(count(&hub_db, &q("sync_ops")).await, 0, "the only puller holds every op");
 
         drop(hub);
         drop_all(&hub_db, &tag).await;

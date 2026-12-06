@@ -60,6 +60,31 @@ shop under a higher epoch. When the edge comes back:
   `SyncError::Fenced` until the hub hands the shop back with
   `assign_writer("shop-17", "shop-17-edge")`.
 
+## 5. Keep the log small
+
+Ops stay in the `_ops` table until you prune them. `prune(keep)` deletes the ops
+that every node needing them already holds, if they are older than `keep`:
+
+- This node's own ops go once every hub it pushes to has acknowledged them.
+- Any op goes once every node that pulls its scope from this one has pulled it.
+  The hub remembers how far each puller got.
+
+Run it now and then on every node, for example from a background task:
+
+```rust
+.background("sync-prune", { let s = sync.clone(); move |stop| { let s = s.clone(); async move {
+    while rt_core::until_shutdown(&stop, rt_core::sleep(Duration::from_secs(3600))).await.is_some() {
+        if let Err(e) = s.prune(Duration::from_secs(7 * 24 * 3600)).await { kernway_log::warn!("prune: {e}"); }
+    }
+} } })
+```
+
+`keep` covers what the log cannot see: a node that has not pulled yet, or a hub
+restored from a backup that asks an edge to resend. A pruned op cannot be sent
+again, so a node that joins later starts from a copy of the hub's database.
+Call `forget_puller("shop-17-old")` for a node retired for good; otherwise it
+holds pruning back.
+
 ## Rules for handlers
 
 - Touch the database **only through the `tx` you are given**. That is what makes

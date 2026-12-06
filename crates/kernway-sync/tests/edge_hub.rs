@@ -334,3 +334,65 @@ fn a_running_peer_ships_a_new_op_at_once() {
         stop.trigger();
     });
 }
+
+#[test]
+fn prune_drops_only_what_every_node_that_needs_it_holds() {
+    let dir = Dir::new("prune");
+    let (hub_cfg, a_cfg, b_cfg, c_cfg) = (dir.config("hub.db"), dir.config("a.db"), dir.config("b.db"), dir.config("c.db"));
+    let hub_log = log(hub_cfg.clone(), "cloud");
+    let a_log = log(a_cfg.clone(), "shop-17-a");
+    let b_log = log(b_cfg.clone(), "shop-17-b");
+    let c_log = log(c_cfg.clone(), "shop-17-c");
+    let ops = "SELECT COUNT(*) FROM kernway_sync_ops";
+    let settle = || std::thread::sleep(Duration::from_millis(5));
+    run(async {
+        let hub_db = schema(&hub_cfg).await;
+        let (a_db, b_db) = (schema(&a_cfg).await, schema(&b_cfg).await);
+        schema(&c_cfg).await;
+        for l in [&hub_log, &a_log, &b_log, &c_log] {
+            l.ensure_tables().await.unwrap();
+        }
+        let hub = Hub::start(hub_log.clone());
+        let (a, b, c) = (a_log.peer(&hub.url, &["shop-17"]), b_log.peer(&hub.url, &["shop-17"]), c_log.peer(&hub.url, &["shop-17"]));
+
+        // b pulls once (holding nothing of a's yet), then a writes and ships.
+        b.sync_once().await.unwrap();
+        pay(&a_db, &a_log, 1, 4500, true).await.unwrap();
+        pay(&a_db, &a_log, 2, 3000, true).await.unwrap();
+        assert_eq!(a_log.prune(Duration::ZERO).await.unwrap(), 0, "not acknowledged by the hub yet");
+        a.sync_once().await.unwrap();
+        settle();
+
+        assert_eq!(hub_log.prune(Duration::from_secs(3600)).await.unwrap(), 0, "younger than keep");
+        assert_eq!(hub_log.prune(Duration::ZERO).await.unwrap(), 0, "b has not pulled them");
+        assert_eq!(a_log.prune(Duration::ZERO).await.unwrap(), 2, "the hub holds a's own ops");
+        assert_eq!(count(&a_db, ops).await, 0);
+
+        // b pulls them; its next pull tells the hub it holds them.
+        assert_eq!(b.sync_once().await.unwrap().pulled, 2);
+        assert_eq!(count(&b_db, "SELECT COUNT(*) FROM tickets").await, 2);
+        b.sync_once().await.unwrap();
+        settle();
+        assert_eq!(hub_log.prune(Duration::ZERO).await.unwrap(), 2, "every puller of shop-17 holds them");
+        assert_eq!(count(&hub_db, ops).await, 0);
+        assert_eq!(b_log.prune(Duration::ZERO).await.unwrap(), 2, "nobody pulls from b");
+
+        // c joins and never catches up: it holds the next op back until forgotten.
+        c.sync_once().await.unwrap();
+        pay(&a_db, &a_log, 3, 100, true).await.unwrap();
+        a.sync_once().await.unwrap();
+        b.sync_once().await.unwrap();
+        b.sync_once().await.unwrap();
+        settle();
+        assert_eq!(hub_log.prune(Duration::ZERO).await.unwrap(), 0, "c has not pulled it");
+        hub_log.forget_puller("shop-17-c").await.unwrap();
+        assert_eq!(hub_log.prune(Duration::ZERO).await.unwrap(), 1);
+
+        // Pruning loses no order: the next op still goes through, once.
+        pay(&a_db, &a_log, 4, 200, true).await.unwrap();
+        a.sync_once().await.unwrap();
+        assert_eq!(b.sync_once().await.unwrap().pulled, 1);
+        assert_eq!(count(&b_db, "SELECT COUNT(*) FROM tickets").await, 4);
+        assert_eq!(count(&hub_db, "SELECT COUNT(*) FROM tickets").await, 4);
+    });
+}

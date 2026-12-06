@@ -47,6 +47,17 @@
 //!   origin, and only for a scope that origin may write
 //!   ([`authorize`](SyncLog::authorize)).
 //!
+//! # Keeping the log small
+//!
+//! Every op stays in `_ops` until [`prune`](SyncLog::prune) removes it. An op
+//! goes once every node that needs it holds it: this node's own ops once each
+//! hub it pushes to has acknowledged them, and any op once every node that
+//! pulls its scope from here has pulled it (the hub remembers how far each
+//! puller got). Call it now and then, from a job or a background task. A node
+//! that joins after ops are pruned starts from a copy of the database, not
+//! from an empty one, and a node retired for good is let go with
+//! [`forget_puller`](SyncLog::forget_puller) so it does not hold pruning back.
+//!
 //! [KEP-0018]: https://github.com/tacpham/kernway/blob/main/docs/kep/0018-edge-sync.md
 
 use std::any::TypeId;
@@ -69,7 +80,7 @@ use rt_core::{MailboxReceiver, MailboxSender, Shutdown};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-/// Default prefix of the four tables (`kernway_sync_ops`, `_applied`, `_epoch`, `_peer`).
+/// Default prefix of the tables (`kernway_sync_ops`, `_applied`, `_epoch`, `_peer`, `_puller`, `_pulled`).
 pub const DEFAULT_PREFIX: &str = "kernway_sync";
 
 /// What an applied op is told about itself.
@@ -236,6 +247,15 @@ struct Inner<C: SqlConnect> {
     db: PerShard<RefCell<Option<SqlDb<C>>>>,
     kick: MailboxSender<()>,
     inbox: Mutex<Option<MailboxReceiver<()>>>,
+    /// Per puller, the scopes and cursors last written to `_puller` / `_pulled`,
+    /// so a pull that brings nothing new writes nothing.
+    pulls: Mutex<HashMap<String, Pulled>>,
+}
+
+#[derive(Default, Clone)]
+struct Pulled {
+    scopes: Vec<String>,
+    after: BTreeMap<String, i64>,
 }
 
 /// The op log of one node ([crate docs](crate)). Cheap to clone; `Send + Sync`.
@@ -267,6 +287,7 @@ impl<C: SqlConnect + 'static> SyncLog<C> {
                 db: PerShard::new(|| RefCell::new(None)),
                 kick,
                 inbox: Mutex::new(Some(inbox)),
+                pulls: Mutex::new(HashMap::new()),
             }),
         }
     }
@@ -602,10 +623,115 @@ impl<C: SqlConnect + 'static> SyncLog<C> {
         if body.scopes.is_empty() || body.scopes.iter().any(|s| !self.may(req, &body.node, s)) {
             return error(StatusCode::FORBIDDEN, "this node may not pull these scopes");
         }
+        // What the puller holds decides what may be pruned: keep it before answering.
+        if let Err(e) = self.note_pull(&body).await {
+            kernway_log::warn!(target: "kernway_sync", "could not keep how far {} pulled: {e}", body.node);
+        }
         match self.ops_for(&body).await {
             Ok(response) => json(&response),
             Err(e) => error(StatusCode::SERVICE_UNAVAILABLE, &e.to_string()),
         }
+    }
+
+    /// Keep the puller's scopes and, per origin, how far it holds; only what changed.
+    async fn note_pull(&self, pull: &PullRequest) -> Result<(), OrmError> {
+        let mut scopes = pull.scopes.clone();
+        scopes.sort();
+        scopes.dedup();
+        let before = self.inner.pulls.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&pull.node).cloned();
+        let known = before.is_some();
+        let before = before.unwrap_or_default();
+        let moved: Vec<(&String, i64)> = pull
+            .after
+            .iter()
+            .filter(|(origin, seq)| **origin != pull.node && before.after.get(*origin) != Some(*seq))
+            .map(|(o, s)| (o, *s))
+            .collect();
+        if known && before.scopes == scopes && moved.is_empty() {
+            return Ok(());
+        }
+        let db = self.db().await?;
+        let s = self.sql();
+        let node = Param::from(pull.node.as_str());
+        if !known || before.scopes != scopes {
+            let list = Param::from(serde_json::to_string(&scopes).unwrap_or_default());
+            let seen = Param::from(now_ms());
+            if db.execute_with(&s.set_puller(), &[list.clone(), seen.clone(), node.clone()]).await? == 0 {
+                let _ = db.execute_with(&s.insert_puller(), &[node.clone(), list, seen, node.clone()]).await;
+            }
+        }
+        for (origin, seq) in &moved {
+            let o = Param::from(origin.as_str());
+            if db.execute_with(&s.set_pulled(), &[Param::from(*seq), node.clone(), o.clone()]).await? == 0 {
+                let _ = db.execute_with(&s.insert_pulled(), &[node.clone(), o.clone(), Param::from(*seq), node.clone(), o]).await;
+            }
+        }
+        let mut after = before.after;
+        after.extend(moved.into_iter().map(|(o, s)| (o.clone(), s)));
+        self.inner.pulls.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(pull.node.clone(), Pulled { scopes, after });
+        Ok(())
+    }
+
+    /// Delete the ops every node that needs them already holds, if they are older
+    /// than `keep`; returns how many went.
+    ///
+    /// An op of this node is held once every hub it pushes to has acknowledged
+    /// it (and, before any hub has, it is kept, unless nodes pull from this
+    /// one). Any op is held once every node that pulls its scope from this one
+    /// has pulled it. `keep` is the margin for what the log cannot see: a
+    /// puller that has not pulled yet, or a hub restored from a backup that asks
+    /// for ops again. An op pruned here cannot be sent again: a node that needs
+    /// it later starts from a copy of the database.
+    pub async fn prune(&self, keep: Duration) -> Result<u64, OrmError> {
+        let db = self.db().await?;
+        let s = self.sql();
+        let node = self.inner.node.as_str();
+        let acks: Vec<i64> = db.query(&s.all_acked(), &[]).await?.rows.iter().filter_map(|r| int(r.first())).collect();
+        let mut pullers: Vec<(String, Vec<String>)> = Vec::new();
+        for row in db.query(&s.all_pullers(), &[]).await?.rows {
+            let (Some(n), Some(list)) = (row.first().and_then(Value::as_str), row.get(1).and_then(Value::as_str)) else { continue };
+            pullers.push((n.to_string(), serde_json::from_str(list).unwrap_or_default()));
+        }
+        let mut pulled: HashMap<(String, String), i64> = HashMap::new();
+        for row in db.query(&s.all_pulled(), &[]).await?.rows {
+            if let (Some(n), Some(o), Some(seq)) = (row.first().and_then(Value::as_str), row.get(1).and_then(Value::as_str), int(row.get(2))) {
+                pulled.insert((n.to_string(), o.to_string()), seq);
+            }
+        }
+        let before = now_ms().saturating_sub(i64::try_from(keep.as_millis()).unwrap_or(i64::MAX));
+        let mut gone = 0;
+        for row in db.query(&s.op_groups(), &[]).await?.rows {
+            let (Some(origin), Some(scope)) = (row.first().and_then(Value::as_str), row.get(1).and_then(Value::as_str)) else { continue };
+            let mut upto = i64::MAX;
+            if origin == node {
+                match acks.iter().min() {
+                    Some(least) => upto = *least,
+                    // Never acknowledged by a hub: only a hub (nodes pull from it) lets go.
+                    None if pullers.is_empty() => continue,
+                    None => {}
+                }
+            }
+            for (puller, scopes) in &pullers {
+                if puller != origin && scopes.iter().any(|sc| sc == scope) {
+                    upto = upto.min(pulled.get(&(puller.clone(), origin.to_string())).copied().unwrap_or(0));
+                }
+            }
+            if upto > 0 {
+                gone += db.execute_with(&s.delete_ops(), &[Param::from(origin), Param::from(scope), Param::from(upto), Param::from(before)]).await?;
+            }
+        }
+        Ok(gone)
+    }
+
+    /// Stop waiting for `node` before pruning: for a node retired for good. If it
+    /// pulls again it is counted again, from where it then is.
+    pub async fn forget_puller(&self, node: &str) -> Result<(), OrmError> {
+        let db = self.db().await?;
+        let s = self.sql();
+        db.execute_with(&s.forget_pulled(), &[Param::from(node)]).await?;
+        db.execute_with(&s.forget_puller(), &[Param::from(node)]).await?;
+        self.inner.pulls.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(node);
+        Ok(())
     }
 
     async fn ops_for(&self, pull: &PullRequest) -> Result<PullResponse, OrmError> {
@@ -852,13 +978,24 @@ struct Sql {
     applied: String,
     epoch: String,
     peer: String,
+    puller: String,
+    pulled: String,
     prefix: String,
 }
 
 impl Sql {
     fn new(d: &'static dyn kernway_orm_core::dialect::SqlDialect, prefix: &str) -> Self {
         let t = |suffix: &str| d.quote_identifier(&format!("{prefix}_{suffix}"));
-        Self { d, ops: t("ops"), applied: t("applied"), epoch: t("epoch"), peer: t("peer"), prefix: prefix.to_string() }
+        Self {
+            d,
+            ops: t("ops"),
+            applied: t("applied"),
+            epoch: t("epoch"),
+            peer: t("peer"),
+            puller: t("puller"),
+            pulled: t("pulled"),
+            prefix: prefix.to_string(),
+        }
     }
 
     fn q(&self, n: &str) -> String {
@@ -911,6 +1048,22 @@ impl Sql {
             self.d.create_table_sql(
                 &t("peer"),
                 &[col("peer", ColumnType::Text, false, true, false, false), col("acked", ColumnType::BigInt, false, false, false, false)],
+            ),
+            self.d.create_table_sql(
+                &t("puller"),
+                &[
+                    col("node", ColumnType::Text, false, true, false, false),
+                    col("scopes", ColumnType::Text, false, false, false, false),
+                    col("seen", ColumnType::BigInt, false, false, false, false),
+                ],
+            ),
+            self.d.create_table_sql(
+                &t("pulled"),
+                &[
+                    col("node", ColumnType::Text, false, true, false, false),
+                    col("origin", ColumnType::Text, false, true, false, false),
+                    col("seq", ColumnType::BigInt, false, false, false, false),
+                ],
             ),
         ]
     }
@@ -1105,5 +1258,91 @@ impl Sql {
             t = self.peer,
             pe = self.q("peer"),
         )
+    }
+
+    fn all_acked(&self) -> String {
+        format!("SELECT {} FROM {}", self.q("acked"), self.peer)
+    }
+
+    /// `scopes`, `seen`, `node`.
+    fn set_puller(&self) -> String {
+        format!("UPDATE {} SET {} = {}, {} = {} WHERE {} = {}", self.puller, self.q("scopes"), self.p(1), self.q("seen"), self.p(2), self.q("node"), self.p(3))
+    }
+
+    /// `node`, `scopes`, `seen`, `node`.
+    fn insert_puller(&self) -> String {
+        format!(
+            "INSERT INTO {t} ({n}, {}, {}) SELECT {}, {}, {}{} WHERE NOT EXISTS (SELECT 1 FROM {t} WHERE {n} = {})",
+            self.q("scopes"),
+            self.q("seen"),
+            self.p(1),
+            self.p(2),
+            self.p(3),
+            self.dual(),
+            self.p(4),
+            t = self.puller,
+            n = self.q("node"),
+        )
+    }
+
+    /// `seq`, `node`, `origin`.
+    fn set_pulled(&self) -> String {
+        format!("UPDATE {} SET {} = {} WHERE {} = {} AND {} = {}", self.pulled, self.q("seq"), self.p(1), self.q("node"), self.p(2), self.q("origin"), self.p(3))
+    }
+
+    /// `node`, `origin`, `seq`, `node`, `origin`.
+    fn insert_pulled(&self) -> String {
+        format!(
+            "INSERT INTO {t} ({n}, {o}, {}) SELECT {}, {}, {}{} WHERE NOT EXISTS (SELECT 1 FROM {t} WHERE {n} = {} AND {o} = {})",
+            self.q("seq"),
+            self.p(1),
+            self.p(2),
+            self.p(3),
+            self.dual(),
+            self.p(4),
+            self.p(5),
+            t = self.pulled,
+            n = self.q("node"),
+            o = self.q("origin"),
+        )
+    }
+
+    fn all_pullers(&self) -> String {
+        format!("SELECT {}, {} FROM {}", self.q("node"), self.q("scopes"), self.puller)
+    }
+
+    fn all_pulled(&self) -> String {
+        format!("SELECT {}, {}, {} FROM {}", self.q("node"), self.q("origin"), self.q("seq"), self.pulled)
+    }
+
+    fn op_groups(&self) -> String {
+        let (o, sc) = (self.q("origin"), self.q("scope"));
+        format!("SELECT {o}, {sc} FROM {} GROUP BY {o}, {sc}", self.ops)
+    }
+
+    /// `origin`, `scope`, `up to seq`, `written before`.
+    fn delete_ops(&self) -> String {
+        format!(
+            "DELETE FROM {} WHERE {} = {} AND {} = {} AND {} <= {} AND {} < {}",
+            self.ops,
+            self.q("origin"),
+            self.p(1),
+            self.q("scope"),
+            self.p(2),
+            self.q("seq"),
+            self.p(3),
+            self.q("at"),
+            self.p(4)
+        )
+    }
+
+    /// `node`.
+    fn forget_pulled(&self) -> String {
+        format!("DELETE FROM {} WHERE {} = {}", self.pulled, self.q("node"), self.p(1))
+    }
+
+    /// `node`.
+    fn forget_puller(&self) -> String {
+        format!("DELETE FROM {} WHERE {} = {}", self.puller, self.q("node"), self.p(1))
     }
 }
