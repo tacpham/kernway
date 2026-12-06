@@ -72,6 +72,11 @@ fn decode_int(buf: &[u8], at: &mut usize, n: u32) -> Result<usize, DecodeError> 
     loop {
         let byte = *buf.get(*at).ok_or(DecodeError::Truncated)?;
         *at += 1;
+        // Zero continuation bytes leave the value small while the shift
+        // grows: bound the shift too, or it overflows past the word.
+        if shift > 28 {
+            return Err(DecodeError::IntegerOverflow);
+        }
         value += usize::from(byte & 0x7f) << shift;
         if value > MAX_INT {
             return Err(DecodeError::IntegerOverflow);

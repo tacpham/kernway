@@ -106,6 +106,8 @@ fn malformed_blocks_are_refused() {
         ("80", DecodeError::BadIndex),                    // index 0
         ("be", DecodeError::BadIndex),                    // 62, table empty
         ("ff 80 80 80 80 80 01", DecodeError::IntegerOverflow),
+        // Found by the fuzzer: zero continuation bytes, the shift past 64.
+        ("ff 80 80 80 80 80 80 80 80 80 80 80 01", DecodeError::IntegerOverflow),
         ("ff", DecodeError::Truncated),
         ("41 05 61 62", DecodeError::Truncated),          // string runs past the block
         ("82 20", DecodeError::BadSizeUpdate),            // size update after a field

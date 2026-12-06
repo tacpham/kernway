@@ -179,3 +179,29 @@ fn decoded_headers_survive_a_round_trip_and_stay_under_the_limit() {
         }
     }
 }
+
+fn unhex(s: &str) -> Vec<u8> {
+    (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
+}
+
+/// Inputs the fuzzers found, replayed as their targets replay them.
+#[test]
+fn inputs_the_fuzzers_found_stay_handled() {
+    // hpack: an integer with zero continuation bytes shifted past 64 bits.
+    let data = unhex("863f941a7f9090909080808080808020b4b5");
+    let (one, two) = data[1..].split_at(usize::from(data[0]).min(data.len() - 1));
+    let mut dec = Decoder::new(4096);
+    for block in [one, two] {
+        if dec.decode(block, 16 << 10, |_| {}).is_err() {
+            break;
+        }
+    }
+    // h2_server: the same integer inside a header block.
+    let data = unhex("0000001501c7773f3f3f3fca80808080808080808000000000effffa0000000000ff0000000000");
+    let (cut_bytes, input) = data[1..].split_at((usize::from(data[0]) % 8).min(data.len() - 1));
+    let mut cuts: Vec<usize> = cut_bytes.iter().map(|&b| usize::from(b) * 7 % (input.len() + 1)).collect();
+    cuts.sort_unstable();
+    let whole = run(input, &[]);
+    assert!(whole.2.is_some(), "the bad integer ends the connection");
+    assert_eq!(whole, run(input, &cuts));
+}
