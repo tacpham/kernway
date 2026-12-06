@@ -252,6 +252,54 @@ pub fn splice_from_socket(socket: std::os::fd::RawFd, pipe: &SplicePipe, len: us
     }
 }
 
+/// Whether `file` is the only open description of its file: nothing else in
+/// this process or any other has it open, `mmap`s included. Asked of the kernel
+/// by taking a write lease, which it grants only then, and releasing it at once.
+/// `Ok(false)` when another holder exists; an error where leases are not
+/// available (some filesystems, `fs.leases-enable = 0`) — treat that as "not
+/// known to be alone".
+///
+/// # Errors
+/// The `fcntl` error when the lease is refused for a reason other than another
+/// open description.
+#[cfg(target_os = "linux")]
+pub fn is_sole_open(file: &File) -> io::Result<bool> {
+    use std::os::fd::AsRawFd;
+    let fd = file.as_raw_fd();
+    // SAFETY: `fd` is open for the duration of the call.
+    if unsafe { libc::fcntl(fd, libc::F_SETLEASE, libc::F_WRLCK) } == 0 {
+        // SAFETY: as above; dropping the lease we just took.
+        unsafe { libc::fcntl(fd, libc::F_SETLEASE, libc::F_UNLCK) };
+        return Ok(true);
+    }
+    let err = io::Error::last_os_error();
+    match err.raw_os_error() {
+        Some(libc::EAGAIN | libc::EBUSY) => Ok(false),
+        _ => Err(err),
+    }
+}
+
+/// Rename `from` to `to` unless something already exists at `to`
+/// (`renameat2` with `RENAME_NOREPLACE`): a name taken in the meantime, by
+/// anyone, is an [`AlreadyExists`](io::ErrorKind::AlreadyExists) error rather
+/// than replaced.
+///
+/// # Errors
+/// The rename's error.
+#[cfg(target_os = "linux")]
+pub fn rename_no_replace(from: &std::path::Path, to: &std::path::Path) -> io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let c = |p: &std::path::Path| std::ffi::CString::new(p.as_os_str().as_bytes()).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput));
+    let (from, to) = (c(from)?, c(to)?);
+    // SAFETY: both paths are NUL-terminated and live across the call.
+    let r = unsafe { libc::syscall(libc::SYS_renameat2, libc::AT_FDCWD, from.as_ptr(), libc::AT_FDCWD, to.as_ptr(), libc::RENAME_NOREPLACE) };
+    if r == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
 /// `Ok` if `socket` has bytes to read (or has reached its end), `WouldBlock`
 /// if it has none yet. Reads nothing: a one-byte peek.
 #[cfg(target_os = "linux")]

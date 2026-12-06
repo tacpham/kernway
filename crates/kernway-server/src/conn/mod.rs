@@ -2,6 +2,8 @@
 
 pub(crate) mod h1;
 pub(crate) mod spool;
+#[cfg(target_os = "linux")]
+pub(crate) mod spool_pool;
 pub(crate) mod transport;
 
 pub(crate) use transport::Transport;

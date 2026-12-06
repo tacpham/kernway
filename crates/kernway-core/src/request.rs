@@ -23,6 +23,11 @@ pub struct SpooledBody {
     /// The share of the server's spool budget this body holds, returned on drop.
     /// `None` when no budget applies.
     pub lease: Option<SpoolLease>,
+    /// Offered the file and its lease on drop, before the file is removed:
+    /// `true` when it took care of the path (the server keeps spool files for
+    /// reuse where that is provably safe, still counted against the budget).
+    /// `None`: the file is removed.
+    pub recycle: Option<fn(&std::path::Path, Option<SpoolLease>) -> bool>,
 }
 
 /// A process-wide ceiling on bytes held in spooled request bodies at once.
@@ -159,6 +164,11 @@ impl ParsedForm {
 
 impl Drop for SpooledBody {
     fn drop(&mut self) {
+        if let Some(recycle) = self.recycle {
+            if recycle(&self.path, self.lease.take()) {
+                return;
+            }
+        }
         // Best-effort cleanup: if the body was persisted (renamed) this is already gone.
         let _ = std::fs::remove_file(&self.path);
     }

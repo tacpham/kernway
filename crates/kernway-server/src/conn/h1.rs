@@ -564,7 +564,23 @@ pub(crate) fn new_spool(conn: &ConnConfig) -> kernway_core::request::SpooledBody
         path: upload_temp_path(&conn.upload.temp_dir),
         len: 0,
         lease: Some(conn.spool.lease()),
+        // Set once the whole body has arrived (see `arrived`).
+        recycle: None,
     }
+}
+
+/// Mark `spool` as holding a whole body: from now on its file may be kept for
+/// reuse when the request ends (Linux; see `spool_pool`). A body broken off
+/// half-way is removed at once instead, so abandoned uploads never fill the
+/// pool.
+fn arrived(spool: kernway_core::request::SpooledBody) -> kernway_core::request::SpooledBody {
+    #[cfg(target_os = "linux")]
+    let spool = {
+        let mut spool = spool;
+        spool.recycle = Some(super::spool_pool::recycle);
+        spool
+    };
+    spool
 }
 
 /// Create a temp file for an upload the way `mkstemp`, Go's `os.CreateTemp` and
@@ -588,9 +604,30 @@ pub(crate) async fn create_spool_file(spool: &kernway_core::request::SpooledBody
         .unwrap_or_else(|| Err(io::Error::other("blocking pool unavailable")))
 }
 
+/// A spool file for a body of `len` bytes: on Linux one this shard kept from an
+/// earlier upload when it has one (see `spool_pool`: cut to `len` here, every
+/// byte overwritten before a handler sees it), else a fresh one.
+async fn reuse_or_create_spool_file(spool: &kernway_core::request::SpooledBody, len: u64) -> io::Result<std::fs::File> {
+    #[cfg(target_os = "linux")]
+    if let Some(file) = super::spool_pool::checkout(&spool.path, len) {
+        return Ok(file);
+    }
+    let _ = len;
+    create_spool_file(spool).await
+}
+
 /// Claim `more` bytes of the server-wide spool budget for `spool`.
 pub(crate) fn grow_spool(spool: &mut kernway_core::request::SpooledBody, more: u64) -> bool {
-    spool.lease.as_mut().is_none_or(|lease| lease.try_grow(more))
+    let Some(lease) = spool.lease.as_mut() else { return true };
+    if lease.try_grow(more) {
+        return true;
+    }
+    // Files kept for reuse hold budget too: give it back before refusing.
+    #[cfg(target_os = "linux")]
+    if spool.path.parent().is_some_and(super::spool_pool::evict) {
+        return lease.try_grow(more);
+    }
+    false
 }
 
 /// Stream a request body from the socket straight to a temporary file. Memory
@@ -615,7 +652,7 @@ pub(crate) async fn spool_body<T: Transport>(
     if !grow_spool(&mut spool, content_length as u64) {
         return Err(spool_full());
     }
-    let file = create_spool_file(&spool).await.map_err(|e| spool_failed(&e))?;
+    let file = reuse_or_create_spool_file(&spool, content_length as u64).await.map_err(|e| spool_failed(&e))?;
     let mut writer = super::spool::PoolWriter::new(file);
 
     let cap = conn.file_chunk.max(8 * 1024).min(content_length.max(1));
@@ -654,7 +691,7 @@ pub(crate) async fn spool_body<T: Transport>(
         match super::spool::splice_body(stream, file, at, left, conn, &mut clock).await? {
             super::spool::Spliced::Done => {
                 spool.len = content_length as u64;
-                return Ok(spool);
+                return Ok(arrived(spool));
             }
             super::spool::Spliced::Unsupported(file) => {
                 writer = super::spool::PoolWriter::new(file);
@@ -685,7 +722,7 @@ pub(crate) async fn spool_body<T: Transport>(
     writer.finish().await.map_err(|e| spool_failed(&e))?;
 
     spool.len = content_length as u64;
-    Ok(spool)
+    Ok(arrived(spool))
 }
 
 /// Read and decode a `Transfer-Encoding: chunked` body that starts at `head_end` in
@@ -746,7 +783,7 @@ pub(crate) async fn read_chunked_body<T: Transport>(
                         .await
                         .unwrap_or_else(|| Err(io::Error::other("blocking pool unavailable")))
                         .map_err(|e| spool_failed(&e))?;
-                    Ok(RequestBody::Spooled(spool))
+                    Ok(RequestBody::Spooled(arrived(spool)))
                 }
             };
         }

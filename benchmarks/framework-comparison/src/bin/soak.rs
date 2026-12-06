@@ -70,7 +70,7 @@ fn main() {
         std::thread::sleep(Duration::from_secs(2));
         let s = Sample::take(pid, spool_dir.as_deref());
         println!(
-            "round {round:>3} t={:>5}s ok={} aborted={} failed={} rss_mib={:.1} fds={} threads={} spool_files={}",
+            "round {round:>3} t={:>5}s ok={} aborted={} failed={} rss_mib={:.1} fds={} threads={} spool_files={} pooled_files={}",
             started.elapsed().as_secs(),
             counts.ok.load(Ordering::Relaxed),
             counts.aborted.load(Ordering::Relaxed),
@@ -79,6 +79,7 @@ fn main() {
             s.fds,
             s.threads,
             s.spool_files,
+            s.pooled_files,
         );
         samples.push(s);
     }
@@ -93,14 +94,20 @@ fn main() {
     }
     let warm = &samples[0];
     let last = samples.last().unwrap();
-    // Slack: a connection the server is still closing, and the splice pipes
-    // each shard keeps for reuse (up to 8 pairs, 32 descriptors a shard).
-    let slack = 4 + 32 * std::env::var("SOAK_SHARDS").ok().and_then(|v| v.parse().ok()).unwrap_or(4);
+    // Slack: a connection the server is still closing, the splice pipes each
+    // shard keeps for reuse (up to 8 pairs, 32 descriptors a shard), and the
+    // spool files the server keeps open for reuse (up to 16 in all).
+    let slack = 4 + 16 + 32 * std::env::var("SOAK_SHARDS").ok().and_then(|v| v.parse().ok()).unwrap_or(4);
     if last.fds > warm.fds.max(samples[1].fds) + slack {
         problems.push(format!("descriptors grew: {} after warm-up, {} at the end", warm.fds, last.fds));
     }
     if last.spool_files > warm.spool_files {
         problems.push(format!("spool files left behind: {} after warm-up, {} at the end", warm.spool_files, last.spool_files));
+    }
+    // Files of finished uploads the server keeps to overwrite (Linux): a
+    // bounded set, not a leak — but never past its bound.
+    if let Some(most) = samples.iter().map(|s| s.pooled_files).max().filter(|&n| n > POOL_MAX) {
+        problems.push(format!("spool files kept for reuse past their bound: {most} > {POOL_MAX}"));
     }
     if last.threads > warm.threads + 2 {
         problems.push(format!("threads grew: {} after warm-up, {} at the end", warm.threads, last.threads));
@@ -127,8 +134,14 @@ struct Sample {
     rss_kib: u64,
     fds: usize,
     threads: u64,
+    /// Files of uploads still in flight, or left behind.
     spool_files: usize,
+    /// Files the server keeps for the next uploads to overwrite.
+    pooled_files: usize,
 }
+
+/// The most spool files Kernway keeps for reuse (`conn::spool_pool::MAX_FILES`).
+const POOL_MAX: usize = 16;
 
 impl Sample {
     fn take(pid: u32, spool_dir: Option<&str>) -> Self {
@@ -142,8 +155,12 @@ impl Sample {
                 .unwrap_or(0)
         };
         let fds = std::fs::read_dir(format!("/proc/{pid}/fd")).map_or(0, Iterator::count);
-        let spool_files = spool_dir.and_then(|d| std::fs::read_dir(d).ok()).map_or(0, Iterator::count);
-        Self { rss_kib: field("VmRSS:"), fds, threads: field("Threads:"), spool_files }
+        let names: Vec<String> = spool_dir
+            .and_then(|d| std::fs::read_dir(d).ok())
+            .map(|dir| dir.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect())
+            .unwrap_or_default();
+        let pooled_files = names.iter().filter(|n| n.starts_with("kernway-pool-")).count();
+        Self { rss_kib: field("VmRSS:"), fds, threads: field("Threads:"), spool_files: names.len() - pooled_files, pooled_files }
     }
 }
 

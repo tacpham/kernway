@@ -535,3 +535,26 @@ fn kernway_wire_b64url(b: &[u8]) -> String {
     }
     out
 }
+
+#[test]
+fn files_kept_for_reuse_never_cost_an_upload_its_budget() {
+    // On Linux a finished upload's file may be kept for reuse, still counted
+    // against the budget; an upload that then finds the budget short gets it
+    // back from the pool instead of a 503.
+    let dir = spool_dir("pool-budget");
+    let d = dir.clone();
+    let limits = ServerLimits { max_spool_bytes_total: 4000, ..ServerLimits::default() };
+    let (port, _) = start(move |b| b.max_inmemory_body(100).upload_temp_dir(d).limits(limits));
+    for _ in 0..3 {
+        let mut ok = b"POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 3000\r\nConnection: close\r\n\r\n".to_vec();
+        ok.extend_from_slice(&[b'x'; 3000]);
+        let resp = exchange(port, &ok);
+        assert!(resp.contains("spooled 3000"), "{resp:?}");
+    }
+    let mut chunked = b"POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\nbb8\r\n".to_vec();
+    chunked.extend_from_slice(&[b'y'; 3000]);
+    chunked.extend_from_slice(b"\r\n0\r\n\r\n");
+    let resp = exchange(port, &chunked);
+    assert!(resp.contains("spooled 3000"), "{resp:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -579,6 +579,16 @@ impl AppBuilder {
     /// Directory for spooled upload temp files (default [`std::env::temp_dir`]). Point it
     /// at the same filesystem as your final storage so `UploadFile::persist` can rename
     /// rather than copy across devices.
+    ///
+    /// Files are created owner-only (0600) under names nothing else holds. On Linux
+    /// the server keeps a few files of finished uploads here for the next ones to
+    /// overwrite (`kernway-pool-*`, at most 16), which spares the kernel
+    /// allocating and zeroing fresh pages per upload. A file is kept only when
+    /// nothing can still reach it: it is moved off its path first, and kept only
+    /// if no hard link, descriptor or mapping of it exists anywhere (the kernel's
+    /// write-lease check). Kept files count against `max_spool_bytes_total` and
+    /// are given back before an upload would be refused; they are removed when
+    /// the server stops.
     pub fn upload_temp_dir(mut self, dir: impl Into<std::path::PathBuf>) -> Self {
         self.upload.temp_dir = dir.into();
         self
@@ -1222,6 +1232,8 @@ impl KernwayApp {
             }
         };
         let access_log = self.conn.access_log.clone();
+        #[cfg(target_os = "linux")]
+        let upload_dir = self.conn.upload.temp_dir.clone();
         let result = rt_net::run_shards_with_init(config, self.shutdown, init, move |stream| {
             let router = Arc::clone(&router);
             let context = Arc::clone(&context);
@@ -1246,7 +1258,10 @@ impl KernwayApp {
             }
         });
 
-        // Every shard has drained: write out the last requests' lines.
+        // Every shard has drained: no upload will reuse a spool file now.
+        #[cfg(target_os = "linux")]
+        crate::conn::spool_pool::evict(&upload_dir);
+        // Write out the last requests' lines.
         if let Some(log) = access_log {
             log.flush();
         }
@@ -2052,6 +2067,7 @@ mod tests {
         let mut req = Request::new("POST", "/up");
         req.body_spool = Some(kernway_core::request::SpooledBody {
             lease: None,
+            recycle: None,
             path: src.clone(),
             len: 10,
         });

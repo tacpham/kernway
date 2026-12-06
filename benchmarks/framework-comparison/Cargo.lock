@@ -1205,6 +1205,7 @@ name = "kernway-server"
 version = "0.1.0"
 dependencies = [
  "di-core",
+ "kernway-codec",
  "kernway-config",
  "kernway-core",
  "kernway-events",

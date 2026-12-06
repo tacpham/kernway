@@ -93,6 +93,21 @@ fn spool_dir(name: &str) -> PathBuf {
     dir
 }
 
+/// No upload's own file is left: on Linux the server may keep a few files of
+/// finished uploads for reuse (`kernway-pool-*`, owner-only, counted against
+/// the spool budget, removed when it stops) — at most 16 of them.
+fn holds_no_upload(dir: &Path) -> bool {
+    for _ in 0..150 {
+        let names: Vec<String> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        let pooled = names.iter().filter(|n| cfg!(target_os = "linux") && n.starts_with("kernway-pool-")).count();
+        if pooled == names.len() && pooled <= 16 {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    false
+}
+
 fn becomes_empty(dir: &Path) -> bool {
     for _ in 0..150 {
         if std::fs::read_dir(dir).unwrap().next().is_none() {
@@ -144,7 +159,7 @@ fn a_raw_upload_arrives_intact_at_every_size_and_write_pattern() {
             assert!(resp.ends_with(&format!("spooled {len} {}", digest(&body))), "len {len} piece {piece}: {resp}");
         }
     }
-    assert!(becomes_empty(&dir));
+    assert!(holds_no_upload(&dir));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
