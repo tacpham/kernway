@@ -1667,7 +1667,7 @@ mod keep_alive_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod temp_file_tests {
     use super::create_private;
 
@@ -1679,7 +1679,6 @@ mod temp_file_tests {
     }
 
     #[test]
-    #[cfg(unix)]
     fn an_upload_file_is_readable_by_this_user_only() {
         use std::os::unix::fs::PermissionsExt;
         let dir = scratch("mode");
@@ -1690,7 +1689,6 @@ mod temp_file_tests {
     }
 
     #[test]
-    #[cfg(unix)]
     fn a_name_someone_else_took_first_is_refused_not_followed() {
         let dir = scratch("symlink");
         let victim = dir.join("victim");
