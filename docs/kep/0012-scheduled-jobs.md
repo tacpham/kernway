@@ -128,7 +128,7 @@ Quartz (misfire policies — not adopted: no catch-up).
 
 ## Unresolved questions
 
-- `L`, `W`, `#` cron extensions (last day of month, nearest weekday, nth weekday).
+- ~~`L`, `W`, `#` cron extensions (last day of month, nearest weekday, nth weekday).~~ Done, Quartz semantics: `L`, `L-n`, `nW`, `LW` in day-of-month; `dL`, `d#n` in day-of-week.
 - Whether to ship an embedded fallback tz database for Windows.
 
 ## Future possibilities

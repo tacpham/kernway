@@ -2,6 +2,21 @@
 //! dow`), with `*`, lists, ranges, steps and month/weekday names. When both
 //! day-of-month and day-of-week are restricted, a day matching either fires (Vixie
 //! cron).
+//!
+//! The day fields also take the Quartz extensions, alone or in a list with
+//! ordinary values:
+//!
+//! | Field        | Item   | Means                                                   |
+//! |--------------|--------|---------------------------------------------------------|
+//! | day-of-month | `L`    | the last day of the month                               |
+//! | day-of-month | `L-3`  | three days before the last                              |
+//! | day-of-month | `15W`  | the weekday (Mon–Fri) nearest the 15th, in the same month |
+//! | day-of-month | `LW`   | the last weekday of the month                           |
+//! | day-of-week  | `5L`   | the last Friday of the month (`friL` too)               |
+//! | day-of-week  | `1#2`  | the second Monday of the month (`mon#2` too)            |
+//!
+//! `0 18 L * *` runs at 18:00 on the last day of every month; `0 9 * * mon#1`
+//! on the first Monday.
 
 use std::fmt;
 use std::str::FromStr;
@@ -20,6 +35,30 @@ pub struct Cron {
     weekdays: u8,
     days_any: bool,
     weekdays_any: bool,
+    /// `L`, `L-n`, `nW`, `LW` items of the day-of-month field.
+    day_rules: Vec<DayRule>,
+    /// `dL`, `d#n` items of the day-of-week field.
+    weekday_rules: Vec<WeekdayRule>,
+}
+
+/// A day-of-month item relative to the month's end or to weekdays.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DayRule {
+    /// `L` (0) or `L-n`: n days before the last day.
+    BeforeLast(u32),
+    /// `nW`: the weekday nearest day n, without leaving the month.
+    NearestWeekday(u32),
+    /// `LW`: the last Monday–Friday of the month.
+    LastWeekday,
+}
+
+/// A day-of-week item counted within the month.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WeekdayRule {
+    /// `dL`: the last weekday d (0 = Sunday) of the month.
+    Last(u32),
+    /// `d#n`: the nth weekday d of the month (n in 1..=5).
+    Nth(u32, u32),
 }
 
 impl fmt::Debug for Cron {
@@ -52,9 +91,19 @@ impl Cron {
         let (seconds, _) = field("seconds", sec, 0, 59, &[])?;
         let (minutes, _) = field("minutes", rest[0], 0, 59, &[])?;
         let (hours, _) = field("hours", rest[1], 0, 23, &[])?;
-        let (days, days_any) = field("day-of-month", rest[2], 1, 31, &[])?;
+        let (day_rules, plain_days) =
+            day_rules(rest[2]).map_err(|e| format!("cron {expr:?}: day-of-month field {:?}: {e}", rest[2]))?;
+        let (days, days_any) = match plain_days {
+            Some(text) => field("day-of-month", &text, 1, 31, &[])?,
+            None => (0, false),
+        };
         let (months, _) = field("month", rest[3], 1, 12, &MONTHS)?;
-        let (mut weekdays, weekdays_any) = field("day-of-week", rest[4], 0, 7, &WEEKDAYS)?;
+        let (weekday_rules, plain_weekdays) =
+            weekday_rules(rest[4]).map_err(|e| format!("cron {expr:?}: day-of-week field {:?}: {e}", rest[4]))?;
+        let (mut weekdays, weekdays_any) = match plain_weekdays {
+            Some(text) => field("day-of-week", &text, 0, 7, &WEEKDAYS)?,
+            None => (0, false),
+        };
         if weekdays & (1 << 7) != 0 {
             weekdays |= 1; // 7 is Sunday too
         }
@@ -66,8 +115,10 @@ impl Cron {
             days: days as u32,
             months: months as u16,
             weekdays: (weekdays & 0x7f) as u8,
-            days_any,
-            weekdays_any,
+            days_any: days_any && day_rules.is_empty(),
+            weekdays_any: weekdays_any && weekday_rules.is_empty(),
+            day_rules,
+            weekday_rules,
         })
     }
 
@@ -77,12 +128,13 @@ impl Cron {
         CronSchedule { cron: self, zone }
     }
 
-    fn day_matches(&self, month: u32, day: u32, weekday: u32) -> bool {
+    fn day_matches(&self, year: i64, month: u32, day: u32, weekday: u32) -> bool {
         if self.months & (1 << month) == 0 {
             return false;
         }
-        let dom = self.days & (1 << day) != 0;
-        let dow = self.weekdays & (1 << weekday) != 0;
+        let last = days_in_month(year, month);
+        let dom = self.days & (1 << day) != 0 || self.day_rules.iter().any(|r| r.matches(day, weekday, last));
+        let dow = self.weekdays & (1 << weekday) != 0 || self.weekday_rules.iter().any(|r| r.matches(day, weekday, last));
         match (self.days_any, self.weekdays_any) {
             (true, true) => true,
             (false, true) => dom,
@@ -112,6 +164,103 @@ impl Cron {
         }
         None
     }
+}
+
+impl DayRule {
+    /// Whether `day` (a `weekday`, in a month of `last` days) is this rule's day.
+    fn matches(self, day: u32, weekday: u32, last: u32) -> bool {
+        match self {
+            DayRule::BeforeLast(n) => last.checked_sub(n) == Some(day),
+            DayRule::NearestWeekday(n) => n <= last && nearest_weekday(n, (weekday + 7 * 5 + n - day) % 7, last) == day,
+            DayRule::LastWeekday => {
+                let last_weekday = (weekday + 7 * 5 + last - day) % 7;
+                let back = match last_weekday {
+                    0 => 2, // Sunday: the Friday before
+                    6 => 1, // Saturday: the Friday before
+                    _ => 0,
+                };
+                day == last - back
+            }
+        }
+    }
+}
+
+/// The weekday nearest day `n` (itself a `weekday_of_n`), staying in a month
+/// of `last` days: a Saturday moves to the Friday before, a Sunday to the
+/// Monday after — unless that leaves the month, then the other way.
+fn nearest_weekday(n: u32, weekday_of_n: u32, last: u32) -> u32 {
+    match weekday_of_n {
+        6 if n == 1 => 3,
+        6 => n - 1,
+        0 if n == last => n - 2,
+        0 => n + 1,
+        _ => n,
+    }
+}
+
+impl WeekdayRule {
+    fn matches(self, day: u32, weekday: u32, last: u32) -> bool {
+        match self {
+            WeekdayRule::Last(d) => weekday == d && day + 7 > last,
+            WeekdayRule::Nth(d, n) => weekday == d && (day - 1) / 7 + 1 == n,
+        }
+    }
+}
+
+/// Days in `month` of `year`.
+fn days_in_month(year: i64, month: u32) -> u32 {
+    let (next_year, next_month) = if month == 12 { (year + 1, 1) } else { (year, month + 1) };
+    u32::try_from(days_from_civil(next_year, next_month, 1) - days_from_civil(year, month, 1)).unwrap_or(31)
+}
+
+/// Split the day-of-month field into its `L`/`W` items and the rest (the
+/// ordinary items, joined back; `None` if there were none).
+fn day_rules(text: &str) -> Result<(Vec<DayRule>, Option<String>), String> {
+    let mut rules = Vec::new();
+    let mut plain = Vec::new();
+    for item in text.split(',') {
+        let upper = item.to_ascii_uppercase();
+        if upper == "L" {
+            rules.push(DayRule::BeforeLast(0));
+        } else if upper == "LW" || upper == "WL" {
+            rules.push(DayRule::LastWeekday);
+        } else if let Some(n) = upper.strip_prefix("L-") {
+            let n: u32 = n.parse().ok().filter(|n| *n < 31).ok_or_else(|| format!("bad offset in {item:?} (L-1 to L-30)"))?;
+            rules.push(DayRule::BeforeLast(n));
+        } else if let Some(n) = upper.strip_suffix('W') {
+            let n: u32 = n.parse().ok().filter(|n| (1..=31).contains(n)).ok_or_else(|| format!("bad day in {item:?} (1W to 31W)"))?;
+            rules.push(DayRule::NearestWeekday(n));
+        } else {
+            plain.push(item);
+        }
+    }
+    Ok((rules, (!plain.is_empty()).then(|| plain.join(","))))
+}
+
+/// Split the day-of-week field into its `L`/`#` items and the rest.
+fn weekday_rules(text: &str) -> Result<(Vec<WeekdayRule>, Option<String>), String> {
+    let day = |s: &str, item: &str| -> Result<u32, String> {
+        let d = match WEEKDAYS.iter().position(|n| n.eq_ignore_ascii_case(s)) {
+            Some(i) => i as u32,
+            None => s.parse().ok().filter(|d| *d <= 7).ok_or_else(|| format!("bad weekday in {item:?}"))?,
+        };
+        Ok(d % 7)
+    };
+    let mut rules = Vec::new();
+    let mut plain = Vec::new();
+    for item in text.split(',') {
+        if let Some((d, n)) = item.split_once('#') {
+            let n: u32 = n.parse().ok().filter(|n| (1..=5).contains(n)).ok_or_else(|| format!("bad count in {item:?} (#1 to #5)"))?;
+            rules.push(WeekdayRule::Nth(day(d, item)?, n));
+        } else if item.len() > 1 && (item.ends_with('L') || item.ends_with('l')) {
+            rules.push(WeekdayRule::Last(day(&item[..item.len() - 1], item)?));
+        } else if item.eq_ignore_ascii_case("L") {
+            return Err("L alone is ambiguous here: name the weekday, as in 5L (last Friday)".into());
+        } else {
+            plain.push(item);
+        }
+    }
+    Ok((rules, (!plain.is_empty()).then(|| plain.join(","))))
 }
 
 impl FromStr for Cron {
@@ -183,9 +332,9 @@ impl CronSchedule {
         let first_day = civil.div_euclid(86_400);
         let first_secs = civil.rem_euclid(86_400) as u32;
         for day in first_day..first_day + 5 * 366 {
-            let (_, month, dom) = civil_from_days(day);
+            let (year, month, dom) = civil_from_days(day);
             let weekday = (day + 4).rem_euclid(7) as u32;
-            if !self.cron.day_matches(month, dom, weekday) {
+            if !self.cron.day_matches(year, month, dom, weekday) {
                 continue;
             }
             let mut t = if day == first_day { first_secs } else { 0 };
@@ -257,6 +406,38 @@ mod tests {
         // Leap day only.
         assert_eq!(next("0 0 29 2 *", Zone::Utc, t), Some(utc_instant(2028, 2, 29, 0, 0, 0)));
         assert_eq!(next("0 0 30 2 *", Zone::Utc, t), None, "February 30th never comes");
+    }
+
+    #[test]
+    fn last_day_nearest_weekday_and_nth_weekday() {
+        let t = utc_instant(2026, 12, 1, 12, 0, 0); // a Tuesday
+        // Last day of the month, and three days before it.
+        assert_eq!(next("0 18 L * *", Zone::Utc, t), Some(utc_instant(2026, 12, 31, 18, 0, 0)));
+        assert_eq!(next("0 0 L 2 *", Zone::Utc, t), Some(utc_instant(2027, 2, 28, 0, 0, 0)));
+        assert_eq!(next("0 0 L 2 *", Zone::Utc, utc_instant(2028, 1, 1, 0, 0, 0)), Some(utc_instant(2028, 2, 29, 0, 0, 0)), "leap year");
+        assert_eq!(next("0 0 L-3 * *", Zone::Utc, t), Some(utc_instant(2026, 12, 28, 0, 0, 0)));
+        // Nearest weekday: 2026-08-15 is a Saturday → Friday 14th; 2026-11-15 a Sunday → Monday 16th.
+        assert_eq!(next("0 0 15W 8 *", Zone::Utc, t), Some(utc_instant(2027, 8, 16, 0, 0, 0)), "2027-08-15 is a Sunday");
+        assert_eq!(next("0 0 15W 8 *", Zone::Utc, utc_instant(2026, 1, 1, 0, 0, 0)), Some(utc_instant(2026, 8, 14, 0, 0, 0)));
+        // The 1st on a Saturday does not leave the month: Monday the 3rd (2027-05-01 is a Saturday).
+        assert_eq!(next("0 0 1W 5 *", Zone::Utc, t), Some(utc_instant(2027, 5, 3, 0, 0, 0)));
+        // The 31st on a Sunday: Friday the 29th (2027-01-31 is a Sunday).
+        assert_eq!(next("0 0 31W 1 *", Zone::Utc, t), Some(utc_instant(2027, 1, 29, 0, 0, 0)));
+        // Last weekday: 2027-01-31 is a Sunday → Friday 29th.
+        assert_eq!(next("0 0 LW 1 *", Zone::Utc, t), Some(utc_instant(2027, 1, 29, 0, 0, 0)));
+        assert_eq!(next("0 0 LW * *", Zone::Utc, t), Some(utc_instant(2026, 12, 31, 0, 0, 0)), "a Thursday");
+        // Last Friday of December 2026: the 25th. Second Monday: the 14th.
+        assert_eq!(next("0 0 * * 5L", Zone::Utc, t), Some(utc_instant(2026, 12, 25, 0, 0, 0)));
+        assert_eq!(next("0 0 * * friL", Zone::Utc, t), Some(utc_instant(2026, 12, 25, 0, 0, 0)));
+        assert_eq!(next("0 0 * * mon#2", Zone::Utc, t), Some(utc_instant(2026, 12, 14, 0, 0, 0)));
+        assert_eq!(next("0 0 * * 7#1", Zone::Utc, t), Some(utc_instant(2026, 12, 6, 0, 0, 0)), "7 is Sunday");
+        // A fifth Tuesday only in months that have one: December 2026 has the 29th.
+        assert_eq!(next("0 0 * * 2#5", Zone::Utc, t), Some(utc_instant(2026, 12, 29, 0, 0, 0)));
+        // Mixed with ordinary items: the 1st, the 15th or the last.
+        assert_eq!(next("0 0 1,15,L * *", Zone::Utc, utc_instant(2026, 12, 16, 0, 0, 0)), Some(utc_instant(2026, 12, 31, 0, 0, 0)));
+        for bad in ["0 0 L-31 * *", "0 0 0W * *", "0 0 32W * *", "0 0 * * L", "0 0 * * 1#6", "0 0 * * 8L", "0 0 * * xx#1"] {
+            assert!(Cron::parse(bad).is_err(), "accepted {bad:?}");
+        }
     }
 
     #[test]
