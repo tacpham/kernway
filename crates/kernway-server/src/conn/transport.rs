@@ -223,7 +223,7 @@ mod kernel_tls {
                     Ok(())
                 }
                 Err(IntoKernel::Lost(e)) => {
-                    kernway_log::debug!(target: "kernway_server", "kernel TLS refused a session: {e}");
+                    kernway_log::warn!(target: "kernway_server", "kernel TLS refused a session (closed): {e}");
                     Err(lost())
                 }
             }

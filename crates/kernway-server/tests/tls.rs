@@ -148,9 +148,10 @@ fn requests_keep_alive_uploads_and_downloads_pass_through_tls_intact() {
     let file = pattern(3 << 20);
     std::fs::write(std::env::temp_dir().join(format!("kw-tls-file-{}", std::process::id())), &file).unwrap();
     let port = free_port();
-    // Kernel TLS (KEP-0020, on by default): where this kernel can take the
-    // session, it moves at the file and carries the rest; elsewhere rustls.
-    with_server(port, app(port).tls_files(&cert, &key), || {
+    // Kernel TLS (KEP-0020): where this kernel can take the session, it
+    // moves at the file and carries the rest; elsewhere rustls.
+    let kernel = Config::builder().parse("server.tls.kernel = true").build();
+    with_server(port, app(port).config(kernel).tls_files(&cert, &key), || {
         let mut tls = dial(port, &c.ca_pem);
         // Two requests on one session.
         for _ in 0..2 {

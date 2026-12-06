@@ -37,7 +37,7 @@ pub(crate) struct ConnConfig {
     pub(crate) http2: Option<kernway_h2::Config>,
     /// Hand TLS sessions to the kernel after the handshake where it can take
     /// them (KEP-0020, Linux), when a large file is about to be sent:
-    /// `server.tls.kernel`, on by default.
+    /// `server.tls.kernel = true`; off by default for now.
     #[cfg(feature = "tls")]
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) kernel_tls: bool,
@@ -58,7 +58,7 @@ impl ConnConfig {
             #[cfg(feature = "http2")]
             http2: Some(kernway_h2::Config::default()),
             #[cfg(feature = "tls")]
-            kernel_tls: true,
+            kernel_tls: false,
         }
     }
 }

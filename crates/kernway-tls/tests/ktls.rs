@@ -221,3 +221,67 @@ fn a_session_holding_part_of_a_record_is_kept_in_user_space() {
     c.sock.write_all(&wire).unwrap();
     assert!(server.join().unwrap().unwrap(), "kept");
 }
+
+/// The server's case: requests and responses over rustls first (an upload
+/// among them), then the move, then a file by sendfile and more requests.
+#[test]
+fn a_session_moves_mid_connection_after_rustls_carried_it() {
+    let support = rt_net::ktls::probe();
+    if !support.has(Version::Tls13, Cipher::Aes128Gcm) {
+        return;
+    }
+    let id = identity();
+    let config = server_config(ServerIdentity { cert_pem: &id.cert_pem, key_pem: &id.key_pem, client_ca_pem: None }, &[]).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let upload = pattern(2 << 20);
+    let want = upload.len();
+    let server = std::thread::spawn(move || -> Result<(), String> {
+        let (tcp, _) = listener.accept().unwrap();
+        rt_core::Executor::new().unwrap().block_on(async move {
+            let mut tls = ServerTlsStream::accept(AsyncTcpStream::from_std(tcp).unwrap(), config).await.map_err(|e| e.to_string())?;
+            let mut got = 0;
+            let mut buf = vec![0u8; 64 * 1024];
+            while got < want {
+                got += tls.read(&mut buf).await.map_err(|e| e.to_string())?;
+            }
+            tls.write_all(b"uploaded").await.map_err(|e| e.to_string())?;
+            let mut k = match tls.into_kernel() {
+                Ok(k) => k,
+                Err(IntoKernel::Kept(_)) => return Err("kept".into()),
+                Err(IntoKernel::Lost(e)) => return Err(format!("lost: {e}")),
+            };
+            k.write_all(b"moved").await.map_err(|e| format!("kernel write: {e}"))?;
+            let mut four = [0u8; 4];
+            let mut n = 0;
+            while n < 4 {
+                n += k.read(&mut four[n..]).await.map_err(|e| format!("kernel read: {e}"))?;
+            }
+            assert_eq!(&four, b"next");
+            k.write_all(b"done").await.map_err(|e| format!("kernel write: {e}"))?;
+            Ok(())
+        })
+        .unwrap()
+    });
+    let tcp = TcpStream::connect(addr).unwrap();
+    tcp.set_read_timeout(Some(std::time::Duration::from_secs(10))).unwrap();
+    let conn = ClientConnection::new(client(&id, Version::Tls13, Cipher::Aes128Gcm), "localhost".try_into().unwrap()).unwrap();
+    let mut c = StreamOwned::new(conn, tcp);
+    c.write_all(&upload).unwrap();
+    c.flush().unwrap();
+    let mut got = [0u8; 8];
+    c.read_exact(&mut got).unwrap();
+    assert_eq!(&got, b"uploaded");
+    let mut moved = [0u8; 5];
+    if let Err(e) = c.read_exact(&mut moved) {
+        panic!("client: {e}; server: {:?}", server.join().unwrap());
+    }
+    assert_eq!(&moved, b"moved");
+    c.write_all(b"next").unwrap();
+    c.flush().unwrap();
+    let mut done = [0u8; 4];
+    let r = c.read_exact(&mut done);
+    assert_eq!(server.join().unwrap(), Ok(()), "server side");
+    r.unwrap();
+    assert_eq!(&done, b"done");
+}
