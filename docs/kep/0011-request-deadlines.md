@@ -128,5 +128,8 @@ server-side request timeout.
 
 - Server-side cancellation on drop: MySQL `KILL QUERY` on a side connection, PostgreSQL
   `CancelRequest`, MSSQL attention packet — sent when a query future is dropped.
+  PostgreSQL: done — a connection dropped with a request in flight sends `CancelRequest`
+  (`a_statement_whose_future_is_dropped_is_cancelled_on_the_server`). MySQL and MSSQL:
+  not yet.
 - A `grpc-timeout`/`deadline` header on Kernway's HTTP client, set from a `Deadline`.
 - Per-route timeouts once routes carry metadata.

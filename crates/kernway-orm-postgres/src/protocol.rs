@@ -274,6 +274,27 @@ pub struct Conn {
     pub(crate) next_cursor: u64,
     last_error: Option<PgError>,
     broken: bool,
+    /// A request is sent and its `ReadyForQuery` not yet read: dropping the
+    /// connection now (a deadline, a client gone) leaves the statement
+    /// running on the server, so the drop sends a cancel request.
+    in_flight: bool,
+}
+
+impl Drop for Conn {
+    fn drop(&mut self) {
+        if !self.in_flight || self.cancel.process_id == 0 {
+            return;
+        }
+        // Best effort, off the dropping task: the server stops the statement
+        // now instead of when it next writes to the closed socket. Outside an
+        // executor there is nowhere to run it, and nothing is lost but time.
+        if let Some(handle) = rt_core::try_handle() {
+            let token = self.cancel.clone();
+            handle.spawn(async move {
+                let _ = token.cancel().await;
+            });
+        }
+    }
 }
 
 /// An open named portal (a server-side cursor).
@@ -477,6 +498,7 @@ impl Conn {
             next_cursor: 1,
             last_error: None,
             broken: false,
+            in_flight: false,
         };
         conn.startup(cfg).await?;
         Ok(conn)
@@ -661,7 +683,12 @@ impl Conn {
                     let body = self.io.take(len + 5)[5..].to_vec();
                     self.asynchronous(tag, &body)?;
                 }
-                _ => return Ok((tag, &self.io.take(len + 5)[5..])),
+                _ => {
+                    if tag == b'Z' {
+                        self.in_flight = false;
+                    }
+                    return Ok((tag, &self.io.take(len + 5)[5..]));
+                }
             }
         }
     }
@@ -743,6 +770,8 @@ impl Conn {
             self.broken = true;
             io_err(e)
         });
+        // Even a failed flush may have sent part of a request.
+        self.in_flight = true;
         // The buffer is sent: requests are appended to an empty one.
         self.io.write_buf();
         r

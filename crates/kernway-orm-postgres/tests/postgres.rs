@@ -479,6 +479,35 @@ fn cancel_a_running_statement() {
 }
 
 #[test]
+fn a_statement_whose_future_is_dropped_is_cancelled_on_the_server() {
+    let Some(e) = env() else { return };
+    block(async move {
+        let mut c = e.conn().await;
+        let pid = c.process_id();
+        let mut watcher = e.conn().await;
+        // A deadline drops the query mid-flight, and the connection with it.
+        let gave_up = rt_core::timeout(Duration::from_millis(300), async move { c.query_params("SELECT pg_sleep(30)", &[]).await }).await;
+        assert!(gave_up.is_err(), "the query was still running");
+        let dropped = Instant::now();
+        // Without a cancel the backend would sleep on for 30 s.
+        loop {
+            let (_, rows, _) = watcher
+                .query_params(
+                    "SELECT count(*) FROM pg_stat_activity WHERE pid = $1 AND state = 'active' AND query LIKE '%pg_sleep%'",
+                    &[Param::Int(i64::from(pid))],
+                )
+                .await
+                .unwrap();
+            if rows[0][0].as_i64() == Some(0) {
+                break;
+            }
+            assert!(dropped.elapsed() < Duration::from_secs(5), "the statement kept running after its future was dropped");
+            rt_core::sleep(Duration::from_millis(50)).await;
+        }
+    });
+}
+
+#[test]
 fn notices_errors_scripts_and_transactions() {
     let Some(e) = env() else { return };
     block(async move {
