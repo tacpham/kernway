@@ -118,6 +118,7 @@ pub(crate) async fn serve_h2<T: Transport>(
     let Some((mut reader, mut writer)) = stream.upgrade() else { return };
     let limits = conn.limits.clone();
     let idle = conn.keep_alive.idle_timeout;
+    let head_timeout = conn.limits.head_timeout;
     let app = Rc::new(App { router, context, middlewares, static_files, conn, shutdown: shutdown.clone(), peer });
     let shared: Conn = Rc::new(RefCell::new(Shared {
         h2: kernway_h2::Connection::new(settings),
@@ -134,7 +135,40 @@ pub(crate) async fn serve_h2<T: Transport>(
                 return;
             }
             let mut buf = vec![0u8; READ_CHUNK];
+            // When the header block in progress began.
+            let mut block_started: Option<Instant> = None;
             loop {
+                // A header block sent a byte at a time is bounded like an
+                // HTTP/1.1 head: `head_timeout` from its start, then the
+                // connection is dropped.
+                let receiving = shared.borrow().h2.is_receiving_headers();
+                if !receiving {
+                    block_started = None;
+                } else {
+                    let since = *block_started.get_or_insert_with(Instant::now);
+                    let Some(left) = head_timeout.checked_sub(since.elapsed()).filter(|l| !l.is_zero()) else {
+                        let mut s = shared.borrow_mut();
+                        s.closed = true;
+                        s.wake_writer();
+                        s.wake_streams();
+                        return;
+                    };
+                    match rt_core::timeout(left, reader.read(&mut buf)).await {
+                        Ok(Ok(n)) if n > 0 => {
+                            if !receive(&shared, &app, &buf[..n]) {
+                                return;
+                            }
+                            continue;
+                        }
+                        Ok(_) => {}
+                        Err(_) => continue, // the deadline check above ends it
+                    }
+                    let mut s = shared.borrow_mut();
+                    s.closed = true;
+                    s.wake_writer();
+                    s.wake_streams();
+                    return;
+                }
                 // A connection with no stream open is idle: it gets the idle
                 // timeout, then is told to go away.
                 let quiet = shared.borrow().h2.open_streams() == 0;

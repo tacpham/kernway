@@ -916,6 +916,12 @@ impl Connection {
         }
     }
 
+    /// A header block has begun and not ended: the server should bound how
+    /// long it may take, as it bounds an HTTP/1.1 head.
+    pub fn is_receiving_headers(&self) -> bool {
+        self.block.is_some()
+    }
+
     /// Streams open, counting against the limit.
     pub fn open_streams(&self) -> usize {
         self.streams.len()

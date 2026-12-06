@@ -7,19 +7,47 @@ use kernway_core::request::Request;
 use kernway_core::response::Response;
 use kernway_h2::frame::{self, flag, kind, Head, PREFACE};
 use kernway_h2::hpack;
-use kernway_server::{KernwayApp, RequestScope, StatusCode};
+use kernway_server::{AppBuilder, KernwayApp, RequestScope, StatusCode};
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::time::Duration;
 
+/// Run the app `make` builds on a free port, and return the port.
+///
+/// A port found free can be taken by another test's socket before the
+/// server binds it; the server then fails with `AddrInUse`, and this tries
+/// another port.
+fn serve(make: fn(AppBuilder) -> AppBuilder) -> u16 {
+    for _ in 0..10 {
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let app = make(KernwayApp::builder().bind(&format!("127.0.0.1:{port}")).workers(1)).build();
+            let _ = tx.send(app.run_until_shutdown());
+        });
+        for _ in 0..200 {
+            if let Ok(ended) = rx.try_recv() {
+                eprintln!("port {port}: the server ended at start ({ended:?}); trying another");
+                break;
+            }
+            if TcpStream::connect(("127.0.0.1", port)).is_ok() {
+                // A bind that lost the race fails at once; give it the time to.
+                std::thread::sleep(Duration::from_millis(50));
+                if rx.try_recv().is_ok() {
+                    break;
+                }
+                return port;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    panic!("the server did not start");
+}
+
 fn start() -> u16 {
-    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-    std::thread::spawn(move || {
-        KernwayApp::builder()
-            .bind(&format!("127.0.0.1:{port}"))
-            .workers(1)
-            .get("/hello", |req: Request, _s: &RequestScope| {
+    serve(|b| {
+        b.get("/hello", |req: Request, _s: &RequestScope| {
                 let text = format!(
                     "hello {} {} q={} host={}",
                     req.version,
@@ -47,17 +75,7 @@ fn start() -> u16 {
                     }
                 }
             })
-            .build()
-            .run_until_shutdown()
-            .unwrap();
-    });
-    for _ in 0..200 {
-        if TcpStream::connect(("127.0.0.1", port)).is_ok() {
-            return port;
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    panic!("the server did not start");
+    })
 }
 
 /// What came back on one stream.
@@ -427,4 +445,36 @@ fn many_connections_with_many_streams_in_flight() {
     for t in threads {
         t.join().unwrap();
     }
+}
+
+/// A header block that never ends (CONTINUATION held open, a byte at a
+/// time) is bounded by `head_timeout`, as an HTTP/1.1 head is.
+#[test]
+fn a_header_block_left_open_is_cut_off_at_the_head_timeout() {
+    let port = serve(|b| {
+        b.limits(kernway_server::ServerLimits { head_timeout: Duration::from_millis(600), ..Default::default() })
+            .get("/", |_req: Request, _s: &RequestScope| async { Response::new(StatusCode::OK).body(b"ok".to_vec()) })
+    });
+    let mut c = Client::connect(port);
+    let mut block = Vec::new();
+    c.enc.encode([(&b":method"[..], &b"GET"[..]), (b":scheme", b"http"), (b":path", b"/")], &mut block);
+    // HEADERS without END_HEADERS, then a trickle of CONTINUATIONs.
+    let mut out = Vec::new();
+    frame::write_head(&mut out, block.len(), kind::HEADERS, flag::END_STREAM, 1);
+    out.extend_from_slice(&block);
+    c.sock.write_all(&out).unwrap();
+    let started = std::time::Instant::now();
+    let mut closed = false;
+    while started.elapsed() < Duration::from_secs(5) {
+        let mut cont = Vec::new();
+        frame::write_head(&mut cont, 1, kind::CONTINUATION, 0, 1);
+        cont.push(0x82); // ":method: GET" again, indexed: a byte of real block
+        if c.sock.write_all(&cont).is_err() {
+            closed = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(closed, "the connection was still open after {:?}", started.elapsed());
+    assert!(started.elapsed() < Duration::from_secs(3), "cut off late: {:?}", started.elapsed());
 }
