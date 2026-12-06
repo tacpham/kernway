@@ -478,3 +478,61 @@ fn a_header_block_left_open_is_cut_off_at_the_head_timeout() {
     assert!(closed, "the connection was still open after {:?}", started.elapsed());
     assert!(started.elapsed() < Duration::from_secs(3), "cut off late: {:?}", started.elapsed());
 }
+
+/// The limits HTTP/1.1 has hold for a stream too: a body trickled below
+/// `body_min_rate` gets 408, a handler past `request_timeout` gets 503, and
+/// the connection serves on.
+#[test]
+fn slow_bodies_and_stuck_handlers_are_bounded_per_stream() {
+    let port = serve(|b| {
+        b.limits(kernway_server::ServerLimits {
+            body_min_rate: 1000,
+            body_rate_grace: Duration::from_millis(300),
+            request_timeout: Some(Duration::from_millis(300)),
+            ..Default::default()
+        })
+        .post("/echo", |req: Request, _s: &RequestScope| {
+            let n = req.body.len();
+            async move { Response::new(StatusCode::OK).body(format!("{n}").into_bytes()) }
+        })
+        .get("/hang", |_req: Request, _s: &RequestScope| async { std::future::pending::<Response>().await })
+        .get("/hello", |_req: Request, _s: &RequestScope| async { Response::new(StatusCode::OK).body(b"hi".to_vec()) })
+    });
+    let mut c = Client::connect(port);
+    // Ten bytes every 50 ms: 200 B/s, a fifth of the floor.
+    let mut block = Vec::new();
+    c.enc.encode([(&b":method"[..], &b"POST"[..]), (b":scheme", b"http"), (b":path", b"/echo")], &mut block);
+    let mut out = Vec::new();
+    frame::write_headers(&mut out, 1, &block, false, 16_384);
+    c.sock.write_all(&out).unwrap();
+    let mut trickle = c.sock.try_clone().unwrap();
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stopped = stop.clone();
+    let sender = std::thread::spawn(move || {
+        for _ in 0..100 {
+            if stopped.load(std::sync::atomic::Ordering::Relaxed) {
+                return;
+            }
+            let mut data = Vec::new();
+            frame::write_data(&mut data, 1, &[b'x'; 10], false);
+            if trickle.write_all(&data).is_err() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    });
+    let started = std::time::Instant::now();
+    let a = c.answer(1);
+    assert_eq!(a.status(), "408", "{a:?}");
+    assert!(started.elapsed() < Duration::from_secs(3), "took {:?}", started.elapsed());
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    sender.join().unwrap();
+    // A handler that never returns.
+    let started = std::time::Instant::now();
+    c.request(3, "GET", "/hang", &[], None);
+    assert_eq!(c.answer(3).status(), "503");
+    assert!(started.elapsed() < Duration::from_secs(3));
+    // And the connection is still good.
+    c.request(5, "GET", "/hello", &[], None);
+    assert_eq!(c.answer(5).body, b"hi");
+}

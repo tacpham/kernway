@@ -472,6 +472,10 @@ async fn read_body(shared: &Conn, id: u32, request: &Request, conn: &ConnConfig)
         return Err(Some((StatusCode::PAYLOAD_TOO_LARGE, "upload exceeds the configured maximum".into())));
     }
     let idle = conn.keep_alive.idle_timeout;
+    // The same floor as HTTP/1.1: a body trickled slower than
+    // `body_min_rate` holds a stream (and its share of the window) for
+    // nothing.
+    let mut clock = crate::limits::BodyClock::start(&conn.limits);
     let mut memory: Vec<u8> = Vec::new();
     let mut spool: Option<(kernway_core::request::SpooledBody, std::fs::File)> = None;
     let mut total: u64 = 0;
@@ -492,6 +496,9 @@ async fn read_body(shared: &Conn, id: u32, request: &Request, conn: &ConnConfig)
         };
         let n = chunk.len();
         total += n as u64;
+        if !clock.record(n) {
+            return Err(Some((StatusCode(408), "the request body arrived too slowly".into())));
+        }
         if total > limits.max_upload_size {
             return Err(Some((StatusCode::PAYLOAD_TOO_LARGE, "upload exceeds the configured maximum".into())));
         }
