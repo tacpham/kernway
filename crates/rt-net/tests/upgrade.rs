@@ -106,11 +106,21 @@ fn ask(addr: SocketAddr) -> Option<u32> {
 
 /// One request: the whole answer, `"<pid> <release>"`.
 fn answer(addr: SocketAddr) -> Option<String> {
-    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).ok()?;
-    stream.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
+    try_answer(addr).ok()
+}
+
+/// One request, or what went wrong with it (for the failure message).
+fn try_answer(addr: SocketAddr) -> Result<String, String> {
+    let started = Instant::now();
+    let at = |what: &str, e: &dyn std::fmt::Display| format!("{what} after {:?}: {e}", started.elapsed());
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).map_err(|e| at("connect", &e))?;
+    stream.set_read_timeout(Some(Duration::from_secs(5))).map_err(|e| at("set timeout", &e))?;
     let mut text = String::new();
-    stream.read_to_string(&mut text).ok()?;
-    Some(text.trim().to_string())
+    stream.read_to_string(&mut text).map_err(|e| at("read", &e))?;
+    if text.trim().is_empty() {
+        return Err(at("read", &"closed with no answer"));
+    }
+    Ok(text.trim().to_string())
 }
 
 fn wait_serving(addr: SocketAddr) -> u32 {
@@ -158,7 +168,7 @@ fn stop_pid(pid: u32) {
 /// pid, and how many attempts failed.
 struct Load {
     stop: Arc<AtomicBool>,
-    threads: Vec<std::thread::JoinHandle<(Vec<u32>, usize)>>,
+    threads: Vec<std::thread::JoinHandle<(Vec<u32>, Vec<String>)>>,
 }
 
 impl Load {
@@ -168,11 +178,14 @@ impl Load {
             .map(|_| {
                 let stop = Arc::clone(&stop);
                 std::thread::spawn(move || {
-                    let (mut pids, mut failed) = (Vec::new(), 0);
+                    let (mut pids, mut failed) = (Vec::new(), Vec::new());
                     while !stop.load(Ordering::Relaxed) {
-                        match ask(addr) {
-                            Some(pid) => pids.push(pid),
-                            None => failed += 1,
+                        match try_answer(addr) {
+                            Ok(text) => match text.split_whitespace().next().and_then(|p| p.parse().ok()) {
+                                Some(pid) => pids.push(pid),
+                                None => failed.push(format!("unreadable answer {text:?}")),
+                            },
+                            Err(why) => failed.push(why),
                         }
                     }
                     (pids, failed)
@@ -182,13 +195,14 @@ impl Load {
         Self { stop, threads }
     }
 
-    fn finish(self) -> (Vec<u32>, usize) {
+    /// Every answer's pid, and what went wrong with each failed attempt.
+    fn finish(self) -> (Vec<u32>, Vec<String>) {
         self.stop.store(true, Ordering::Relaxed);
-        let (mut pids, mut failed) = (Vec::new(), 0);
+        let (mut pids, mut failed) = (Vec::new(), Vec::new());
         for thread in self.threads {
             let (p, f) = thread.join().unwrap();
             pids.extend(p);
-            failed += f;
+            failed.extend(f);
         }
         (pids, failed)
     }
@@ -213,7 +227,7 @@ fn an_upgrade_hands_the_port_over_without_losing_a_connection() {
     assert!(status.success(), "the old server exits cleanly: {status}");
     assert_ne!(new, old.id(), "the successor serves at the end");
     assert!(pids.contains(&old.id()), "the old server served before the upgrade");
-    assert_eq!(failed, 0, "{failed} of {} connections failed during the upgrade", pids.len() + failed);
+    assert!(failed.is_empty(), "{} of {} connections failed during the upgrade: {failed:?}", failed.len(), pids.len() + failed.len());
     let first_new = pids.iter().position(|&p| p == new).unwrap();
     assert!(pids.len() - first_new > 10, "the successor served a real share: {} answers", pids.len() - first_new);
 }
@@ -242,7 +256,7 @@ fn a_failed_upgrade_changes_nothing(how: &str) {
     let (pids, failed) = load.finish();
 
     assert!(old.try_wait().unwrap().is_none(), "the old server must keep running");
-    assert_eq!(failed, 0, "{failed} connections failed");
+    assert!(failed.is_empty(), "{} connections failed: {failed:?}", failed.len());
     assert!(pids.iter().all(|&p| p == old.id()), "only the old server answered");
     assert_eq!(ask(addr), Some(old.id()));
 

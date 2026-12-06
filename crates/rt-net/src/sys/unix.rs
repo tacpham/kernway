@@ -272,12 +272,23 @@ pub(super) fn pipe() -> io::Result<(std::fs::File, OwnedFd)> {
 /// Start `command` with `keep` still open in the child — and only in the
 /// child: they stay close-on-exec here, so no other process this one starts
 /// inherits them.
+///
+/// Nothing else reaches the child, even a descriptor this process has not yet
+/// marked close-on-exec: on macOS `accept` cannot set the flag atomically, so
+/// a connection another shard accepts while this forks would otherwise live
+/// on in the successor, and its client would wait for an end that never
+/// comes (seen: one connection in thousands, during an upgrade). So the child
+/// marks every descriptor above stderr close-on-exec before clearing the flag
+/// on `keep`.
 pub(super) fn spawn_keeping(command: &mut std::process::Command, keep: Vec<i32>) -> io::Result<std::process::Child> {
     use std::os::unix::process::CommandExt;
+    let limit = descriptor_limit();
     // SAFETY: runs in the forked child before exec, where only async-signal-
-    // safe calls are allowed; `fcntl` is one, and `keep` is only read.
+    // safe calls are allowed; `fcntl` and `syscall(close_range)` are, and
+    // `keep` is only read.
     unsafe {
         command.pre_exec(move || {
+            cloexec_from(3, limit);
             for &fd in &keep {
                 let flags = libc::fcntl(fd, libc::F_GETFD);
                 if flags < 0 || libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0 {
@@ -288,6 +299,41 @@ pub(super) fn spawn_keeping(command: &mut std::process::Command, keep: Vec<i32>)
         });
     }
     command.spawn()
+}
+
+/// One past the highest descriptor this process can hold (its soft
+/// `RLIMIT_NOFILE`, at most 1 << 20).
+fn descriptor_limit() -> i32 {
+    let mut lim = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    // SAFETY: `lim` is a valid out-parameter.
+    let cur = if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) } == 0 { lim.rlim_cur } else { 1 << 16 };
+    i32::try_from(cur.min(1 << 20)).unwrap_or(1 << 20)
+}
+
+/// Mark every descriptor from `first` up close-on-exec. Async-signal-safe.
+///
+/// # Safety
+/// Only for a forked child before exec, or a process that means every
+/// descriptor from `first` up to close at its next exec.
+unsafe fn cloexec_from(first: i32, limit: i32) {
+    #[cfg(target_os = "linux")]
+    {
+        // One call where the kernel has it (5.11+).
+        // SAFETY: flags only change; no descriptor is closed.
+        #[allow(clippy::cast_sign_loss)] // `first` is a small positive number
+        let r = unsafe { libc::syscall(libc::SYS_close_range, first as libc::c_uint, libc::c_uint::MAX, libc::CLOSE_RANGE_CLOEXEC) };
+        if r == 0 {
+            return;
+        }
+    }
+    for fd in first..limit {
+        // SAFETY: on a closed descriptor these fail with EBADF and change nothing.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        if flags >= 0 && flags & libc::FD_CLOEXEC == 0 {
+            // SAFETY: as above.
+            unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) };
+        }
+    }
 }
 
 pub(super) fn parent_pid() -> u32 {

@@ -172,4 +172,40 @@ mod tests {
             assert_ne!(flags & libc::FD_CLOEXEC, 0, "FD_CLOEXEC must be set");
         }
     }
+
+    /// A successor gets the descriptors it is handed and nothing else, even
+    /// one not marked close-on-exec — on macOS an accepted connection is
+    /// that, for a moment, and one that lived on in the successor kept its
+    /// client waiting for an end that never came.
+    #[cfg(unix)]
+    #[test]
+    fn a_successor_inherits_only_what_it_is_handed() {
+        use std::io::Read;
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        let pipe = || {
+            let mut fds = [0; 2];
+            // SAFETY: `fds` is a valid out-parameter; plain `pipe` leaves both
+            // ends without close-on-exec, as a just-accepted socket is.
+            assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+            // SAFETY: both were just created and are owned here alone.
+            unsafe { (std::fs::File::from(OwnedFd::from_raw_fd(fds[0])), OwnedFd::from_raw_fd(fds[1])) }
+        };
+        let (mut stray_read, stray_write) = pipe();
+        let (mut kept_read, kept_write) = pipe();
+        let mut child = spawn_keeping(std::process::Command::new("sleep").arg("2"), vec![kept_write.as_raw_fd()]).unwrap();
+        drop((stray_write, kept_write));
+        // The stray write end was ours alone: closing it ends the pipe now.
+        let started = std::time::Instant::now();
+        let mut buf = Vec::new();
+        stray_read.read_to_end(&mut buf).unwrap();
+        let ended_in = started.elapsed();
+        // The kept one lives on in the child, as a handed-over socket must.
+        // SAFETY: only sets a flag on a descriptor owned above.
+        unsafe { libc::fcntl(kept_read.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) };
+        let kept_still_open = kept_read.read(&mut [0; 1]).is_err();
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(ended_in < std::time::Duration::from_secs(1), "a descriptor not handed over lived on in the child ({ended_in:?})");
+        assert!(kept_still_open, "a handed-over descriptor did not reach the child");
+    }
 }
