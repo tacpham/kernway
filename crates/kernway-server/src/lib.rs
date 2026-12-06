@@ -118,7 +118,7 @@ pub use kernway_core::request::Request;
 pub use kernway_core::response::Response;
 // The role check `#[require_role]` compiles to (reads the SecurityContext the auth
 // middleware put in the scope, KEP-0005) and the 401/403 responses.
-pub use app::{forbidden, role_allowed, unauthorized};
+pub use app::{forbidden, role_allowed, scheduled_cron, unauthorized};
 
 #[doc(inline)]
 pub use static_serve::serve_file;

@@ -133,6 +133,6 @@ Quartz (misfire policies — not adopted: no catch-up).
 
 ## Future possibilities
 
-- A `#[scheduled]` attribute that registers through the same builder call.
+- ~~A `#[scheduled]` attribute that registers through the same builder call.~~ Done: `#[scheduled(cron = .., zone = ..)]` / `#[scheduled(every = "30s")]` on a method of a `#[controller]` impl, mounted by `controller(..)`.
 - ~~Job metrics (runs, failures, duration) through `kernway-metrics`.~~ Done: `Scheduler::metrics` (feature `metrics`), turned on by kernway-server's `.metrics(path)`.
 - Catch-up policies per job.

@@ -471,6 +471,21 @@ pub fn inject(args: TokenStream, input: TokenStream) -> TokenStream {
 /// `async fn name(&self, req: Request) -> Response`; `#[require_role("ROLE")]` on it
 /// guards the route (403 when the request's `SecurityContext` lacks the role).
 ///
+/// A method marked `#[scheduled(..)]` is a scheduled job ([KEP-0012]) mounted
+/// by the same `controller(..)` call: `async fn name(&self) -> Result<(), String>`,
+/// run once per process on shard 0.
+///
+/// - `#[scheduled(cron = "0 2 * * *")]` — a cron expression, in UTC;
+/// - `#[scheduled(cron = "0 2 * * *", zone = "America/Phoenix")]` — in an IANA zone;
+/// - `#[scheduled(every = "30s")]` — fixed rate (`ms`, `s`, `m`, `h`, `d`);
+/// - `name = "close-day"` — the job's name in logs and metrics (default: the
+///   method's name).
+///
+/// A bad cron expression or an unknown zone panics when the controller is
+/// mounted, naming the method — at startup, not at the first run.
+///
+/// [KEP-0012]: https://github.com/tacpham/kernway/blob/main/docs/kep/0012-scheduled-jobs.md
+///
 /// ```rust,ignore
 /// #[controller("/users")]
 /// impl UserController {
@@ -518,10 +533,18 @@ fn controller_impl(args: &str, mut item_impl: ItemImpl) -> TokenStream {
         let ImplItem::Fn(method) = item else { continue };
         let route = extract_route(&method.attrs);
         let role = extract_role(&method.attrs);
+        let scheduled = method.attrs.iter().find(|a| a.path().is_ident("scheduled")).cloned();
         // Strip the helper attributes so they do not re-expand on the output.
-        method
-            .attrs
-            .retain(|a| !a.path().is_ident("route") && !a.path().is_ident("require_role"));
+        method.attrs.retain(|a| {
+            !a.path().is_ident("route") && !a.path().is_ident("require_role") && !a.path().is_ident("scheduled")
+        });
+        if let Some(attr) = scheduled {
+            match scheduled_registration(&self_ty, method, &attr) {
+                Ok(tokens) => registrations.push(tokens),
+                Err(e) => return e.to_compile_error().into(),
+            }
+            continue;
+        }
 
         let Some((http, path)) = route else { continue };
         let name = method.sig.ident.clone();
@@ -652,6 +675,89 @@ fn route_registration(
     })
 }
 
+/// One `#[scheduled(..)]` method → `.schedule(..)` or `.every(..)` on the builder.
+fn scheduled_registration(
+    self_ty: &Type,
+    method: &syn::ImplItemFn,
+    attr: &Attribute,
+) -> Result<TokenStream2, syn::Error> {
+    let ident = &method.sig.ident;
+    if method.sig.asyncness.is_none() {
+        return Err(syn::Error::new_spanned(&method.sig, "#[scheduled] methods are `async fn name(&self) -> Result<(), String>`"));
+    }
+    if method.sig.inputs.len() != 1 || !matches!(method.sig.inputs.first(), Some(FnArg::Receiver(_))) {
+        return Err(syn::Error::new_spanned(&method.sig.inputs, "#[scheduled] methods take only `&self`"));
+    }
+    let args = attr.parse_args_with(Punctuated::<syn::MetaNameValue, Comma>::parse_terminated)?;
+    let (mut cron, mut zone, mut every, mut name) = (None, None, None, None);
+    for arg in &args {
+        let key = arg.path.get_ident().map(ToString::to_string).unwrap_or_default();
+        let Expr::Lit(syn::ExprLit { lit: Lit::Str(value), .. }) = &arg.value else {
+            return Err(syn::Error::new_spanned(&arg.value, "expected a string"));
+        };
+        let slot = match key.as_str() {
+            "cron" => &mut cron,
+            "zone" => &mut zone,
+            "every" => &mut every,
+            "name" => &mut name,
+            _ => return Err(syn::Error::new_spanned(&arg.path, "expected cron, zone, every or name")),
+        };
+        *slot = Some(value.clone());
+    }
+    let job = name.map_or_else(|| ident.to_string(), |n| n.value());
+    let call = quote! {
+        {
+            let __this = ::std::sync::Arc::clone(&self);
+            move || {
+                let __this = ::std::sync::Arc::clone(&__this);
+                async move { __this.#ident().await }
+            }
+        }
+    };
+    let what = format!("#[scheduled] on {}::{ident}", quote!(#self_ty));
+    match (cron, every) {
+        (Some(cron), None) => {
+            let zone = match zone {
+                Some(z) => quote! { ::std::option::Option::Some(#z) },
+                None => quote! { ::std::option::Option::None },
+            };
+            Ok(quote! {
+                __app = __app.schedule(#job, ::kernway_server::scheduled_cron(#what, #cron, #zone), #call);
+            })
+        }
+        (None, Some(every)) => {
+            if let Some(zone) = zone {
+                return Err(syn::Error::new_spanned(zone, "`zone` goes with `cron`; `every` counts from the Unix epoch"));
+            }
+            let millis = parse_period(&every.value()).map_err(|e| syn::Error::new_spanned(&every, e))?;
+            Ok(quote! {
+                __app = __app.every(#job, ::std::time::Duration::from_millis(#millis), #call);
+            })
+        }
+        _ => Err(syn::Error::new_spanned(attr, "#[scheduled] needs either `cron = \"..\"` or `every = \"..\"`")),
+    }
+}
+
+/// `"500ms"`, `"30s"`, `"5m"`, `"2h"`, `"1d"` → milliseconds.
+fn parse_period(text: &str) -> Result<u64, String> {
+    let text = text.trim();
+    let split = text.find(|c: char| !c.is_ascii_digit()).unwrap_or(text.len());
+    let (number, unit) = text.split_at(split);
+    let n: u64 = number.parse().map_err(|_| format!("{text:?}: expected a number and a unit, as in \"30s\""))?;
+    let scale = match unit {
+        "ms" => 1,
+        "s" => 1_000,
+        "m" => 60_000,
+        "h" => 3_600_000,
+        "d" => 86_400_000,
+        _ => return Err(format!("{text:?}: the unit is one of ms, s, m, h, d")),
+    };
+    match n.checked_mul(scale) {
+        Some(0) | None => Err(format!("{text:?}: the period must be above zero and fit in u64 milliseconds")),
+        Some(ms) => Ok(ms),
+    }
+}
+
 /// Whether a parameter type is the raw `Request` (passed by move, not extracted).
 fn is_request_type(ty: &Type) -> bool {
     matches!(ty, Type::Path(tp) if tp.path.segments.last().is_some_and(|s| s.ident == "Request"))
@@ -681,6 +787,19 @@ fn extract_route(attrs: &[Attribute]) -> Option<(String, String)> {
 fn extract_role(attrs: &[Attribute]) -> Option<String> {
     let attr = attrs.iter().find(|a| a.path().is_ident("require_role"))?;
     attr.parse_args::<LitStr>().ok().map(|lit| lit.value())
+}
+
+/// A scheduled job — read by `#[controller]` on a method of its `impl` block
+/// (see [`macro@controller`]). Anywhere else it is an error: there is no
+/// builder for it to register with.
+#[proc_macro_attribute]
+pub fn scheduled(_args: TokenStream, input: TokenStream) -> TokenStream {
+    let item = TokenStream2::from(input);
+    quote! {
+        ::std::compile_error!("#[scheduled] works on a method of a #[controller] impl block");
+        #item
+    }
+    .into()
 }
 
 /// HTTP route handler.

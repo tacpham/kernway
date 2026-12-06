@@ -233,7 +233,7 @@ struct OrderService {
 | `@Scope("prototype")` | `fn() -> T` factory function |
 | `@Lazy` | Not supported yet (v1.0+) |
 | `ApplicationEvent` / `@EventListener` | Not supported yet (v1.0+) |
-| `@Scheduled` | Not supported yet (v1.0+) |
+| `@Scheduled` | `#[scheduled(cron = "...")]` / `#[scheduled(every = "30s")]` on a `#[controller]` method, or `AppBuilder::schedule` / `every` |
 | Spring Security filter chain | `Layer` trait + middleware builder |
 | `MockMvc` | `TestApp` + `.get()` `.post()` |
 

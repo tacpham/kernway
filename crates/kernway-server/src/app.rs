@@ -999,6 +999,23 @@ pub fn role_allowed(scope: &RequestScope, role: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// The schedule a `#[scheduled(cron = .., zone = ..)]` method runs on — what
+/// the attribute compiles to. No zone is UTC.
+///
+/// # Panics
+/// On a bad expression or an unknown zone, naming `what` (the method): a
+/// controller with a schedule that can never run must not start.
+#[doc(hidden)]
+#[must_use]
+pub fn scheduled_cron(what: &str, cron: &str, zone: Option<&str>) -> kernway_scheduler::CronSchedule {
+    let cron = kernway_scheduler::Cron::parse(cron).unwrap_or_else(|e| panic!("{what}: {e}"));
+    let zone = match zone {
+        Some(name) => kernway_scheduler::Zone::named(name).unwrap_or_else(|e| panic!("{what}: {e}")),
+        None => kernway_scheduler::Zone::Utc,
+    };
+    cron.in_zone(zone)
+}
+
 /// The `403` a failed `#[require_role]` returns — RFC 7807, no detail leaked.
 #[must_use]
 pub fn forbidden() -> Response {

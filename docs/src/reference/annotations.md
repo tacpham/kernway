@@ -63,6 +63,7 @@ async fn export() -> Csv<Vec<User>> { }    // → CSV   (custom)
 | `#[default_impl]` | `@ConditionalOnMissingBean` | ❌ | ❌ | Overridable default |
 | `#[qualifier("name")]` | `@Qualifier` | ❌ | ❌ | Select a specific bean |
 | `#[route(METHOD, path)]` | `@GetMapping` / `@PostMapping` / ... | `Router::route` | `web::get()` | Route handler |
+| `#[scheduled(...)]` | `@Scheduled` | ❌ | ❌ | Scheduled job |
 | `#[transactional]` | `@Transactional` | ❌ | ❌ | DB transaction |
 | `#[require_role("R")]` | `@PreAuthorize("hasRole('R')")` | ❌ | ❌ | Authorization |
 | `#[validated]` | `@Validated` / `@Valid` | ❌ | ❌ | Input validation |
@@ -233,6 +234,25 @@ struct ReportService {
 - Equivalent to: `@GetMapping`, `@PostMapping`, `@PutMapping`, `@DeleteMapping`, `@PatchMapping`
 - Path param: `{id}` → `Path<u64>`
 - Wildcard: `{*rest}` → catch-all
+
+#### `#[scheduled(...)]`
+
+```rust
+#[controller("/reports")]
+impl Reports {
+    #[scheduled(cron = "0 2 * * *", zone = "America/Phoenix")]
+    async fn close_day(&self) -> Result<(), String> { /* ... */ Ok(()) }
+
+    #[scheduled(every = "30s", name = "retry-webhooks")]
+    async fn retry(&self) -> Result<(), String> { /* ... */ Ok(()) }
+}
+```
+
+- A scheduled job ([KEP-0012](https://github.com/tacpham/kernway/blob/main/docs/kep/0012-scheduled-jobs.md)) on a method of a `#[controller]` impl, mounted by the same `controller(..)` call as its routes
+- Equivalent to: `@Scheduled(cron = ..., zone = ...)`, `@Scheduled(fixedRate = ...)`
+- `cron` takes 5 or 6 fields and `L`, `W`, `#`; no `zone` is UTC; `every` takes `ms`, `s`, `m`, `h`, `d`
+- Runs once per process (shard 0); with `AppBuilder::job_lock`, once across instances
+- A bad expression or unknown zone panics at startup, naming the method
 
 ---
 
