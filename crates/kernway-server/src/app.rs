@@ -77,6 +77,70 @@ pub struct UploadConfig {
     pub temp_dir: std::path::PathBuf,
 }
 
+/// Which [`UploadConfig`] fields the builder set: those win over the config.
+#[derive(Debug, Clone, Copy, Default)]
+struct UploadSet {
+    max_inmemory_body: bool,
+    max_upload_size: bool,
+    temp_dir: bool,
+}
+
+impl UploadConfig {
+    /// Fill the fields the builder did not set from `server.upload.*`:
+    ///
+    /// ```properties
+    /// # sizes: bytes, or with KB / MB / GB (1024-based, as Spring's DataSize)
+    /// server.upload.max_inmemory_body=1MB
+    /// server.upload.max_upload_size=4GB
+    /// server.upload.temp_dir=/srv/uploads/tmp
+    /// ```
+    ///
+    /// A value that is not a size is logged and ignored, as `server.limits.*` are.
+    fn apply_config(&mut self, config: &Config, set: UploadSet) {
+        let size = |key: &str| {
+            let raw = config.get_str(key)?;
+            let parsed = parse_size(raw);
+            if parsed.is_none() {
+                kernway_log::warn!(target: "kernway_server", "ignoring {key}={raw}: not a size (use 1048576, 512KB, 10MB, 4GB)");
+            }
+            parsed
+        };
+        if !set.max_inmemory_body {
+            if let Some(n) = size("server.upload.max_inmemory_body") {
+                self.max_inmemory_body = usize::try_from(n).unwrap_or(usize::MAX);
+            }
+        }
+        if !set.max_upload_size {
+            if let Some(n) = size("server.upload.max_upload_size") {
+                self.max_upload_size = n;
+            }
+        }
+        if !set.temp_dir {
+            if let Some(dir) = config.get_str("server.upload.temp_dir").map(str::trim).filter(|d| !d.is_empty()) {
+                self.temp_dir = dir.into();
+            }
+        }
+    }
+}
+
+/// `"1048576"`, `"512KB"`, `"10MB"`, `"4GB"` (also `K`/`M`/`G`, `KiB`/`MiB`/`GiB`,
+/// any case; 1024-based) as bytes. `None` for anything else, or on overflow.
+fn parse_size(raw: &str) -> Option<u64> {
+    let raw = raw.trim();
+    let split = raw.find(|c: char| !c.is_ascii_digit()).unwrap_or(raw.len());
+    let (digits, unit) = raw.split_at(split);
+    let n: u64 = digits.parse().ok()?;
+    let shift = match unit.trim().to_ascii_lowercase().as_str() {
+        "" | "b" => 0,
+        "k" | "kb" | "kib" => 10,
+        "m" | "mb" | "mib" => 20,
+        "g" | "gb" | "gib" => 30,
+        "t" | "tb" | "tib" => 40,
+        _ => return None,
+    };
+    n.checked_mul(1u64 << shift)
+}
+
 impl Default for UploadConfig {
     fn default() -> Self {
         Self {
@@ -102,6 +166,8 @@ pub struct AppBuilder {
     precompressed: bool,
     file_chunk: usize,
     upload: UploadConfig,
+    /// Upload settings set on the builder; the rest come from `server.upload.*`.
+    upload_set: UploadSet,
     shards: Option<usize>,
     pin_shards: Option<bool>,
     /// Set with `io_backend`; otherwise read from `server.io_backend` at `build`.
@@ -172,6 +238,7 @@ impl AppBuilder {
             precompressed: false,
             file_chunk: FILE_CHUNK,
             upload: UploadConfig::default(),
+            upload_set: UploadSet::default(),
             shards: None,
             pin_shards: None,
             io_backend: None,
@@ -563,22 +630,27 @@ impl AppBuilder {
     /// stream to a temp file instead (reached via `UploadFile`/`Multipart`), so memory
     /// stays O(chunk) for large uploads. Raise it if your handlers routinely take larger
     /// in-memory bodies (e.g. big JSON); lower it to push more uploads straight to disk.
+    /// Config: `server.upload.max_inmemory_body` (`1MB`); this call wins over it.
     pub fn max_inmemory_body(mut self, bytes: usize) -> Self {
         self.upload.max_inmemory_body = bytes;
+        self.upload_set.max_inmemory_body = true;
         self
     }
 
     /// Hard ceiling on a request body, in bytes (default 4 GiB). A larger body is refused
     /// with `413 Payload Too Large` before any of it is spooled — the backstop against a
     /// disk-filling upload. Size it to your largest legitimate upload.
+    /// Config: `server.upload.max_upload_size` (`4GB`); this call wins over it.
     pub fn max_upload_size(mut self, bytes: u64) -> Self {
         self.upload.max_upload_size = bytes;
+        self.upload_set.max_upload_size = true;
         self
     }
 
     /// Directory for spooled upload temp files (default [`std::env::temp_dir`]). Point it
     /// at the same filesystem as your final storage so `UploadFile::persist` can rename
-    /// rather than copy across devices.
+    /// rather than copy across devices. Config: `server.upload.temp_dir`; this call
+    /// wins over it.
     ///
     /// Files are created owner-only (0600) under names nothing else holds. On Linux
     /// the server keeps a few files of finished uploads here for the next ones to
@@ -591,6 +663,7 @@ impl AppBuilder {
     /// the server stops.
     pub fn upload_temp_dir(mut self, dir: impl Into<std::path::PathBuf>) -> Self {
         self.upload.temp_dir = dir.into();
+        self.upload_set.temp_dir = true;
         self
     }
 
@@ -690,6 +763,7 @@ impl AppBuilder {
             .limits
             .take()
             .unwrap_or_else(|| ServerLimits::from_config(&config));
+        self.upload.apply_config(&config, self.upload_set);
         let pin_shards = self
             .pin_shards
             // Pin each shard's thread to one CPU core (`true` / `false`, default false).
@@ -1326,6 +1400,38 @@ mod tests {
 
     fn get(path: &str) -> Request {
         Request::new("GET", path)
+    }
+
+    #[test]
+    fn upload_settings_come_from_server_upload_unless_the_builder_set_them() {
+        let config = |text: &str| Config::builder().parse(text).build();
+        let text = "server.upload.max_inmemory_body = 64KB\nserver.upload.max_upload_size = 10mb\nserver.upload.temp_dir = /srv/up";
+        let app = KernwayApp::builder().config(config(text)).build();
+        let u = &app.conn.upload;
+        assert_eq!((u.max_inmemory_body, u.max_upload_size), (64 * 1024, 10 * 1024 * 1024));
+        assert_eq!(u.temp_dir, std::path::PathBuf::from("/srv/up"));
+
+        // What the builder set wins; the rest still come from the config.
+        let app = KernwayApp::builder().max_upload_size(7).upload_temp_dir("/elsewhere").config(config(text)).build();
+        let u = &app.conn.upload;
+        assert_eq!((u.max_inmemory_body, u.max_upload_size), (64 * 1024, 7));
+        assert_eq!(u.temp_dir, std::path::PathBuf::from("/elsewhere"));
+
+        // A value that is not a size is ignored: the default stays.
+        let app = KernwayApp::builder().config(config("server.upload.max_upload_size = lots")).build();
+        assert_eq!(app.conn.upload.max_upload_size, UploadConfig::default().max_upload_size);
+    }
+
+    #[test]
+    fn sizes_read_as_spring_reads_them() {
+        assert_eq!(parse_size("1048576"), Some(1_048_576));
+        assert_eq!(parse_size(" 512KB "), Some(512 * 1024));
+        assert_eq!(parse_size("10MB"), Some(10 << 20));
+        assert_eq!(parse_size("4gib"), Some(4 << 30));
+        assert_eq!(parse_size("2 M"), Some(2 << 20));
+        for bad in ["", "MB", "1.5MB", "-1", "10XB", "99999999999999999999TB"] {
+            assert_eq!(parse_size(bad), None, "{bad:?}");
+        }
     }
 
     #[test]
