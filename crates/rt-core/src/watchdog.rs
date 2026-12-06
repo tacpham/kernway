@@ -202,8 +202,12 @@ fn check(seen: &mut Vec<Seen>, now: Instant, threshold: Duration, report: fn(&Sl
             s.last = now;
             return true;
         }
-        // The counter moved: the poll seen last time has ended.
-        if was_in_poll && running >= threshold {
+        // The counter moved: the poll seen last time has ended. It ran at
+        // least `last - since`: when a single sample saw it (`last == since`,
+        // the watchdog held off the CPU across its whole span), nothing shows
+        // it was slow, and a quick poll that a late sample happened to catch
+        // would be reported as long as the watchdog's own delay.
+        if was_in_poll && s.last > s.since && running >= threshold {
             report(&SlowPoll {
                 thread: beat.thread.clone(),
                 duration: running,
@@ -249,5 +253,39 @@ mod tests {
         assert!(reports[0].finished && reports[0].thread == "gone-shard");
         assert_eq!(reports[0].duration, ms(180), "the last sample that saw it running");
         assert_eq!(reports[0].resolution, ms(720), "it may have run until the sample that found it gone");
+    }
+
+    static SEEN_ONCE: Mutex<Vec<SlowPoll>> = Mutex::new(Vec::new());
+
+    fn record_seen_once(p: &SlowPoll) {
+        SEEN_ONCE.lock().unwrap().push(p.clone());
+    }
+
+    /// A late sample (the watchdog held off the CPU) catches a poll once and
+    /// finds it over by the next: nothing shows it was slow, so it is not
+    /// reported. Seen running at two samples, it is.
+    #[test]
+    fn a_poll_seen_by_one_late_sample_only_is_not_reported_as_slow() {
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        let beat = Arc::new(Beat { epoch: AtomicU64::new(1), thread: "busy-shard".into() });
+        let mut seen = vec![Seen { beat: Arc::downgrade(&beat), epoch: 1, since: t0, before: t0, last: t0, reported_hang: false, thread: "busy-shard".into() }];
+        // A poll starts; one sample finds it…
+        beat.epoch.store(2, Ordering::Relaxed);
+        check(&mut seen, t0 + ms(25), ms(50), record_seen_once);
+        // …and the next comes 148ms late, to find the executor moved on.
+        beat.epoch.store(5, Ordering::Relaxed);
+        check(&mut seen, t0 + ms(173), ms(50), record_seen_once);
+        assert!(SEEN_ONCE.lock().unwrap().is_empty(), "{:?}", SEEN_ONCE.lock().unwrap());
+        // A poll seen at two samples and gone at a third is reported.
+        beat.epoch.store(6, Ordering::Relaxed);
+        check(&mut seen, t0 + ms(198), ms(50), record_seen_once);
+        check(&mut seen, t0 + ms(223), ms(50), record_seen_once);
+        check(&mut seen, t0 + ms(248), ms(50), record_seen_once);
+        beat.epoch.store(7, Ordering::Relaxed);
+        check(&mut seen, t0 + ms(273), ms(50), record_seen_once);
+        let reports = SEEN_ONCE.lock().unwrap().clone();
+        assert_eq!(reports.len(), 1, "{reports:?}");
+        assert_eq!(reports[0].duration, ms(75));
     }
 }
