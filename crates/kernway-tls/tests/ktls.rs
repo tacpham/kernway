@@ -223,19 +223,38 @@ fn a_session_holding_part_of_a_record_is_kept_in_user_space() {
 }
 
 /// The server's case: requests and responses over rustls first (an upload
-/// among them), then the move, then a file by sendfile and more requests.
+/// among them), then the move right after a response head written by
+/// rustls, a file by sendfile, and more requests — for every version and
+/// cipher the kernel runs.
 #[test]
 fn a_session_moves_mid_connection_after_rustls_carried_it() {
     let support = rt_net::ktls::probe();
-    if !support.has(Version::Tls13, Cipher::Aes128Gcm) {
+    if !support.any() {
         return;
     }
     let id = identity();
     let config = server_config(ServerIdentity { cert_pem: &id.cert_pem, key_pem: &id.key_pem, client_ca_pem: None }, &[]).unwrap();
+    let dir = std::env::temp_dir().join(format!("kw-ktls-mid-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("body");
+    std::fs::write(&file, pattern(FILE_LEN)).unwrap();
+    for version in [Version::Tls13, Version::Tls12] {
+        for cipher in [Cipher::Aes128Gcm, Cipher::Aes256Gcm, Cipher::Chacha20Poly1305] {
+            if !support.has(version, cipher) {
+                continue;
+            }
+            mid_connection(&id, Arc::clone(&config), version, cipher, &file);
+        }
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+fn mid_connection(id: &Identity, config: Arc<rustls::ServerConfig>, version: Version, cipher: Cipher, file: &std::path::Path) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let upload = pattern(2 << 20);
     let want = upload.len();
+    let path = file.to_path_buf();
     let server = std::thread::spawn(move || -> Result<(), String> {
         let (tcp, _) = listener.accept().unwrap();
         rt_core::Executor::new().unwrap().block_on(async move {
@@ -245,17 +264,29 @@ fn a_session_moves_mid_connection_after_rustls_carried_it() {
             while got < want {
                 got += tls.read(&mut buf).await.map_err(|e| e.to_string())?;
             }
-            tls.write_all(b"uploaded").await.map_err(|e| e.to_string())?;
+            tls.write_all(b"head").await.map_err(|e| e.to_string())?;
             let mut k = match tls.into_kernel() {
                 Ok(k) => k,
                 Err(IntoKernel::Kept(_)) => return Err("kept".into()),
                 Err(IntoKernel::Lost(e)) => return Err(format!("lost: {e}")),
             };
-            k.write_all(b"moved").await.map_err(|e| format!("kernel write: {e}"))?;
+            let f = std::fs::File::open(&path).map_err(|e| e.to_string())?;
+            let mut sent = 0;
+            while sent < FILE_LEN {
+                let n = k.send_file(&f, sent as u64, FILE_LEN - sent).await.map_err(|e| format!("kernel sendfile: {e}"))?;
+                if n == 0 {
+                    return Err(format!("kernel sendfile sent 0 at {sent}"));
+                }
+                sent += n;
+            }
             let mut four = [0u8; 4];
             let mut n = 0;
             while n < 4 {
-                n += k.read(&mut four[n..]).await.map_err(|e| format!("kernel read: {e}"))?;
+                let r = k.read(&mut four[n..]).await.map_err(|e| format!("kernel read: {e}"))?;
+                if r == 0 {
+                    return Err(format!("kernel read: end of stream after {n}"));
+                }
+                n += r;
             }
             assert_eq!(&four, b"next");
             k.write_all(b"done").await.map_err(|e| format!("kernel write: {e}"))?;
@@ -265,23 +296,22 @@ fn a_session_moves_mid_connection_after_rustls_carried_it() {
     });
     let tcp = TcpStream::connect(addr).unwrap();
     tcp.set_read_timeout(Some(std::time::Duration::from_secs(10))).unwrap();
-    let conn = ClientConnection::new(client(&id, Version::Tls13, Cipher::Aes128Gcm), "localhost".try_into().unwrap()).unwrap();
+    let conn = ClientConnection::new(client(id, version, cipher), "localhost".try_into().unwrap()).unwrap();
     let mut c = StreamOwned::new(conn, tcp);
     c.write_all(&upload).unwrap();
     c.flush().unwrap();
-    let mut got = [0u8; 8];
-    c.read_exact(&mut got).unwrap();
-    assert_eq!(&got, b"uploaded");
-    let mut moved = [0u8; 5];
-    if let Err(e) = c.read_exact(&mut moved) {
-        panic!("client: {e}; server: {:?}", server.join().unwrap());
+    let mut want_body = b"head".to_vec();
+    want_body.extend(pattern(FILE_LEN));
+    let mut got = vec![0u8; want_body.len()];
+    if let Err(e) = c.read_exact(&mut got) {
+        panic!("{version:?} {cipher:?} client: {e}; server: {:?}", server.join().unwrap());
     }
-    assert_eq!(&moved, b"moved");
+    assert!(got == want_body, "{version:?} {cipher:?}: the bytes differ");
     c.write_all(b"next").unwrap();
     c.flush().unwrap();
     let mut done = [0u8; 4];
     let r = c.read_exact(&mut done);
-    assert_eq!(server.join().unwrap(), Ok(()), "server side");
+    assert_eq!(server.join().unwrap(), Ok(()), "{version:?} {cipher:?} server side");
     r.unwrap();
     assert_eq!(&done, b"done");
 }

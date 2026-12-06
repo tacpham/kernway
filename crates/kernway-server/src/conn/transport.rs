@@ -215,10 +215,12 @@ mod kernel_tls {
             let Session::User(user) = std::mem::replace(&mut self.0, Session::Lost) else { return Ok(()) };
             match user.into_kernel() {
                 Ok(kernel) => {
+                    kernway_log::warn!(target: "kernway_server", "kTLS diag: moved");
                     self.0 = Session::Kernel(kernel);
                     Ok(())
                 }
                 Err(IntoKernel::Kept(user)) => {
+                    kernway_log::warn!(target: "kernway_server", "kTLS diag: kept");
                     self.0 = Session::User(user);
                     Ok(())
                 }
@@ -234,7 +236,13 @@ mod kernel_tls {
         async fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
             match &mut self.0 {
                 Session::User(s) => s.read(buf).await,
-                Session::Kernel(s) => s.read(buf).await,
+                Session::Kernel(s) => {
+                    let r = s.read(buf).await;
+                    if !matches!(r, Ok(n) if n > 0) {
+                        kernway_log::warn!(target: "kernway_server", "kTLS diag: kernel read {r:?}");
+                    }
+                    r
+                }
                 Session::Lost => Err(lost()),
             }
         }
@@ -268,7 +276,10 @@ mod kernel_tls {
                         kernway_log::warn!(target: "kernway_server", "sendfile over kernel TLS failed: {e} ({:?})", e.raw_os_error());
                         Err(e)
                     }
-                    ok => ok.map(Some),
+                    ok => {
+                        kernway_log::warn!(target: "kernway_server", "kTLS diag: sendfile {ok:?} of {len} at {offset}");
+                        ok.map(Some)
+                    }
                 },
                 Session::Lost => Err(lost()),
             }
