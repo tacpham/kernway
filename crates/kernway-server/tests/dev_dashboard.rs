@@ -8,6 +8,7 @@ use kernway_server::{KernwayApp, Request, RequestScope, Response, StatusCode};
 fn app() -> TestClient {
     std::env::set_var("KW_DEV", "1");
     KernwayApp::builder()
+        .health_endpoints("/livez", "/readyz")
         .get("/orders/{id}", |_req: Request, _s: &RequestScope| async { Response::new(StatusCode::OK) })
         .dev_panel("queue", "Work <queue>", |req: Request| async move {
             if req.method == "POST" {
@@ -29,6 +30,7 @@ fn the_dashboard_lists_panels_and_routes() {
     let html = home.text();
     assert!(html.contains("<a href=\"/__kernway/queue\">Work &lt;queue&gt;</a>"), "{html}");
     assert!(html.contains("<code>/orders/{id}</code>"), "{html}");
+    assert!(html.contains("<code>/readyz</code>"), "health checks too: {html}");
     assert!(!html.contains("<code>/__kernway/reload</code>"), "its own routes are not listed");
     assert!(html.contains("/__kernway/reload.js"), "and it reloads like any dev page");
 

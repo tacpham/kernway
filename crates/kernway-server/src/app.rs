@@ -746,6 +746,7 @@ impl AppBuilder {
             (Some(sf), true) => Some(Arc::new((*sf).clone().precompressed())),
             (other, _) => other,
         };
+        let mut dev_listed = None;
         if crate::dev::enabled() {
             self.router.add(
                 "GET",
@@ -767,16 +768,7 @@ impl AppBuilder {
                 self.router.add("POST", &path, panel.handler);
                 listed.push((panel.name, panel.title));
             }
-            let routes: Vec<(String, String)> = self.router.routes().iter().filter(|(_, p)| !p.starts_with("/__kernway/")).cloned().collect();
-            let body: Arc<str> = crate::dev::dashboard(&listed, &routes).into();
-            self.router.add(
-                "GET",
-                crate::dev::DASHBOARD_PATH,
-                crate::router::IntoHandler::<()>::into_handler(move |_req: kernway_core::request::Request, _scope: &RequestScope| {
-                    let body = Arc::clone(&body);
-                    async move { crate::dev::page("Dashboard", &body) }
-                }),
-            );
+            dev_listed = Some(listed);
             kernway_log::info!(target: "kernway_server", "development mode ({}): pages reload on change", crate::dev::ENV);
         }
         let shutdown = Shutdown::new();
@@ -792,6 +784,19 @@ impl AppBuilder {
                 crate::router::IntoHandler::<()>::into_handler(move |_req: kernway_core::request::Request, _scope: &RequestScope| {
                     let (checks, draining) = (Arc::clone(&checks), draining.clone());
                     async move { crate::health::readiness(&checks, timeout, &draining).await }
+                }),
+            );
+        }
+        // Last, so the dashboard lists every route, the health checks included.
+        if let Some(listed) = dev_listed {
+            let routes: Vec<(String, String)> = self.router.routes().iter().filter(|(_, p)| !p.starts_with("/__kernway/")).cloned().collect();
+            let body: Arc<str> = crate::dev::dashboard(&listed, &routes).into();
+            self.router.add(
+                "GET",
+                crate::dev::DASHBOARD_PATH,
+                crate::router::IntoHandler::<()>::into_handler(move |_req: kernway_core::request::Request, _scope: &RequestScope| {
+                    let body = Arc::clone(&body);
+                    async move { crate::dev::page("Dashboard", &body) }
                 }),
             );
         }
