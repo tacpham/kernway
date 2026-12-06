@@ -434,7 +434,7 @@ import json, subprocess, sys, datetime
 def sh(*a):
     try: return subprocess.check_output(a, cwd="$ROOT", text=True, stderr=subprocess.DEVNULL).strip()
     except Exception: return "?"
-dirty = " (uncommitted changes)" if sh("git", "status", "--porcelain", "--", ".", ":!docs/acceptance") else ""
+dirty = " (uncommitted changes)" if sh("git", "status", "--porcelain", "--untracked-files=no", "--", ".", ":!docs/acceptance") else ""
 json.dump({
   "generated": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
   "server": """$VERSION""",

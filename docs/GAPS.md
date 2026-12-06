@@ -17,7 +17,7 @@ hướng dẫn cuối trang.*
 | Refused with a clear error | Asking for it fails at once with an error that names it; nothing hangs or misbehaves. |
 | Built, not verified | The code exists, but the test setup has no server or platform to prove it against. |
 
-**89 gaps** across 15 drivers.
+**92 gaps** across 16 drivers.
 
 | Driver | Features | Gaps |
 |---|---:|---:|
@@ -30,6 +30,7 @@ hướng dẫn cuối trang.*
 | [MySQL](#mysql) | 48 | — |
 | [NATS / JetStream](#nats) | 43 | 7 |
 | [Oracle](#oracle) | 52 | 1 |
+| [Framework parity](#parity) | 72 | 3 |
 | [PostgreSQL](#postgres) | 39 | 5 |
 | [RabbitMQ](#rabbitmq) | 38 | 8 |
 | [Redis](#redis) | 37 | — |
@@ -150,6 +151,17 @@ Report: [`docs/acceptance/oracle.md`](acceptance/oracle.md) · catalog: `accepta
 | Area | Feature | Status | Why / what happens instead |
 |---|---|---|---|
 | ORM (shared layer) | Cancel / time out a running statement (TNS break and reset, a call timeout) so the server stops working on it | Not built | not implemented; a dropped call leaves the statement running on the server (sqllogictest runs Oracle without a record timeout) |
+
+<a id="parity"></a>
+## Framework parity
+
+Report: [`docs/acceptance/parity.md`](acceptance/parity.md) · catalog: `acceptance/parity.features`
+
+| Area | Feature | Status | Why / what happens instead |
+|---|---|---|---|
+| Dependency injection | Aspects around methods: declarative @Transactional, @Cacheable (Spring AOP) | Not built | #[transactional] and #[cacheable] are markers that change nothing; transactions and caches are called in code (orm transaction(), Cache::get_or_load) |
+| Transport | HTTP/2 server (Spring server.http2 · hyper h2 in axum · actix-http h2) | Not built | HTTP/1.1 only; an HTTP/2 request line is answered 505 (the server production plan lists HTTP/2) |
+| Transport | HTTP/3 / QUIC server (Spring via Netty incubator · h3 crate) | Not built | not implemented |
 
 <a id="postgres"></a>
 ## PostgreSQL
