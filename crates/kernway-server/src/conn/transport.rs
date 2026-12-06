@@ -212,15 +212,21 @@ mod kernel_tls {
 
         /// Move to the kernel if the session is clean now; stay otherwise.
         fn try_move(&mut self) -> io::Result<()> {
-            let Session::User(user) = std::mem::replace(&mut self.0, Session::Lost) else { return Ok(()) };
+            // Only a user-space session moves; any other goes straight back
+            // (dropping it would close the connection).
+            let user = match std::mem::replace(&mut self.0, Session::Lost) {
+                Session::User(user) => user,
+                other => {
+                    self.0 = other;
+                    return Ok(());
+                }
+            };
             match user.into_kernel() {
                 Ok(kernel) => {
-                    kernway_log::warn!(target: "kernway_server", "kTLS diag: moved");
                     self.0 = Session::Kernel(kernel);
                     Ok(())
                 }
                 Err(IntoKernel::Kept(user)) => {
-                    kernway_log::warn!(target: "kernway_server", "kTLS diag: kept");
                     self.0 = Session::User(user);
                     Ok(())
                 }
@@ -236,13 +242,7 @@ mod kernel_tls {
         async fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
             match &mut self.0 {
                 Session::User(s) => s.read(buf).await,
-                Session::Kernel(s) => {
-                    let r = s.read(buf).await;
-                    if !matches!(r, Ok(n) if n > 0) {
-                        kernway_log::warn!(target: "kernway_server", "kTLS diag: kernel read {r:?}");
-                    }
-                    r
-                }
+                Session::Kernel(s) => s.read(buf).await,
                 Session::Lost => Err(lost()),
             }
         }
@@ -250,13 +250,7 @@ mod kernel_tls {
         async fn write_all(&mut self, buf: &[u8]) -> io::Result<()> {
             match &mut self.0 {
                 Session::User(s) => s.write_all(buf).await,
-                Session::Kernel(s) => {
-                    let r = s.write_all(buf).await;
-                    if let Err(e) = &r {
-                        kernway_log::warn!(target: "kernway_server", "kTLS diag: write_all {} -> {e} ({:?})", buf.len(), e.raw_os_error());
-                    }
-                    r
-                }
+                Session::Kernel(s) => s.write_all(buf).await,
                 Session::Lost => Err(lost()),
             }
         }
@@ -264,19 +258,12 @@ mod kernel_tls {
         async fn write_head_body(&mut self, head: &[u8], body: &[u8]) -> io::Result<()> {
             match &mut self.0 {
                 Session::User(s) => s.write_all_vectored(&[head, body]).await,
-                Session::Kernel(s) => {
-                    let r = s.write_head_body(head, body).await;
-                    if let Err(e) = &r {
-                        kernway_log::warn!(target: "kernway_server", "kTLS diag: write_head_body -> {e} ({:?})", e.raw_os_error());
-                    }
-                    r
-                }
+                Session::Kernel(s) => s.write_head_body(head, body).await,
                 Session::Lost => Err(lost()),
             }
         }
 
         async fn send_file(&mut self, file: &std::fs::File, offset: u64, len: usize) -> io::Result<Option<usize>> {
-            kernway_log::warn!(target: "kernway_server", "kTLS diag: send_file asked {len} at {offset}");
             if len >= KERNEL_FROM {
                 self.try_move()?;
             }
@@ -289,10 +276,7 @@ mod kernel_tls {
                         kernway_log::warn!(target: "kernway_server", "sendfile over kernel TLS failed: {e} ({:?})", e.raw_os_error());
                         Err(e)
                     }
-                    ok => {
-                        kernway_log::warn!(target: "kernway_server", "kTLS diag: sendfile {ok:?} of {len} at {offset}");
-                        ok.map(Some)
-                    }
+                    ok => ok.map(Some),
                 },
                 Session::Lost => Err(lost()),
             }

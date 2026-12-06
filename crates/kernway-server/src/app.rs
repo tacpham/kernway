@@ -813,10 +813,9 @@ impl AppBuilder {
         #[cfg(feature = "http2")]
         let http2 = http2_from_config(&config);
         #[cfg(feature = "tls")]
-        // Opt-in (`server.tls.kernel = true`, KEP-0020) while the move in
-        // the middle of a connection is fixed: a session moves only when it
-        // is about to send a large file.
-        let kernel_tls = config.get_str("server.tls.kernel").is_some_and(|v| v.trim() == "true");
+        // On unless `server.tls.kernel = false` (KEP-0020): a session moves
+        // only when it is about to send a large file.
+        let kernel_tls = !config.get_str("server.tls.kernel").is_some_and(|v| v.trim() == "false");
         let _ = self.context.register_instance::<Config>(Arc::new(config));
         // The application event bus (empty if no listener was added), as a bean.
         let bus = self.bus.take().or_else(|| self.events.take().map(kernway_events::EventBusBuilder::build));
